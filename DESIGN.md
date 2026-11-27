@@ -680,6 +680,7 @@ Benchmarks (all need a running server; I/O ones need `autovacuum=off` and a smal
 `bench/ttl.sh` (bloat vs I/O; `GRID=1` sweeps the recycling parameters), `bench/insert_scale.sh` (contention and
 wait events), `bench/io.sh` (data-page writes), `bench/hintbits.sh` (post-load rewrites), `bench/counter.sh`,
 `bench/hotrow.sh`, `bench/churn_diag.sh` (variance diagnostics), `bench/churn.sh` (WAL),
+`bench/device.sh` (host device writes on a target partition vs WAL/pg_stat_io; section 16a),
 `bench/unsafe_fold.sql` (benchmark-only TRUNCATE fold; not part of the extension).
 The benchmarks drop fixed-name tables and the I/O ones reset GLOBAL statistics (`pg_stat_reset_shared`),
 so they refuse to run unless you confirm the target is disposable: `LOGAM_BENCH_UNSAFE=1 bench/ttl.sh`.
@@ -972,3 +973,43 @@ What this does and does not show:
   Linux by `test/qualify.sh` (section 10, item 12). PG 18 is covered by the reviewer's 18.4 run and by a
   local 18.7 run of these suites (section 14f).
 
+
+## 16a. Device-level writes on a client NVMe (`bench/device.sh`, PG 19.0, Linux)
+
+First host-byte measurement off the macOS laptop: a throwaway cluster on an otherwise idle ext4
+partition of an ADATA SM2P41D8Q-512GC1 (PCIe 4.0, 3D TLC, DRAM-less, no PLP; firmware X1106A00),
+`fsync=on`, `autovacuum=off`, bgwriter disabled, so device writes during a bracket come from WAL
+fsyncs and explicit checkpoints. Device bytes are the partition's sysfs sectors-written delta —
+host writes at the block layer, including ext4 journal/metadata. These drives expose no NAND media
+counters (and SMART needs root here), so media amplification is unmeasured; that question stays
+open for a controlled device (section 14f's criteria).
+
+Medians of 3 alternated reps, PG 19.0:
+
+| workload | heap device bytes | logam device bytes |
+|---|---:|---:|
+| one-pass insert, 16 batches x 4096 rows | 140.5 MB | 140.7 MB |
+| COPY 262144 rows (171 MB table) | 522.7 MB | 522.6 MB |
+| TTL churn, 8 cycles on 65536 rows (cache-resident) | 151.5 MB | 152.0 MB |
+| TTL churn, 8 x 50000 on a 400000-row table (~7.5x cache) | 925.8 MB | 951.6 MB |
+| expire 32768 rows: DROP partition | 0.4 MB | (heap partitions) |
+| expire 32768 rows: DELETE + VACUUM | 24.0 MB | (heap partitions) |
+
+- Placement does not change host write volume: WAL is byte-identical between the AMs and device
+  bytes are within noise (logam +2.8% under cache pressure). Cache pressure multiplies total writes
+  about 6x for BOTH AMs (eviction rewrites dominate: ~1.06 GB of backend writes vs 602 MB WAL) and
+  placement cannot touch that either. logam's write-path wins remain the contention and footprint
+  ones (sections 6, 7, 16), not write volume; "fewer host bytes on ordinary NVMe" is not
+  established by this experiment.
+- Expiry granularity dominates retention cost: 58x fewer device bytes for DROP over
+  DELETE + VACUUM (644x in WAL). Whole-partition expiry should be the baseline retention design
+  wherever the service contract allows it.
+- ext4 charges about 1.5x on allocation-heavy phases (create/extend/drop: ingest 93 -> 140 MB,
+  COPY 337 -> 522 MB of WAL+relation to device bytes) and about 1.0x on steady churn.
+- heap's first run on a fresh cluster writes 26-41% more device bytes than its own (very
+  repeatable) later runs; medians of alternated reps are the minimum for any such comparison.
+- Measurement notes: `pg_stat_io` under `io_method=worker` attributes bulk-load writes to
+  `background worker`/`bulkread` and by-type deltas can undercount in-flight worker completions;
+  the sysfs counter is the comparison basis. The TTL fixture vacuums every cycle (operator-paced
+  reclaim); the footprint divergence of section 7 appears under autovacuum pacing, a regime not
+  re-run here. Method and raw fields: `bench/device.sh` header and fixtures (`bench/device-*.sql`).
