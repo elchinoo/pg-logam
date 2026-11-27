@@ -161,6 +161,14 @@ SELECT count(*) FROM ff;
 SELECT max(c) <= 4096 / 200 + 1 AS fillfactor_respected FROM
   (SELECT count(*) AS c FROM ff GROUP BY (ctid::text::point)[0]) s;
 
+-- placement feedback: every request is a hit or a miss, ranges never exceed the configured maximum
+SELECT placements > 0 AS asked_for_pages,
+       placement_hits + placement_misses = placements AS hits_plus_misses_equal_requests,
+       placement_hits::numeric / placements > 0.9 AS placement_success_above_90pct,
+       max_range_pages <= current_setting('logam.extend_pages')::int AS ranges_within_cap,
+       ranges_extended > 0 AS extended
+  FROM logam_stats();
+
 DROP TABLE ttl, ff;
 DROP TABLE l, c, ctas, big, p_heap, p_log, ev;
 DROP EXTENSION logam;

@@ -1,9 +1,15 @@
 CREATE EXTENSION IF NOT EXISTS logam;
 -- a one-day window makes "which partition is current" stable for the whole test
 SELECT logam_counter_create('hits', window_seconds => 86400);
--- delta partitions use logam by default, base uses heap
+-- delta partitions and base both default to heap (the counter algorithm does not need the logam AM)
 SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
  WHERE c.relname IN ('hits_base', 'hits_delta_0', 'hits_delta_1') ORDER BY 1;
+
+-- logam can be chosen for the delta tables explicitly
+SELECT logam_counter_create('hl', delta_am => 'logam', window_seconds => 86400);
+SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+ WHERE c.relname IN ('hl_base', 'hl_delta_0', 'hl_delta_1') ORDER BY 1;
+SELECT logam_counter_drop('hl');
 
 -- increments are appends
 SELECT logam_counter_add('hits', 1::bigint);
@@ -85,6 +91,24 @@ SELECT logam_counter_add_many('hits', ARRAY[]::bigint[]);
 
 -- logam.cursor_slots is read when a connection starts, not changeable in a session
 SET logam.cursor_slots = 8;
+
+-- hardening: names that would be silently truncated, NULLs, bad reclaim mode
+SELECT logam_counter_create(repeat('a', 56));
+SELECT logam_counter_create(NULL);
+SELECT logam_counter_fold(NULL);
+SELECT logam_counter_fold('hits', reclaim => 'nope');
+SELECT logam_counter_create(repeat('b', 55), window_seconds => 86400);
+SELECT logam_counter_drop(repeat('b', 55)::regclass);
+
+-- the view and logam_counter_get() add up exactly and check only the final value: increments whose
+-- sum alone exceeds bigint are still read correctly when the total is representable
+SELECT logam_counter_create('wide', window_seconds => 86400);
+INSERT INTO wide_base (k, v) VALUES (1, -9000000000000000000);
+SELECT logam_counter_add('wide', 1::bigint, 9000000000000000000);
+SELECT logam_counter_add('wide', 1::bigint, 9000000000000000000);
+SELECT * FROM wide;
+SELECT logam_counter_get('wide', 1::bigint);
+SELECT logam_counter_drop('wide');
 
 -- misuse
 SELECT logam_counter_create('fl', value_type => 'numeric');

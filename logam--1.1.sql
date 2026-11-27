@@ -8,7 +8,7 @@ LANGUAGE C STRICT;
 CREATE ACCESS METHOD logam TYPE TABLE HANDLER logam_tableam_handler;
 
 COMMENT ON ACCESS METHOD logam IS
-  'Append/log-friendly table AM: heap page format, inserts always go to the relation tail';
+  'Append/log-friendly table AM: heap page format and WAL; inserts follow per-backend sequential page ranges (new pages, or runs of emptied pages)';
 
 
 -- ---------------------------------------------------------------------
@@ -26,10 +26,10 @@ COMMENT ON ACCESS METHOD logam IS
 -- folds the partition that is NOT current, so writers are never stalled by a
 -- fold: it locks the retired partition SHARE ROW EXCLUSIVE (waits for its
 -- in-flight writers to commit), adds per-key sums to the base table in key
--- order, and TRUNCATEs it, all in one transaction.
+-- order, and removes them (DELETE by default, MVCC-safe), all in one transaction.
 --
 -- Correctness does not depend on the clock.  Whatever partition a row is in,
--- the fold takes the lock before it reads and truncates in the same
+-- the fold takes the lock before it reads and removes the rows in the same
 -- transaction, so a row is either seen by the fold or waits for it.  A stale
 -- or skewed clock only decides which partition is "retired", i.e. whether a
 -- writer may have to wait.
@@ -51,7 +51,7 @@ CREATE FUNCTION logam_counter_create(
     key_type       regtype DEFAULT 'bigint',
     value_type     regtype DEFAULT 'bigint',
     base_am        name    DEFAULT 'heap',
-    delta_am       name    DEFAULT 'logam',
+    delta_am       name    DEFAULT 'heap',
     window_seconds int     DEFAULT 10)
 RETURNS void
 LANGUAGE plpgsql AS $$
@@ -60,8 +60,19 @@ DECLARE
     base_cols text;
     delta_cols text;
 BEGIN
+    IF name IS NULL OR key_type IS NULL OR value_type IS NULL OR base_am IS NULL
+       OR delta_am IS NULL OR window_seconds IS NULL THEN
+        RAISE EXCEPTION 'logam_counter_create: arguments must not be NULL';
+    END IF;
     IF window_seconds < 1 THEN
         RAISE EXCEPTION 'window_seconds must be >= 1';
+    END IF;
+    -- Generated names are <name>_base, <name>_delta and <name>_delta_0/1.  PostgreSQL silently
+    -- truncates identifiers to 63 bytes, which could make two counters collide or make a name
+    -- no longer match what logam_counter_parts() derives, so reject long names instead.
+    IF octet_length(name) > 63 - octet_length('_delta_0') THEN
+        RAISE EXCEPTION 'counter name "%" is too long: at most % bytes (generated table names add a suffix)',
+            name, 63 - octet_length('_delta_0');
     END IF;
     -- Only integer value types are correct by construction (numeric or float would
     -- silently round or lose precision through the bigint API).  value_type is the
@@ -104,16 +115,16 @@ BEGIN
                    sch, name || '_base', base_cols, base_am);
     EXECUTE format('CREATE TABLE %I.%I (%s) PARTITION BY LIST (g)',
                    sch, name || '_delta', delta_cols);
-    EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES IN (0) USING %I',
+    EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES IN (0) USING %I WITH (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 5000)',
                    sch, name || '_delta_0', sch, name || '_delta', delta_am);
-    EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES IN (1) USING %I',
+    EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES IN (1) USING %I WITH (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 5000)',
                    sch, name || '_delta_1', sch, name || '_delta', delta_am);
     EXECUTE format($v$
         CREATE VIEW %1$I.%2$I AS
         SELECT COALESCE(b.k, s.k) AS k,
-               COALESCE(b.v, 0) + COALESCE(s.d, 0) AS v
+               (COALESCE(b.v, 0)::numeric + COALESCE(s.d, 0))::bigint AS v
           FROM %1$I.%3$I b
-          FULL JOIN (SELECT k, sum(d)::bigint AS d FROM %1$I.%5$I GROUP BY k) s
+          FULL JOIN (SELECT k, sum(d) AS d FROM %1$I.%5$I GROUP BY k) s
             ON b.k = s.k
         $v$, sch, name, name || '_base', value_type, name || '_delta');
     INSERT INTO @extschema@.logam_counters VALUES (sch, name, window_seconds);
@@ -122,7 +133,9 @@ END $$;
 -- Remove a counter and everything logam_counter_create made for it.
 CREATE FUNCTION logam_counter_drop(counter regclass)
 RETURNS void
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+    SET search_path = pg_catalog, @extschema@, pg_temp
+AS $$
 DECLARE
     p record := logam_counter_parts(counter);
 BEGIN
@@ -136,9 +149,14 @@ END $$;
 CREATE FUNCTION logam_counter_parts(counter regclass,
     OUT sch text, OUT rel text, OUT base text, OUT delta text,
     OUT value_type text, OUT window_seconds int)
-LANGUAGE plpgsql STABLE AS $$
+LANGUAGE plpgsql STABLE
+    SET search_path = pg_catalog, @extschema@, pg_temp
+AS $$
 DECLARE
 BEGIN
+    IF counter IS NULL THEN
+        RAISE EXCEPTION 'counter must not be NULL';
+    END IF;
     SELECT n.nspname, c.relname, r.window_seconds
       INTO STRICT sch, rel, window_seconds
       FROM pg_class c
@@ -158,7 +176,9 @@ END $$;
 -- Record one increment (append-only).
 CREATE FUNCTION logam_counter_add(counter regclass, key anyelement, delta bigint DEFAULT 1)
 RETURNS void
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+    SET search_path = pg_catalog, @extschema@, pg_temp
+AS $$
 DECLARE
     p record := logam_counter_parts(counter);
 BEGIN
@@ -169,7 +189,9 @@ END $$;
 -- instead of one per increment.  deltas defaults to 1 per key.
 CREATE FUNCTION logam_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
 RETURNS bigint
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+    SET search_path = pg_catalog, @extschema@, pg_temp
+AS $$
 DECLARE
     p record := logam_counter_parts(counter);
     n bigint;
@@ -186,7 +208,9 @@ END $$;
 -- Current value of one key.  Cost is O(pending deltas): keep folding.
 CREATE FUNCTION logam_counter_get(counter regclass, key anyelement)
 RETURNS bigint
-LANGUAGE plpgsql STABLE AS $$
+LANGUAGE plpgsql STABLE
+    SET search_path = pg_catalog, @extschema@, pg_temp
+AS $$
 DECLARE
     p record := logam_counter_parts(counter);
     r bigint;
@@ -214,9 +238,12 @@ END $$;
 -- miss rows and then truncate them.
 CREATE FUNCTION logam_counter_fold(counter regclass,
                                    lock_wait interval DEFAULT '2 seconds',
-                                   force boolean DEFAULT false)
+                                   force boolean DEFAULT false,
+                                   reclaim text DEFAULT 'delete')
 RETURNS bigint
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+    SET search_path = pg_catalog, @extschema@, pg_temp
+AS $$
 DECLARE
     p record := logam_counter_parts(counter);
     cur smallint := (floor(date_part('epoch', now()) / p.window_seconds)::bigint % 2)::smallint;
@@ -227,6 +254,9 @@ DECLARE
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'logam_counter_fold requires READ COMMITTED isolation';
+    END IF;
+    IF reclaim IS NULL OR reclaim NOT IN ('delete', 'truncate') THEN
+        RAISE EXCEPTION 'reclaim must be ''delete'' or ''truncate'', not %', reclaim;
     END IF;
 
     -- One fold per counter at a time.  Two folds that lock the two partitions
@@ -253,17 +283,27 @@ BEGIN
                 p.base, format('%I.%I', p.sch, p.rel || '_delta_' || part), p.value_type);
             GET DIAGNOSTICS k = ROW_COUNT;
             n := n + k;
-            -- TRUNCATE needs ACCESS EXCLUSIVE.  Never queue for it: a queued request would
-            -- block every new reader of the view behind it, and a steady stream of readers
-            -- would starve the fold.  If readers are active, remove the rows instead (plain
-            -- row-level DELETE, which needs no strong lock and is safe under MVCC); VACUUM
-            -- reclaims them later.
-            BEGIN
-                EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE NOWAIT', p.sch, p.rel || '_delta_' || part);
-                EXECUTE format('TRUNCATE %I.%I', p.sch, p.rel || '_delta_' || part);
-            EXCEPTION WHEN lock_not_available THEN
+            IF reclaim = 'delete' THEN
+                -- MVCC-safe: transactions whose snapshot predates this fold still see the rows
+                -- (their deleter commits after their snapshot), so REPEATABLE READ and
+                -- SERIALIZABLE readers keep reading consistent totals.  Costs row-level WAL and
+                -- dead tuples that autovacuum reclaims (the partitions are tuned for it).
                 EXECUTE format('DELETE FROM %I.%I', p.sch, p.rel || '_delta_' || part);
-            END;
+            ELSE
+                -- TRUNCATE is fast and leaves no dead rows, but it is NOT MVCC-safe: a
+                -- REPEATABLE READ / SERIALIZABLE transaction whose snapshot predates this fold
+                -- and that has not yet read the partition will see it empty, and so read the
+                -- old base value without the folded deltas (reproduced: 100 instead of 150).
+                -- Use only when no such transactions exist.  It never queues for the strong
+                -- lock (a queued request would block every new reader of the view); with
+                -- readers active it falls back to DELETE.
+                BEGIN
+                    EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE NOWAIT', p.sch, p.rel || '_delta_' || part);
+                    EXECUTE format('TRUNCATE %I.%I', p.sch, p.rel || '_delta_' || part);
+                EXCEPTION WHEN lock_not_available THEN
+                    EXECUTE format('DELETE FROM %I.%I', p.sch, p.rel || '_delta_' || part);
+                END;
+            END IF;
         END LOOP;
         -- give the caller's transaction its own lock_timeout back
         PERFORM set_config('lock_timeout', old_lock_timeout, true);
@@ -273,3 +313,15 @@ BEGIN
     END;
     RETURN n;
 END $$;
+
+-- This backend's placement counters (see DESIGN.md).  placement_hits / placements is the
+-- "placement success" rate: how often a tuple landed on the page logam asked heap to use.
+CREATE FUNCTION logam_stats(
+    OUT placements bigint, OUT placement_hits bigint, OUT placement_misses bigint,
+    OUT no_hint bigint, OUT ranges_extended bigint, OUT ranges_recycled bigint,
+    OUT ranges_sparse bigint, OUT pages_extended bigint, OUT max_range_pages bigint,
+    OUT sweeps bigint, OUT sweeps_empty bigint, OUT cursor_evictions bigint,
+    OUT cursor_invalidations bigint)
+RETURNS record
+AS 'MODULE_PATHNAME', 'logam_stats'
+LANGUAGE C STRICT;

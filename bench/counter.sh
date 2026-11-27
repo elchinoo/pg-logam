@@ -26,7 +26,7 @@ run() { # label script [folder]
   n=0; while [ "$(psql -X -At -d "$DB" -c "select count(*) from pg_stat_activity where backend_type='autovacuum worker'")" != 0 ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done
   psql -X -q -At -d "$DB" -c "CHECKPOINT" >/dev/null
   S=$(psql -X -At -d "$DB" -c "select pg_current_wal_insert_lsn()")
-  if [ -n "$3" ]; then ( while [ ! -f $T/stop ]; do psql -X -q -At -d "$DB" -c "select logam_counter_fold('cd')" >/dev/null; sleep $FOLD_EVERY; done ) & F=$!; fi
+  if [ -n "$3" ]; then ( while [ ! -f $T/stop ]; do psql -X -q -At -d "$DB" -c "select logam_counter_fold('cd', reclaim => '${RECLAIM:-delete}')" >/dev/null; sleep $FOLD_EVERY; done ) & F=$!; fi
   OUT=$(pgbench -n -c $CLIENTS -j 4 -T $SECS -f $2 "$DB" 2>&1)
   if [ -n "$3" ]; then touch $T/stop; wait $F; fi
   E=$(psql -X -At -d "$DB" -c "select pg_current_wal_insert_lsn()")
@@ -38,5 +38,5 @@ echo "keys=$KEYS clients=$CLIENTS seconds=$SECS"
 run "UPDATE heap"            $T/cu_heap.sql
 run "UPDATE logam"           $T/cu_logam.sql
 run "delta insert + fold/${FOLD_EVERY}s" $T/cd.sql fold
-psql -X -At -d "$DB" -c "select logam_counter_fold('cd', force => true) is not null" -c "select 'check: delta view sum='||sum(v) from cd" -c "select 'check: sums match txns? heap='||sum(n) from cu_heap"
+psql -X -At -d "$DB" -c "select logam_counter_fold('cd', force => true, reclaim => '${RECLAIM:-delete}') is not null" -c "select 'check: delta view sum='||sum(v) from cd" -c "select 'check: sums match txns? heap='||sum(n) from cu_heap"
 rm -rf $T

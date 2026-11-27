@@ -40,6 +40,8 @@
 #include "postgres.h"
 
 #include "access/heapam.h"
+#include "access/xact.h"
+#include "funcapi.h"
 #include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/tableam.h"
@@ -63,7 +65,19 @@
 
 PG_MODULE_MAGIC;
 
+/*
+ * Version support.  The code relies on ExtendBufferedRelBy() (16+), PGPROC.vxid (17+) and the
+ * table AM callback signatures of 17 and 19.0.  PG 18 has not been built or tested here.
+ */
+#if PG_VERSION_NUM < 170000
+#error "logam requires PostgreSQL 17 or later"
+#endif
+#if PG_VERSION_NUM >= 180000 && PG_VERSION_NUM < 190000
+#warning "logam has not been built or tested against PostgreSQL 18"
+#endif
+
 PG_FUNCTION_INFO_V1(logam_tableam_handler);
+PG_FUNCTION_INFO_V1(logam_stats);
 
 static TableAmRoutine logam_methods;
 static const TableAmRoutine *heap_methods = NULL;
@@ -147,6 +161,30 @@ StaticAssertDecl(sizeof(LogamCursor) % PG_CACHE_LINE_SIZE == 0,
  * backend evicts round robin, and an evicted cursor abandons the unused part
  * of its range (<= logam.extend_pages pages, reclaimed by VACUUM).
  */
+/*
+ * Per-backend counters, readable through logam_stats().  "Placement success" is
+ * placement_hits / placements: how often a tuple really landed on the page logam
+ * asked heap to use.
+ */
+typedef struct LogamStats
+{
+	uint64		placements;		/* inserts / bulk pieces that asked for a page */
+	uint64		placement_hits;	/* landed on the requested page */
+	uint64		placement_misses;	/* heap put it elsewhere (page full, estimate too optimistic) */
+	uint64		no_hint;		/* no page could be offered; heap used its own policy */
+	uint64		ranges_extended;
+	uint64		ranges_recycled;
+	uint64		ranges_sparse;
+	uint64		pages_extended;
+	uint64		max_range_pages;
+	uint64		sweeps;			/* FSM sweeps run */
+	uint64		sweeps_empty;	/* ... that found nothing */
+	uint64		cursor_evictions;
+	uint64		cursor_invalidations;	/* subtransaction aborts */
+} LogamStats;
+
+static LogamStats logam_st;
+
 static LogamCursor *cursors = NULL;
 static int	ncursors = 0;
 static int	cursor_victim = 0;
@@ -200,6 +238,8 @@ logam_cursor(Relation rel)
 		if (c == NULL)
 		{
 			c = &cursors[cursor_victim];
+			if (c->in_use)
+				logam_st.cursor_evictions++;
 			cursor_victim = (cursor_victim + 1) % ncursors;
 			memset(c, 0, sizeof(*c));
 			c->in_use = true;
@@ -254,6 +294,9 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
 	uint32		scanned = 0;
 	Size		sparse = (logam_reuse_min_free_pct > 0) ?
 		(Size) BLCKSZ * logam_reuse_min_free_pct / 100 : 0;
+	/* The FSM stores free space in BLCKSZ/256 steps and no page is ever 100% free (header),
+	 * so a threshold above its largest recordable value could never match. */
+	Size		fsm_max = ((BLCKSZ - SizeOfPageHeaderData) / (BLCKSZ / 256)) * (BLCKSZ / 256);
 	bool		runs = (logam_recycle_run_pages > 0);
 
 	if (runs && nblocks < want)
@@ -262,6 +305,10 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
 		return false;
 	if (nblocks == 0)
 		return false;
+
+	if (sparse > fsm_max)
+		sparse = fsm_max;
+	logam_st.sweeps++;
 
 	c->nlist = 0;
 	c->li = 0;
@@ -294,6 +341,7 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
 				c->recycled = true;
 				c->nlist = 0;
 				c->scan_pos = (c->end >= nblocks) ? 0 : c->end;
+				logam_st.ranges_recycled++;
 				return true;
 			}
 		}
@@ -320,6 +368,8 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
 		}
 	}
 	c->scan_pos = pos;
+	if (c->nlist == 0)
+		logam_st.sweeps_empty++;
 	return c->nlist > 0;		/* sparse pages found even though no run was */
 }
 
@@ -332,6 +382,7 @@ logam_next_sparse(LogamCursor *c)
 	c->cur = c->list[c->li++];
 	c->end = c->cur + 1;
 	c->recycled = true;
+	logam_st.ranges_sparse++;
 	return true;
 }
 
@@ -385,9 +436,11 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 		while ((align << 1) <= want)
 			align <<= 1;
 		to_boundary = align - (cur_len % align);
-		if (to_boundary < align / 2)
-			to_boundary += align;	/* avoid a uselessly tiny range */
-		want = to_boundary;
+		/* avoid a uselessly tiny range, but never exceed the configured maximum:
+		 * other backends (and heap's own extension) can leave the relation at any length */
+		if (to_boundary < align / 2 && to_boundary + align <= (uint32) logam_extend_pages)
+			to_boundary += align;
+		want = Min(to_boundary, (uint32) logam_extend_pages);
 	}
 
 	while (total < want)
@@ -411,6 +464,8 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 	if (locked)
 		UnlockRelationForExtension(rel, ExclusiveLock);
 
+	Assert(total <= (uint32) logam_extend_pages);	/* range-size cap */
+
 	if (total == 0)
 		return false;
 
@@ -418,6 +473,10 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 	c->end = first + total;
 	c->recycled = false;
 	*nblocks = first + total;
+	logam_st.ranges_extended++;
+	logam_st.pages_extended += total;
+	if (total > logam_st.max_range_pages)
+		logam_st.max_range_pages = total;
 	return true;
 }
 
@@ -426,10 +485,20 @@ static uint64
 logam_vacuum_signature(Relation rel)
 {
 	Form_pg_class f = rel->rd_rel;
+	float4		rt = f->reltuples;
+	uint32		tuples;
+
+	/* converting an out-of-range or negative (-1 = unknown) float to unsigned is undefined in C */
+	if (!(rt > 0))
+		tuples = 0;
+	else if (rt >= 4294967295.0f)
+		tuples = PG_UINT32_MAX;
+	else
+		tuples = (uint32) rt;
 
 	return ((uint64) (uint32) f->relpages << 32) ^
 		((uint64) (uint32) f->relallvisible << 16) ^
-		(uint64) (uint32) f->reltuples ^
+		(uint64) tuples ^
 		((uint64) f->relfrozenxid << 7);
 }
 
@@ -472,10 +541,12 @@ logam_acquire_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
  * own tail policy).
  */
 static Size
-logam_prepare_target(Relation rel, Size needed, Size consume)
+logam_prepare_target(Relation rel, Size needed, Size consume, BlockNumber *requested)
 {
 	LogamCursor *c = logam_cursor(rel);
 	int			guard;
+
+	*requested = InvalidBlockNumber;
 
 	if (c->lxid != MyProc->vxid.lxid)
 	{
@@ -510,13 +581,39 @@ logam_prepare_target(Relation rel, Size needed, Size consume)
 			free = c->est_free;
 			c->est_free -= Min(consume, c->est_free);
 			RelationSetTargetBlock(rel, c->cur);
+			*requested = c->cur;
 			return free;
 		}
 		if (!logam_acquire_range(rel, c, &c->nblocks))
 			break;
 		c->est_blk = InvalidBlockNumber;
 	}
+
+	/*
+	 * No page to offer.  Do not leave heap's previously cached target block in place: it
+	 * would be used instead of heap's tail fallback.  An invalid target makes heap (with
+	 * SKIP_FSM) pick the last page of the relation.
+	 */
+	RelationSetTargetBlock(rel, InvalidBlockNumber);
+	logam_st.no_hint++;
 	return 0;
+}
+
+/* Record where a tuple actually went versus where we asked for it to go. */
+static void
+logam_note_placement(LogamCursor *c, BlockNumber requested, BlockNumber actual)
+{
+	if (requested == InvalidBlockNumber)
+		return;
+	logam_st.placements++;
+	if (actual == requested)
+		logam_st.placement_hits++;
+	else
+	{
+		logam_st.placement_misses++;
+		/* our room estimate was too optimistic (or another backend used the page): re-read it */
+		c->est_blk = InvalidBlockNumber;
+	}
 }
 
 /* Charge bytes actually placed by a bulk piece to the cursor's estimate. */
@@ -552,16 +649,22 @@ logam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 				   logam_options options, BulkInsertState bistate)
 {
 	/* with a BulkInsertState (CTAS, matviews) heap manages its own pages */
+	BlockNumber requested = InvalidBlockNumber;
+
 	if (bistate == NULL && logam_placement_active())
 	{
 		Size		bytes = logam_tuple_bytes(slot);
 
 		logam_prepare_target(relation, bytes + logam_reserve(relation),
-							 bytes + sizeof(ItemIdData));
+							 bytes + sizeof(ItemIdData), &requested);
 	}
 
 	heap_methods->tuple_insert(relation, slot, cid,
 							   logam_insert_options(options), bistate);
+
+	if (requested != InvalidBlockNumber)
+		logam_note_placement(logam_cursor(relation), requested,
+							 ItemPointerGetBlockNumber(&slot->tts_tid));
 }
 
 static void
@@ -569,17 +672,23 @@ logam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
 							   CommandId cid, logam_options options,
 							   BulkInsertState bistate, uint32 specToken)
 {
+	BlockNumber requested = InvalidBlockNumber;
+
 	if (bistate == NULL && logam_placement_active())
 	{
 		Size		bytes = logam_tuple_bytes(slot);
 
 		logam_prepare_target(relation, bytes + logam_reserve(relation),
-							 bytes + sizeof(ItemIdData));
+							 bytes + sizeof(ItemIdData), &requested);
 	}
 
 	heap_methods->tuple_insert_speculative(relation, slot, cid,
 										   logam_insert_options(options),
 										   bistate, specToken);
+
+	if (requested != InvalidBlockNumber)
+		logam_note_placement(logam_cursor(relation), requested,
+							 ItemPointerGetBlockNumber(&slot->tts_tid));
 }
 
 /*
@@ -603,7 +712,8 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 	{
 		Size		reserve = logam_reserve(relation);
 		Size		first = logam_tuple_bytes(slots[done]);
-		Size		free = logam_prepare_target(relation, first + reserve, 0);
+		BlockNumber requested;
+		Size		free = logam_prepare_target(relation, first + reserve, 0, &requested);
 		int			n = 1;
 
 		if (free > 0)
@@ -630,6 +740,9 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			ReleaseBulkInsertStatePin(bistate);
 
 		heap_methods->multi_insert(relation, slots + done, n, cid, o, bistate);
+		if (requested != InvalidBlockNumber)
+			logam_note_placement(logam_cursor(relation), requested,
+								 ItemPointerGetBlockNumber(&slots[done]->tts_tid));
 		done += n;
 	}
 }
@@ -726,9 +839,62 @@ logam_tableam_handler(PG_FUNCTION_ARGS)
 	PG_RETURN_POINTER(&logam_methods);
 }
 
+/*
+ * Locks taken inside a subtransaction are released when it aborts, and with them the
+ * protection that kept the relation from being truncated (VACUUM may then cut empty tail
+ * pages).  The per-transaction block count cached in each cursor is therefore stale after a
+ * ROLLBACK TO SAVEPOINT even though the top-level transaction id is unchanged, so forget it.
+ */
+static void
+logam_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+					   SubTransactionId parentSubid, void *arg)
+{
+	int			i;
+
+	if (event != SUBXACT_EVENT_ABORT_SUB || cursors == NULL)
+		return;
+	for (i = 0; i < ncursors; i++)
+	{
+		cursors[i].lxid = InvalidLocalTransactionId;
+		cursors[i].est_blk = InvalidBlockNumber;
+	}
+	logam_st.cursor_invalidations++;
+}
+
+/* logam_stats(): this backend's placement counters. */
+Datum
+logam_stats(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	Datum		values[13];
+	bool		nulls[13] = {false};
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	tupdesc = BlessTupleDesc(tupdesc);
+
+	values[0] = Int64GetDatum((int64) logam_st.placements);
+	values[1] = Int64GetDatum((int64) logam_st.placement_hits);
+	values[2] = Int64GetDatum((int64) logam_st.placement_misses);
+	values[3] = Int64GetDatum((int64) logam_st.no_hint);
+	values[4] = Int64GetDatum((int64) logam_st.ranges_extended);
+	values[5] = Int64GetDatum((int64) logam_st.ranges_recycled);
+	values[6] = Int64GetDatum((int64) logam_st.ranges_sparse);
+	values[7] = Int64GetDatum((int64) logam_st.pages_extended);
+	values[8] = Int64GetDatum((int64) logam_st.max_range_pages);
+	values[9] = Int64GetDatum((int64) logam_st.sweeps);
+	values[10] = Int64GetDatum((int64) logam_st.sweeps_empty);
+	values[11] = Int64GetDatum((int64) logam_st.cursor_evictions);
+	values[12] = Int64GetDatum((int64) logam_st.cursor_invalidations);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
 void
 _PG_init(void)
 {
+	RegisterSubXactCallback(logam_subxact_callback, NULL);
+
 	DefineCustomBoolVariable("logam.reuse_free_space",
 							 "Use heap's free space map placement instead of logam's page ranges.",
 							 "Off (default): inserts follow per-backend sequential page ranges. "

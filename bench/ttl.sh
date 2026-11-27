@@ -28,10 +28,13 @@ run() { # label am [guc settings]
   T1=$(perl -MTime::HiRes=time -e 'printf "%.1f", time'); sleep 2; D1=$(devmb)
   [ -n "$DEVICE" ] && DEVOUT="  device=$(echo "$D1 - $D0" | bc | cut -d. -f1) MB" || DEVOUT=""
   printf '  [%ss wall]\n' "$(echo "$T1 - $T0" | bc)" >/dev/null
-  printf '%-34s table=%4s MB  live=%7s rows  writes=%5s MB  (%s MB/cycle)\n' "$1" \
+  WR=$(q -c "SELECT round(COALESCE(sum(write_bytes),0)/1048576.0) FROM pg_stat_io WHERE object='relation'")
+  EX=$(q -c "SELECT round(COALESCE(sum(extend_bytes),0)/1048576.0) FROM pg_stat_io WHERE object='relation'")
+  # pg_stat_io counts file extension (extends) separately from writes; an AM that grows the file
+  # (append-only) and one that reuses space differ exactly there, so show both and the total.
+  printf '%-34s table=%4s MB  live=%7s rows  written=%4s MB + extended=%4s MB = %4s MB  (%s MB/cycle)\n' "$1" \
     "$(q -c "SELECT round(pg_relation_size('$T')/1048576.0)")" "$(q -c "SELECT count(*) FROM $T")" \
-    "$(q -c "SELECT round(sum(write_bytes)/1048576.0) FROM pg_stat_io WHERE object='relation'")" \
-    "$(q -c "SELECT round(sum(write_bytes)/1048576.0/$CYC) FROM pg_stat_io WHERE object='relation'")"
+    "$WR" "$EX" "$((WR + EX))" "$(( (WR + EX) / CYC ))"
   [ -n "$DEVOUT" ] && echo "                                     $DEVOUT"
 }
 echo "== mode=$MODE, $CYC cycles, shared_buffers=$(q -c 'show shared_buffers') =="

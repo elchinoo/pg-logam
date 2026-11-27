@@ -6,15 +6,37 @@ SELECT logam_counter_create('hits', window_seconds => 86400);
  
 (1 row)
 
--- delta partitions use logam by default, base uses heap
+-- delta partitions and base both default to heap (the counter algorithm does not need the logam AM)
 SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
  WHERE c.relname IN ('hits_base', 'hits_delta_0', 'hits_delta_1') ORDER BY 1;
    relname    | amname 
 --------------+--------
  hits_base    | heap
- hits_delta_0 | logam
- hits_delta_1 | logam
+ hits_delta_0 | heap
+ hits_delta_1 | heap
 (3 rows)
+
+-- logam can be chosen for the delta tables explicitly
+SELECT logam_counter_create('hl', delta_am => 'logam', window_seconds => 86400);
+ logam_counter_create 
+----------------------
+ 
+(1 row)
+
+SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+ WHERE c.relname IN ('hl_base', 'hl_delta_0', 'hl_delta_1') ORDER BY 1;
+  relname   | amname 
+------------+--------
+ hl_base    | heap
+ hl_delta_0 | logam
+ hl_delta_1 | logam
+(3 rows)
+
+SELECT logam_counter_drop('hl');
+ logam_counter_drop 
+--------------------
+ 
+(1 row)
 
 -- increments are appends
 SELECT logam_counter_add('hits', 1::bigint);
@@ -319,27 +341,92 @@ SELECT logam_counter_add_many('hits', ARRAY[]::bigint[]);
 -- logam.cursor_slots is read when a connection starts, not changeable in a session
 SET logam.cursor_slots = 8;
 ERROR:  parameter "logam.cursor_slots" cannot be set after connection start
+-- hardening: names that would be silently truncated, NULLs, bad reclaim mode
+SELECT logam_counter_create(repeat('a', 56));
+ERROR:  counter name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" is too long: at most 55 bytes (generated table names add a suffix)
+CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 18 at RAISE
+SELECT logam_counter_create(NULL);
+ERROR:  logam_counter_create: arguments must not be NULL
+CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 9 at RAISE
+SELECT logam_counter_fold(NULL);
+ERROR:  counter must not be NULL
+CONTEXT:  PL/pgSQL function logam_counter_parts(regclass) line 5 at RAISE
+PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 3 during statement block local variable initialization
+SELECT logam_counter_fold('hits', reclaim => 'nope');
+ERROR:  reclaim must be 'delete' or 'truncate', not nope
+CONTEXT:  PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 14 at RAISE
+SELECT logam_counter_create(repeat('b', 55), window_seconds => 86400);
+ logam_counter_create 
+----------------------
+ 
+(1 row)
+
+SELECT logam_counter_drop(repeat('b', 55)::regclass);
+ logam_counter_drop 
+--------------------
+ 
+(1 row)
+
+-- the view and logam_counter_get() add up exactly and check only the final value: increments whose
+-- sum alone exceeds bigint are still read correctly when the total is representable
+SELECT logam_counter_create('wide', window_seconds => 86400);
+ logam_counter_create 
+----------------------
+ 
+(1 row)
+
+INSERT INTO wide_base (k, v) VALUES (1, -9000000000000000000);
+SELECT logam_counter_add('wide', 1::bigint, 9000000000000000000);
+ logam_counter_add 
+-------------------
+ 
+(1 row)
+
+SELECT logam_counter_add('wide', 1::bigint, 9000000000000000000);
+ logam_counter_add 
+-------------------
+ 
+(1 row)
+
+SELECT * FROM wide;
+ k |          v          
+---+---------------------
+ 1 | 9000000000000000000
+(1 row)
+
+SELECT logam_counter_get('wide', 1::bigint);
+  logam_counter_get  
+---------------------
+ 9000000000000000000
+(1 row)
+
+SELECT logam_counter_drop('wide');
+ logam_counter_drop 
+--------------------
+ 
+(1 row)
+
 -- misuse
 SELECT logam_counter_create('fl', value_type => 'numeric');
 ERROR:  value_type must be smallint, integer or bigint, not numeric
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 16 at RAISE
+CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 27 at RAISE
 SELECT logam_counter_create('fl', value_type => 'float8');
 ERROR:  value_type must be smallint, integer or bigint, not double precision
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 16 at RAISE
+CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 27 at RAISE
 SELECT logam_counter_fold('pg_class'::regclass);
 ERROR:  pg_class is not a logam counter
-CONTEXT:  PL/pgSQL function logam_counter_parts(regclass) line 17 at RAISE
-PL/pgSQL function logam_counter_fold(regclass,interval,boolean) line 3 during statement block local variable initialization
+CONTEXT:  PL/pgSQL function logam_counter_parts(regclass) line 20 at RAISE
+PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 3 during statement block local variable initialization
 SELECT logam_counter_add_many('hits', ARRAY[1]::bigint[], ARRAY[1, 2]::bigint[]);
 ERROR:  keys and deltas must have the same length
 CONTEXT:  PL/pgSQL function logam_counter_add_many(regclass,anyarray,bigint[]) line 7 at RAISE
 SELECT logam_counter_create('bad', window_seconds => 0);
 ERROR:  window_seconds must be >= 1
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 8 at RAISE
+CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 12 at RAISE
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT logam_counter_fold('hits');
 ERROR:  logam_counter_fold requires READ COMMITTED isolation
-CONTEXT:  PL/pgSQL function logam_counter_fold(regclass,interval,boolean) line 11 at RAISE
+CONTEXT:  PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 11 at RAISE
 ROLLBACK;
 -- physical column order follows type alignment (names, not positions, are the interface)
 SELECT logam_counter_create('al_i', 'int', 'bigint', 'heap', 'heap', 86400);

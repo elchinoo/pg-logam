@@ -56,7 +56,21 @@ ok "no failed transactions" "$F" "0"
 ok "no maintenance errors" "$(grep -c ERROR $T/m.txt)" "0"
 ok "sequential count equals index count" "$(q -c 'select count(*) from st')" "$(q -c 'set enable_seqscan=off; set enable_bitmapscan=off; select count(*) from st where id > 0' | grep -v '^SET')"
 
+echo "== 5. a REPEATABLE READ snapshot older than a fold still sees the pre-fold total (MVCC-safe reclaim)"
+q -c "select logam_counter_create('s5', window_seconds => 86400)" -c "insert into s5_base (k,v) values (1,100)" -c "insert into s5_delta (k,d) values (1,50)" >/dev/null
+( printf "BEGIN ISOLATION LEVEL REPEATABLE READ;\nSELECT pg_current_snapshot() IS NOT NULL;\nSELECT pg_sleep(2.5);\nSELECT v FROM s5 WHERE k = 1;\nCOMMIT;\n" | psql -X -q -At -d "$DB" 2>&1 | grep -E '^[0-9]+$' > $T/rr.txt ) &
+sleep 0.8; q -c "select logam_counter_fold('s5', force => true)" >/dev/null; wait
+ok "old snapshot reads 150, not 100" "$(cat $T/rr.txt)" "150"
+ok "fresh reader reads 150" "$(q -c 'select v from s5 where k = 1')" "150"
+
+echo "== 6. insert, ROLLBACK TO SAVEPOINT, VACUUM truncates the tail, insert again in the same transaction"
+q -c "DROP TABLE IF EXISTS sp6" -c "CREATE TABLE sp6 (a int, pad text) USING logam" >/dev/null
+( printf "BEGIN;\nSAVEPOINT s;\nINSERT INTO sp6 SELECT g,'x' FROM generate_series(1,10) g;\nROLLBACK TO s;\nSELECT pg_sleep(2.5);\nINSERT INTO sp6 SELECT g,'y' FROM generate_series(1,10) g;\nSELECT count(*) FROM sp6;\nCOMMIT;\n" | psql -X -q -At -d "$DB" 2>&1 | grep -E 'ERROR|^[0-9]+$' > $T/sp.txt ) &
+sleep 1; q -c "VACUUM sp6" >/dev/null; wait
+ok "second insert succeeds (no stale block count)" "$(cat $T/sp.txt)" "10"
+q -c "DROP TABLE sp6" >/dev/null
+
 echo "== cleanup"
-q -c "select logam_counter_drop('s1'), logam_counter_drop('s2'), logam_counter_drop('s3')" -c "DROP TABLE st" >/dev/null
+q -c "select logam_counter_drop('s1'), logam_counter_drop('s2'), logam_counter_drop('s3'), logam_counter_drop('s5')" -c "DROP TABLE st" >/dev/null
 rm -rf $T
 [ $FAIL = 0 ] && echo "ALL CHECKS PASSED" || { echo "SOME CHECKS FAILED"; exit 1; }

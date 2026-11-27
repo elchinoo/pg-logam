@@ -4,26 +4,36 @@ Status: placement AM (Phase 1), page-range recycling, and delta counters (Phase 
 and tested on PostgreSQL **17.5 and 19.0** (19.0 built with `--enable-cassert`) from one source file.
 Phase 3 is design only. PG 18 was not checked.
 
-Every number below was measured on one laptop SSD with `fsync=off`; trust the ratios, not the
-megabytes. Where a number was measured against older code or a single run, it says so.
+Every number below was measured on one laptop SSD (macOS/APFS) unless it says otherwise; trust the ratios,
+not the megabytes. Where a number was measured against older code or a single run, it says so.
+
+**Corrections from the third review (section 14c).** Four earlier statements were wrong or incomplete and
+are corrected throughout: (1) delta-counter folds used `TRUNCATE`, which returned wrong totals to
+`REPEATABLE READ` readers (reproduced: 100 instead of 150); the default is now an MVCC-safe `DELETE`;
+(2) a savepoint rollback could leave a stale cached block count and make the next insert fail
+(reproduced, fixed); (3) page ranges could exceed their configured maximum (assertion tripped, fixed);
+(4) my write measurements summed `pg_stat_io` writes but not extensions, which turns the "2x fewer writes"
+churn result into a tie once file extension is counted (section 7a).
 
 ## 1. Goal
 
 Reduce SSD/NAND write amplification for append-heavy and counter-style tables without touching
 `heap` for ordinary tables. NAND is written in pages and erased in much larger blocks, so scattered
-page rewrites cost more than sequential ones: each is a read-modify-write in the FTL, paid for again
-later as garbage collection.
+page rewrites can cost more than sequential ones. (Modern SSDs write out of place, so an overwrite is not a
+literal read-modify-write; the cost shows up later as garbage collection, mapping overhead and mixed-lifetime
+erase blocks, and depends on firmware and free space. That mechanism is a hypothesis here: nothing in
+this project measures NAND wear. See section 14c.)
 
 ## 2. When to use logam (and when not to)
 
 | Workload shape | Use | Why (measured) |
 |---|---|---|
 | Insert-only, time-partitioned, old partitions dropped | **logam** + `DROP`/`DETACH` | zero page rewrites on expiry; no hole-filling |
-| Log / queue with TTL: insert new, delete the *oldest*, VACUUM | **logam** (default recycling) | table stays bounded (54 MB vs heap 40 MB, append-only 202 MB), writes within ~10% of heap |
+| Log / queue with TTL: insert new, delete the *oldest*, VACUUM | **logam** (default recycling) | table stays bounded (54 MB vs heap 40 MB, append-only 203 MB); writes+extensions within ~9% of heap (616 vs 566 MB), append-only is 50% worse |
 | Bulk loads (COPY) into a table that also expires old data | **logam** | COPY follows the same page ranges (tested for placement; recycling via COPY not benchmarked separately) |
-| Large key space, random-key counters, many increments | **logam counter** (delta rows) | ~25x fewer data-page writes than in-place UPDATE (7a) |
-| Hot counter bumped inside longer transactions | **logam counter** | 9x to 47x the throughput of in-place UPDATE (hot row lock) |
-| Delete/update random rows all over a large table | **heap** | logam is worse: 202 MB vs 54 MB and 236 vs 148 MB/cycle of writes; `reuse_min_free_pct` only recovers parity |
+| Large key space, random-key counters, many increments | **delta counters** (work on heap; logam adds nothing measurable) | ~12x fewer data-page writes than in-place UPDATE, identical on heap and logam delta tables (7a) |
+| Hot counter bumped inside longer transactions | **delta counters** | 9x to 47x the throughput of in-place UPDATE (hot row lock) |
+| Delete/update random rows all over a large table | **heap** | logam is worse on size and writes (section 7); `reuse_min_free_pct` only recovers parity |
 | Counter on a few keys, autocommit, no long transactions | **heap UPDATE** | delta rows give equal WAL and equal tps, so no benefit |
 | Ordinary OLTP tables | **heap** | logam adds nothing |
 
@@ -41,7 +51,10 @@ logam is heap with a different **placement policy**. `GetHeapamTableAmRoutine()`
 callbacks replaced; everything else (WAL, redo, MVCC, HOT, pruning, VACUUM, freezing, autovacuum,
 index AMs, scans, ON CONFLICT, logical decoding, pg_dump, CLUSTER, `SET ACCESS METHOD`) is inherited.
 
-**Page-range cursors.** Each backend keeps a small private cursor per recently written table: a range
+**Page-range cursors.** Each backend keeps a small cursor per recently written table (ranges are *advisory*:
+nothing reserves them in shared memory, so another backend, heap's own fallback, or a recycle sweep can
+write into the same pages. That is always safe, because heap re-checks and locks the page, but it costs
+the "private" performance benefit. A shared reservation directory was proposed in review and is not built): a range
 of pages filled strictly in block order, and `heap_insert` is pointed at the cursor's page. A range is:
 
 | source | what | why |
@@ -51,7 +64,12 @@ of pages filled strictly in block order, and `heap_insert` is pointed at the cur
 | **extend** | up to `logam.extend_pages` (32, max 64) new pages, starting at 2 and doubling per range (slow start), added under ONE relation-extension lock | one lock acquisition per range, private pages so backends never share a page lock |
 
 The cursor is only a hint: `heap_insert` still checks fit and WAL-logs, and falls back to extending the
-relation, so correctness never depends on cursor state. Bulk loads (`multi_insert`) are cut into
+relation, so correctness never depends on cursor state. After every insert logam compares the tuple's real
+page with the requested one: a miss re-reads the page's true free space instead of trusting the estimate,
+and when no page can be offered heap's cached target is cleared so heap uses its tail fallback. The
+counters are readable per backend with `SELECT * FROM logam_stats()` (placements, hits, misses, ranges by
+source, pages extended, largest range, FSM sweeps, evictions, invalidations); `placement_hits /
+placements` is the placement-success rate. Bulk loads (`multi_insert`) are cut into
 one-page pieces so they follow the cursor too, still with one WAL record per page.
 
 Costs and protections that were needed, each found by measurement or test (section 9):
@@ -65,12 +83,28 @@ Costs and protections that were needed, each found by measurement or test (secti
   only a few buffers when `shared_buffers` is small). Every benchmark before this fix ran with ranges of
   about 3 pages. logam now takes the extension lock itself, loops until the range is full, and releases
   the buffers after each call; the pages are contiguous because nobody else can extend meanwhile.
+- **Savepoints.** The block count is cached per top-level transaction on the grounds that VACUUM cannot
+  truncate a table while our transaction holds a lock on it. Locks taken in a subtransaction are released
+  when it aborts, so that reasoning fails after `ROLLBACK TO SAVEPOINT`: reproduced as `could not read
+  blocks 0..0 ... read only 0 of 8192 bytes`. A subtransaction-abort callback now forgets every cursor's
+  cached size (`test/stress.sh`, check 6).
+- **Range cap.** To end a range on a boundary the size was rounded up by one alignment unit when the gap
+  to the boundary was small, which could exceed `logam.extend_pages` by up to 50% when another backend or
+  heap's own extension had left the relation at an odd length (an `Assert` on the cap tripped under mixed
+  concurrent extenders). The size is now capped, and the assertion stays in the code.
 - Cursors live in an array of `logam.cursor_slots` (default 64, set at connection start) with a
   last-used fast path. With fewer slots than hot tables a cursor is evicted and its range abandoned;
   slow start bounds that to ~2 pages per eviction (measured: 20 tables x 2000 rows took 1,600 pages with 4
   slots, 320 with 64, ideal ~180; before slow start and the extension fix it was 2,400 pages).
 - `ExtendBufferedRelBy` pages are left zeroed; vacuum later records unused ones as free, so an
   exiting backend's unused range (<= 64 pages per table) is reclaimed like any other space.
+
+**FSM sweep scalability (known limit).** A recycle sweep probes at most 4,096 blocks and resumes where it
+stopped, so the share of a relation covered per sweep is 3.1% at 1 GiB, 0.31% at 10 GiB and 0.003% at 1 TiB
+(131,072 / 1.3M / 134M pages). A run of empty pages that straddles a sweep boundary is forgotten, each
+backend sweeps on its own, and the FSM records approximate free space, not data lifetime. That is adequate
+for tables of a few GiB and is the wrong primary allocator for very large relations; an extent-level free-space
+map was proposed in review and is not built.
 
 Other overrides: `relation_toast_am` returns heap (TOAST data is rewritten wholesale and wants
 reuse), and the two index-scan callbacks (below).
@@ -98,7 +132,7 @@ Setup: 1.2M rows, delete every second row, VACUUM, CHECKPOINT, insert 400k rows,
 | heap **108 MB** (typical, identical in 7 trials) | every page is half empty, so heap's FSM spreads 400k rows over all 13,794 existing pages and rewrites each once | new rows on blocks 0..13793; 13,794 x 8 KB = 108 MB |
 | heap **56 MB** | an old transaction held back the xmin horizon, so VACUUM removed nothing ("600000 dead but not yet removable"), there were no holes, and heap appended exactly like logam | reproduced: 54 MB, new rows on blocks 20689..27586 |
 | heap **248 MB** | `pg_stat_io` is global: other tables' background writes (autovacuum/bgwriter on the previous run's tables) were charged to the run | reproduced: 215 MB charged with *no* churn at all |
-| logam 54 to 56 MB | writes only new pages, so about the data volume, every time | every run (the churn runs in sections 5 and 7a) |
+| logam 54 to 56 MB | writes only new pages, so about the data volume, every time | every run (the churn runs in sections 5 and 7a); **but also extended the file by 54 MB, which these figures did not count (section 7a)** |
 
 Operational rule: heap's churn cost depends on VACUUM actually freeing space, so anything holding the
 xmin horizon (long or idle-in-transaction sessions, lagging replicas, slots) silently switches heap into
@@ -142,31 +176,33 @@ statement are equal for both AMs (no fragmentation). Re-run after the layout/ali
 Each cycle inserts 100k rows and expires old ones; ~300k rows stay live (~40 MB); 12 cycles, PG 19.0,
 `shared_buffers=16MB`, autovacuum off, one run per cell. Writes = relation writes from `pg_stat_io`.
 
-**TTL pattern (delete the oldest):**
+**TTL pattern (delete the oldest):** `pg_stat_io` counts file extension (`extend_bytes`) separately from
+writes. Earlier versions of this table counted writes only, which hid the cost of an AM that grows the file.
+Both are shown; "total" is what to compare on a filesystem where extension zero-fills (macOS here).
 
-| variant | table | writes per cycle |
+| variant | table | written | extended | total (per cycle) |
+|---|---|---|---|---|
+| heap | 40 MB | 485 MB | 81 MB | 566 MB (47) |
+| logam append-only (`recycle_run_pages=0`) | **203 MB** | 648 MB | 203 MB | **851 MB (70)** |
+| logam recycling (default) | **54 MB** | 538 MB | 78 MB | 616 MB (51) |
+| logam + sparse >= 50% / 70% | 54 MB / 54 MB | 505 / 501 MB | 54 / 68 MB | 559 / 569 MB (46 / 47) |
+
+Recycling bounds the table at about 1.35x heap for about 1.09x heap's I/O. I do **not** claim a write win over
+heap for this pattern: heap also reuses only whole empty pages here. What recycling buys over append-only
+is a 3.8x smaller table and 28% less I/O; the extra ~14 MB over heap is range granularity.
+
+**Random-delete pattern (25% of all rows per cycle):** (written + extended)
+
+| variant | table | total (per cycle) |
 |---|---|---|
-| heap | 40 MB | 41 MB |
-| logam append-only (`recycle_run_pages=0`) | **202 MB** | 54 MB |
-| logam recycling (default) | **54 MB** | 45 MB |
-| logam + sparse >= 50% / 70% | 54 MB / 54 MB | 47 / 42 MB |
-
-Recycling bounds the table at about 1.35x heap for about 1.1x heap's writes. I do **not** claim a write
-win over heap for this pattern: heap also reuses only whole empty pages here. What recycling buys over
-append-only is a 3.7x smaller table; the extra ~14 MB over heap is range granularity.
-
-**Random-delete pattern (25% of all rows per cycle):**
-
-| variant | table | writes per cycle |
-|---|---|---|
-| heap | 54 MB | 148 MB |
-| logam append-only | 202 MB | 236 MB |
-| logam recycling (default) | 202 MB | 236 MB |
-| logam + sparse >= 50% empty | 77 MB | 154 MB |
-| logam + sparse >= 70% empty | 96 MB | 179 MB |
+| heap | 54 MB | 1,816 MB (151) |
+| logam append-only | 203 MB | 3,033 MB (252) |
+| logam recycling (default) | 203 MB | 3,034 MB (252) |
+| logam + sparse >= 50% empty | 77 MB | 1,906 MB (158) |
+| logam + sparse >= 70% empty | 97 MB | 2,254 MB (187) |
 
 Scattered holes never form runs of 32 empty pages, so recycling does nothing, and heap wins. Sparse
-reuse turns bloat into a dial: at 50% logam is near heap (1.4x size, +4% writes) but still not better.
+reuse turns bloat into a dial: at 50% logam is near heap (1.4x size, +5% I/O) but still not better.
 Most write volume here is delete stamps and VACUUM work, which scale with table size. **For random
 deletes use heap.**
 
@@ -177,12 +213,35 @@ relocator needs a heap-level primitive that does not exist in 17.5 or 19.0.
 
 ## 7a. Data-page writes: churn and counters (`bench/io.sh`, PG 19.0)
 
-`shared_buffers=16MB`, tables ~10x larger, writes from `pg_stat_io`, autovacuum off.
+`shared_buffers=16MB`, tables ~10x larger, `pg_stat_io`, autovacuum off. **Writes and extensions are shown
+separately**: my earlier tables summed writes only, and a third review pointed out that extension is counted
+in other columns. It matters most for churn, where heap reuses holes (extends nothing) and logam extends.
 
-| scenario | heap / UPDATE | logam / delta | ratio |
+| scenario | heap / UPDATE | logam |
+|---|---|---|
+| churn: delete half, VACUUM, insert 400k rows | 108 MB written + 0 extended = **108 MB** | 54 MB written + 54 MB extended = **108 MB** |
+
+**The "logam writes half" result was an accounting artifact.** logam flushes half as many pages, but it also
+grows the file by the same amount. Whether extension is a real device write depends on the platform: PostgreSQL
+zero-fills new pages (real writes) where `posix_fallocate` is unavailable, as on macOS, but on Linux
+`fallocate` normally makes it a metadata-only operation, in which case the data-page comparison (54 vs 108 MB)
+would stand. I could not test Linux, so the claim is withdrawn here and open on Linux.
+
+Counters, 2M random keys, 8 clients, 15 s, three ways of counting the same increments:
+
+| variant | txns | written + extended | vs UPDATE |
 |---|---|---|---|
-| churn: delete half, VACUUM, insert 400k rows | 108 MB (typical) | 54 MB | 2.0x |
-| 2M random keys, 8 clients, 15 s | 4,484 MB for 558,702 txns (8.0 KB/txn) | 182 MB for 609,473 txns (0.3 KB/txn), fold included | ~25x |
+| in-place UPDATE (heap) | 550,555 | 4,412 + 2 = **4,415 MB** | 1x |
+| delta rows on a **heap** table, fold `delete` | 614,468 | 334 + 31 = **365 MB** | 12x less |
+| delta rows on a **logam** table, fold `delete` | 615,491 | 332 + 34 = **366 MB** | 12x less |
+| delta rows on a heap table, fold `truncate` | 603,269 | 303 + 30 = **333 MB** | 13x less |
+| delta rows on a logam table, fold `truncate` | 620,740 | 300 + 34 = **334 MB** | 13x less |
+
+- The benefit is **entirely the counter algorithm**. Heap and logam delta tables are indistinguishable, so the
+  storage AM adds nothing measurable here, and the delta tables now default to `heap`.
+- The earlier "~25x (182 MB)" figure does not reproduce with the current code (300-366 MB); I do not know why the
+  earlier run was lower and have replaced it.
+- The MVCC-safe `DELETE` reclaim costs ~10% more data-page writes than `TRUNCATE` here (see section 8 for WAL).
 
 WAL for the churn case (17.5, Phase 1 code, not re-measured): heap 30 MB (14 MB full-page images) vs
 logam 16 MB (2.4 kB), because logam writes only new, initialised pages.
@@ -194,7 +253,7 @@ logam 16 MB (2.4 kB), because logam writes only new, initialised pages.
 | object | role |
 |---|---|
 | `hits_base (k, v)` | folded totals, **always bigint** (heap, fillfactor 70) |
-| `hits_delta (k, d, g)` | append-only increments, `PARTITION BY LIST (g)`, two partitions (logam by default) |
+| `hits_delta (k, d, g)` | append-only increments, `PARTITION BY LIST (g)`, two partitions (**heap by default**; pass `delta_am => 'logam'` to choose logam, which measured no different, section 7a) |
 | `hits (k, v)` | view: base + sum of deltas |
 
 An increment is `INSERT INTO hits_delta (k, d)`, or `logam_counter_add`, or batched with
@@ -209,23 +268,35 @@ read a state row per insert, a hot spot.)
 2. by default only the **retired** partition (not the one writers use now) is folded, so writers never
    wait for it; `force => true` folds both;
 3. `LOCK ... SHARE ROW EXCLUSIVE` waits for in-flight writers of that partition, then per-key sums are
-   upserted into base **in key order**, then the partition is `TRUNCATE`d;
+   upserted into base **in key order**, then the partition's rows are removed (see 5);
 4. the first lock wait (for in-flight writers) is bounded by `lock_wait` (default 2 s); on timeout the fold
    rolls back and returns -1;
-5. **truncation never queues.** `TRUNCATE` needs ACCESS EXCLUSIVE; a *queued* request blocks every new reader
-   of the view behind it, and a steady stream of readers would starve the fold. So the fold tries
-   `LOCK ... ACCESS EXCLUSIVE NOWAIT`; if readers are active it removes the rows with a plain `DELETE`
-   instead (row-level, safe under MVCC; VACUUM reclaims them). Measured with a reader holding the view for
-   6 s: the old behaviour held the TRUNCATE queued 2,045 ms and a reader arriving behind it waited
-   **1,715 ms**; the new fold finished in **122 ms**, other readers saw at most 53 ms, totals stayed exact.
+5. **reclaim is MVCC-safe by default.** `reclaim => 'delete'` (default) removes the rows with a plain `DELETE`.
+   Earlier versions used `TRUNCATE`, which PostgreSQL documents as not MVCC-safe, and I had not tested the
+   consequence: a `REPEATABLE READ` or `SERIALIZABLE` transaction whose snapshot predates a fold, and which has
+   not yet read the delta partition, takes its lock after the `TRUNCATE` commits and sees the partition empty
+   while still seeing the old base row. **Reproduced: such a reader got 100 where the answer is 150.** (My
+   earlier `NOWAIT` fallback only helped readers that already held a lock on the partition.) With `DELETE` the
+   old snapshot still sees both the old base row and the not-yet-deleted deltas, and reads 150 (`test/stress.sh`,
+   check 5). `reclaim => 'truncate'` remains as an opt-in: it is faster and leaves no dead rows, but is only
+   correct when no such long-snapshot readers exist. It never queues for the strong lock (a queued request
+   blocks every new reader of the view) and falls back to `DELETE` when readers are active. The delta
+   partitions get aggressive autovacuum settings because `DELETE` leaves dead rows.
+   Cost of the safe default, measured with autovacuum on (8 clients, 500k keys): throughput unchanged
+   (40.6k / 39.6k tps vs 40.3k / 40.7k for `truncate`), **WAL per increment +14%** (291-293 B vs 251-260 B),
+   data-page writes about +10%. Fold under a reader that holds the view for 6 s: finishes in under 100 ms,
+   readers never stall (no strong lock is needed).
 
 The key-order sort matters: with hash-order upserts the fold wrote 3.9 GB on the I/O benchmark; sorted,
 182 MB.
 
 **Correctness does not depend on the clock.** Whatever partition a row is in, the fold locks before it
-reads and truncates in the same transaction, so a row is either seen or waits. A skewed or jumping clock
-only changes which partition counts as "retired", i.e. whether a writer may wait. The fold refuses to run
-outside READ COMMITTED (a snapshot older than the lock would miss rows, then truncate them).
+reads and removes the rows in the same transaction, so a row is either seen or waits. A skewed or jumping
+clock only changes which partition counts as "retired", i.e. whether a writer may wait. The fold refuses to
+run outside READ COMMITTED (a snapshot older than the lock would miss rows). Note `now()` is the
+*transaction's* start time, so a long write transaction keeps writing to the partition of its start window and
+makes folds of that partition wait for it (they give up after `lock_wait` and report -1); a long loader
+therefore delays folding and lets a backlog build. Backlog is not bounded or reported by the code.
 
 **Throughput (8 clients, PG 19.0):**
 
@@ -237,7 +308,8 @@ outside READ COMMITTED (a snapshot older than the lock would miss rows, then tru
 | same, 32 clients | 196 tps | **9,223 tps** |
 
 Autocommit counters: no win in WAL or tps. Hot row in a longer transaction: 9x to 47x. Large key space:
-~25x fewer data-page writes (7a).
+~12x fewer data-page writes, all of it from the delta algorithm and none from the storage AM (7a). (The
+table above was measured with `TRUNCATE` folds; the safe default adds ~14% WAL per increment, see item 5.)
 
 **Operations.**
 - Schedule `SELECT logam_counter_fold('hits')` every few seconds from pg_cron or any loop. Because a
@@ -245,19 +317,32 @@ Autocommit counters: no win in WAL or tps. Hot row in a longer transaction: 9x t
   rolls back completely.
 - Reading the view costs O(pending deltas); fold often. A fold may leave up to one window of
   increments unfolded; they are still visible in the view.
-- While readers are active the fold falls back from `TRUNCATE` to `DELETE`, which costs per-row WAL (the
-  v1 cost) and dead tuples until VACUUM; it is the price of never stalling readers. A 3-generation
-  rotation would not change this (every retired partition still needs the strong lock), so it is not built.
+- The default fold deletes rows (WAL per row, dead tuples until autovacuum) so that old snapshots stay correct.
+  Use `reclaim => 'truncate'` only if no `REPEATABLE READ` / `SERIALIZABLE` transaction can predate a fold.
+  A generation-numbered design (rows carry a monotonic generation, a watermark in the base row says which
+  were applied, physical reclamation waits for the snapshot horizon) would give cheap AND safe reclaim and a
+  bounded backlog; it adds 8 bytes per delta row and is not built.
 - Increments are inserts, so `UPDATE hits SET v = v + 1` is unsupported. `value_type` is **smallint,
   integer or bigint only** (numeric/float would round silently through the bigint API and are rejected at
   create time). It is the type of ONE increment, stored compactly in the delta table, and a single
   increment that does not fit it is rejected on insert. Everything that adds increments up (fold, view,
   base total) is **bigint**: an earlier version cast the sum back to the value type, so three valid
   increments of 2,000,000,000 made an `integer` counter unreadable *and* unfoldable (found by a review,
-  confirmed, fixed, covered by a test). The remaining limit is bigint's own range. Key type is free.
+  confirmed, fixed, covered by a test). **Arithmetic semantics:** signed 64-bit, negative increments allowed;
+  the view and `logam_counter_get()` add exactly (numeric) and check only the final total, so increments that
+  sum past bigint are still readable when the total fits (tested); the fold's per-key sum of one generation
+  must itself fit bigint, otherwise that fold fails and the rows stay pending (an extreme edge, not wedged by
+  ordinary use). Key type is free.
 - Counter metadata is a registry table (`logam_counters`, dumped with the extension), not a comment, so
   editing the view's comment cannot break it. `logam_counter_drop(counter)` removes everything.
   The extension is now non-relocatable (it references its own schema explicitly).
+- Hardening from the third review: generated names (`<name>_base`, `_delta`, `_delta_0/1`) are validated
+  (a counter name over 55 bytes is rejected instead of being silently truncated to 63, which could make two
+  counters collide); NULL arguments raise clear errors; every function except `create` runs with a pinned
+  `search_path = pg_catalog, <extension schema>, pg_temp`; functions stay `SECURITY INVOKER` (not DEFINER).
+  Still not handled: renaming a counter's view or tables (breaks the name-keyed registry with a clear
+  "not a logam counter" error), and users writing directly to `*_base`/`*_delta` beyond the supported
+  `INSERT INTO *_delta (k, d)`.
 - The fold sets `lock_timeout` transaction-locally and restores the caller's value before returning.
 - Folds of one counter are serialized with `pg_try_advisory_xact_lock(hashtext('logam_counter_fold'),
   counter::oid::int)`. The review worried that casting the OID (uint32) to int wraps and collides; it
@@ -282,6 +367,14 @@ Autocommit counters: no win in WAL or tps. Hot row in a longer transaction: 9x t
 | `logam.cursor_slots` C initializer changed to 64 but the GUC boot value left at 16 | **assertion-enabled build** crashed every backend (`check_GUC_init`) | boot value fixed; a production build would have silently disagreed |
 | `LogamCursor`: 352 bytes, 13 padding bytes, hot fields over several cache lines | `clang -fdump-record-layouts` | section 13 |
 | integer counter wedged: sum of valid increments overflowed the value type in both the view and the fold | review claim, reproduced | bigint aggregation (section 8) |
+| delta-counter fold used `TRUNCATE`: `REPEATABLE READ` reader with an older snapshot read 100 instead of 150 | third review (Critical); reproduced with two sessions | MVCC-safe `DELETE` default, `truncate` opt-in, regression check in `test/stress.sh` |
+| cached block count stale after `ROLLBACK TO SAVEPOINT` (`could not read blocks 0..0`) | third review; reproduced with two sessions | subtransaction-abort callback invalidates cursors; stress check 6 |
+| range could exceed `logam.extend_pages` by up to 50% | third review; `Assert` tripped under mixed concurrent extenders | size capped; assertion kept |
+| float-to-`uint32` cast of `reltuples` (undefined for -1 / huge); FSM threshold of 100% could never match | third review, confirmed by reading | clamped |
+| heap's old cached target block survived when logam offered no page, so heap did not use its tail fallback | third review, confirmed by reading | target cleared; no-hint counter |
+| write accounting summed `pg_stat_io` writes but not `extend_bytes`: the churn "2x" is a tie once extension is counted | third review audit point; measured | benchmarks report both; claim withdrawn (7a) |
+| counter benefit attributed to the AM: heap and logam delta tables are identical | third review (heap-delta vs logam-delta); measured | delta tables default to heap |
+| generated counter names could be silently truncated at 63 bytes | third review, confirmed by reading | rejected over 55 bytes |
 | benchmark WAL figure doubled for one variant with `autovacuum=on` | investigated: low-throughput runs spread the same checkpoint full-page images over fewer transactions, and autovacuum of the previous variant's table inflates a global LSN difference | benchmarks vacuum and quiesce between variants; read WAL/txn only from runs with comparable tps |
 | `logam.dylib` built for PG 17 was installed into the PG 19 prefix (`Symbol not found: _LockBuffer`) | tests failed to create the extension | known: `make clean` between server versions (documented); not fixable inside PGXS |
 | counter benchmarks silently failed to recreate a counter (registry row left behind) | missing result lines | cleanup goes through the registry |
@@ -306,13 +399,30 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    `TRUNCATE` and `DROP` release space to the filesystem; whether that issues discards depends on the
    filesystem and mount options, which I did not inspect.
 5. An exiting backend can leave up to `extend_pages` unused pages per table until VACUUM reclaims them.
-6. A tuple larger than the room left on a cursor page skips that page's remainder (at most about the TOAST
-   threshold, ~2 kB). Fit is estimated with the tuple size capped at that threshold, because TOAST may
-   shrink it; if the estimate is too optimistic heap just extends the relation by one page.
+   Worst case is multiplicative: 500 backends each abandoning 64 pages on each of 10 tables is about
+   2.4 GiB of relation space (1.2 GiB at the default 32), and partitioned tables with many active partitions
+   multiply it again. Separating logical reservation from physical extension would remove it but needs a
+   PostgreSQL core change; not built. File extension itself is also real I/O where it zero-fills (7a).
+   Ranges are advisory, not exclusive reservations (section 4), and recycling does not scale to very large
+   relations (section 4, FSM sweep).
+6. A tuple larger than the room left on a cursor page skips that page's remainder. Fit is estimated with the
+   tuple size capped at the TOAST threshold (~2 kB), which is not a guarantee: a wide tuple of non-toastable
+   columns stays above it, and a compressed or out-of-line value can shrink it. An optimistic estimate makes
+   heap put the tuple on another page (now counted as a placement miss, and the page is re-read); heap never
+   overfills a page.
+   `COPY ... (FREEZE)`, `CREATE TABLE AS` and materialized views: COPY FREEZE is verified (the frozen load in
+   section 12 ran on logam with no later rewrites); CTAS and matview refresh use a BulkInsertState and bypass
+   range placement by design.
 7. Version dependence: the `rd_tableam` swap and the `heap_getnext` guard are not a public contract.
-   Re-run `make installcheck` on each major version.
+   Re-run `make installcheck` on each major version. The build now refuses PostgreSQL older than 17 and
+   warns on 18 (untested). An upstream heap-format compatibility capability would remove the swap.
 8. Several backends can pick the same recycled run (one run per backend is the goal, not a guarantee).
    That only shares page locks; it is correct.
+9. Not implemented, by design of this prototype: table-specific policy (no table AM reloptions in 17/19;
+   everything is a session GUC), adaptive policy selection, hot/cold lifetime classes, HOT-aware placement,
+   extent-aware VACUUM and writeback, device placement hints (FDP/ZNS), per-table and per-extent
+   observability views (only the per-backend `logam_stats()`), differential testing against heap, replication
+   and recovery fault-injection suites. The review's roadmap for these is credible; none of it is built.
 
 ## 12. Hint bits and freezing: where the other writes come from (`bench/hintbits.sh`)
 
@@ -338,9 +448,17 @@ each phase, autovacuum off:
   insert-only data, and it needs no new code.
 - P3 (`VACUUM`) wrote nothing on this build; I did not investigate why (all-visible was apparently
   already set), so do not assume the same on other versions.
-- Consequence for Phase 3: its main selling points (no `xmax`, no hint bits) address a cost that
-  `COPY FREEZE` already removes for the bulk-load case. Build it only for workloads that cannot load frozen.
-  Without checksums the WAL half disappears but the data-page half does not (not measured here).
+- Consequence for Phase 3: `COPY ... (FREEZE)` removes this cost only for bulk loads into a *new* table or
+  partition. Ordinary transactional ingestion into existing relations cannot use it and pays all three
+  writes, so this experiment shows a large opportunity for ordinary inserts as much as it weakens the case
+  for a new storage format. The three-write pattern is also not a constant: the experiment forces a
+  checkpoint between phases, and with normal checkpoint timing some of the writes combine. An extent must
+  not be treated as frozen merely because its inserting transactions committed: older snapshots and the
+  visibility horizon still matter. Cheaper steps than Phase 3 (sealing append extents, grouping maintenance
+  per extent) are plausible and unbuilt.
+  Without checksums the hint-bit WAL disappears **only if `wal_log_hints` is also off** (either setting
+  logs hint-bit page changes; this cluster had checksums on and `wal_log_hints` off), and the data-page half
+  never disappears (not measured here).
 
 ## 13. Alignment audit (CPU words, cache lines, SSD)
 
@@ -405,13 +523,62 @@ A reviewer's list of concerns, checked against the code before acting on any of 
 | add an explicit `logam--1.1.sql` | the file existed, but it was a hand-concatenated copy, which *can* drift: the Makefile now generates it from `logam--1.0.sql` + `logam--1.0--1.1.sql` |
 | run real-world I/O validation | done as far as this platform allows (section 17), still open on Linux/NVMe |
 
+### 14c. Third review (`analysis.txt`): verdicts, with what was reproduced
+
+That review was a static read of the source. Its concrete claims were checked by running them; its roadmap
+(EFSM, FDP, extent classes, adaptive policy, LSM engine) is architecture advice and is addressed in sections 4,
+10 and 15, not implemented.
+
+| claim | verdict |
+|---|---|
+| **4.1 `TRUNCATE` breaks snapshot consistency (Critical)** | **True, reproduced**: `REPEATABLE READ` reader got 100, correct 150. Default fold is now MVCC-safe; `truncate` is opt-in |
+| **3.2 cached block count stale after savepoint rollback** | **True, reproduced**: `could not read blocks 0..0 ... read only 0 of 8192 bytes`. Fixed with a subtransaction-abort callback |
+| **3.4 range can exceed the configured maximum** | **True**: an `Assert` tripped under mixed concurrent extenders (it needs unaligned relation lengths, so single-writer tests never hit it). Fixed |
+| **20 write accounting excludes relation extension** | **True and it changes a conclusion**: the churn "2x" is a tie (108 vs 108 MB) once `extend_bytes` is counted; withdrawn (7a). TTL conclusions survive |
+| **21 separate the counter algorithm from the AM** | **True**: heap and logam delta tables are indistinguishable (365 vs 366 MB). The benefit is algorithmic; delta tables default to heap |
+| 3.9 `reltuples` float cast; FSM threshold can never match; stale heap target | true, fixed (clamps; target cleared) |
+| 3.6 estimate not conservative; no post-insert feedback | partly: the estimate can be optimistic (heap never overfills). Feedback and a miss counter added |
+| 4.5 intermediate arithmetic can overflow even if the total fits | true for the view/`get` (fixed: exact numeric, one final check); the fold's per-key generation sum must still fit bigint (documented) |
+| 4.6 lifecycle: long names, NULLs, unqualified calls | long names (silent 63-byte truncation) and NULLs fixed; `search_path` pinned; rename and direct-write handling not done |
+| 25 stale text claims inserts "always go to the relation tail" | true, fixed (extension and AM descriptions); version guards and header dependency added |
+| 12 wal_log_hints wording; Phase 3 conclusion too strong | fair, wording corrected (section 12) |
+| 5 "read-modify-write in the FTL" oversimplified | fair, corrected (section 1) |
+| 3.1 ranges are not exclusive reservations | true and documented as advisory (section 4); a shared directory is not built |
+| 3.3 FSM recycling does not scale | true, quantified (section 4); not fixed |
+| 3.5 pre-extension strands space / extra writes | true, quantified (section 10); a core change is needed to fix it properly |
+| 3.7 bulk insert splits batches | by design to follow the cursor; COPY FREEZE verified; CTAS/matview bypass |
+| 3.8 `rd_tableam` swap is fragile | agreed, unchanged (needs an upstream change) |
+| 4.2 `now()` is transaction start; lifecycle and backlog | true: documented (section 8); generation-numbered design described, not built |
+| 4.3 / 4.4 reads O(pending); fold unbounded | true, already documented; no execution budget or bounded folding built |
+| 4.7 split the counters into their own extension | reasonable, not done; they now work on heap |
+| 24 correctness suite too thin (row counts can cancel out) | true: differential testing against heap, recovery/replication fault injection are not built |
+| 23 / 22 Linux + NVMe validation, steady-state, device WAF | not done; no NAND counter is available here and I did not claim one |
+| 26 observability views | only per-backend `logam_stats()` exists |
+
 ## 15. Phase 3 (design only): true log-structured segments
 
-Fixed-size append-only segments, visibility from a per-segment commit-xid map, deletes as tombstones in a
-separate log, whole-segment reclamation by a compactor; needs its own relation layout, custom WAL
-(`RegisterCustomRmgr`) and visibility code. Section 12 shows hint bits and freezing are two thirds of an
-insert-only table's writes, but that `COPY (FREEZE)` into a new partition already removes them, so the case for
-Phase 3 is weak unless data cannot be loaded frozen.
+Phase 3 as sketched (fixed-size append-only segments, a per-segment commit-xid map, tombstones, a compactor) is a list
+of building blocks, **not a storage-engine design**. A review rightly lists what is unresolved before it could be
+built; this project has answered none of it:
+
+- **Tuple identity.** Existing index AMs store `(block, offset)`. Moving a tuple during compaction needs either
+  index updates (index and WAL amplification), forwarding pointers, or stable logical TIDs with an indirection map
+  that itself must not become a random-write structure and must fit PostgreSQL's TID representation.
+- **Visibility.** A commit map is not enough: it must reproduce subtransactions, aborts, command ids,
+  READ COMMITTED / REPEATABLE READ / SERIALIZABLE (SSI), tuple locks, multixacts, prepared transactions,
+  speculative insertion, unique checks, wraparound, snapshot horizons, replication and logical decoding.
+- **Cleaner cost.** Compaction is itself write amplification: cleaning a segment whose live fraction is `u` copies
+  `u` per unit recovered, total about `1/(1-u)` (80% live: 5x, 90%: 10x, 95%: 20x). Without cost-benefit selection,
+  hot/cold separation and a reserved free-space floor, a log-structured engine can be worse than heap for endurance.
+- **WAL and recovery.** Custom resource-manager records for segment creation, append, version creation,
+  tombstones, sealing, relocation, mapping publication, retirement and reclamation, with a strict ordering
+  protocol (a source segment cannot be reclaimed until old snapshots, replication and crash recovery no longer
+  need it), and the extension must be loadable on every replaying server.
+
+Section 12 shows hint bits and freezing are two thirds of an insert-only table's writes. `COPY (FREEZE)` removes
+that only for bulk loads into new tables, so the opportunity is real for ordinary ingestion; but it argues for
+cheaper steps first (sealed extents, grouped maintenance), not for a new format. Phase 3 stays design-only and
+should live in a separate branch so that heap-compatible improvements do not depend on it.
 
 ## 17. Production-like validation (fsync=on, autovacuum=on, io settings, device I/O)
 
@@ -427,7 +594,7 @@ flush, so `fsync=on` is a weaker durability test than on Linux.
 | counters, 500k keys autocommit, 3 repeats | tps ranged 16k to 39k **for every variant**; no AM difference resolvable; delta view sum exact in all 3 runs |
 | TTL pattern, 8 cycles, table size under autovacuum | heap 40 MB, logam recycling 54-62 MB, append-only 149 MB |
 | device MB (`iostat`) for the same TTL runs, forward and reversed order | heap 317-333, recycling 320-349, append-only 520-549 (one heap outlier of 508 on the first run of a session) |
-| `io_method=sync` + `io_combine_limit=8kB` vs default `worker` + 128kB | churn writes **identical** (heap 13,825 writes / 108 MB, logam 6,921 / 54 MB); logam insert tps 16.7k vs 17.3k; heap's tps varied 9.5k to 13.7k |
+| `io_method=sync` + `io_combine_limit=8kB` vs default `worker` + 128kB | churn *writes* **identical** under both (heap 13,825 writes / 108 MB, logam 6,921 / 54 MB; writes only, extension excluded, see 7a); logam insert tps 16.7k vs 17.3k; heap's tps varied 9.5k to 13.7k |
 
 What this does and does not show:
 - The earlier conclusions survive `fsync=on` and `autovacuum=on`: larger-statement inserts favour logam,
@@ -448,7 +615,9 @@ What this does and does not show:
 ```sh
 make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=/path/to/pg_config
 make installcheck PG_CONFIG=/path/to/pg_config      # against a running server; run `make clean` between server versions
-test/stress.sh                                       # self-checking concurrency tests (exit 1 on failure)
+test/stress.sh                                       # self-checking two-session and concurrency tests (exit 1 on failure):
+                                                     #   lock_timeout, exact sums, fold vs readers, stale cursors,
+                                                     #   REPEATABLE READ snapshot safety, savepoint rollback
 ```
 
 ```sql
@@ -459,7 +628,8 @@ SELECT logam_counter_create('hits');                 -- bigint key/value, 10 s w
 INSERT INTO hits_delta (k, d) VALUES (42, 1);
 SELECT logam_counter_add_many('hits', ARRAY[1,2,3]::bigint[]);
 SELECT * FROM hits;
-SELECT logam_counter_fold('hits');                   -- schedule this every few seconds
+SELECT logam_counter_fold('hits');                   -- schedule this every few seconds (MVCC-safe reclaim by default)
+SELECT * FROM logam_stats();                         -- this backend's placement counters (hits, misses, ranges)
 ```
 
 On macOS, if the SDK path recorded in `pg_config` no longer exists, add `PG_SYSROOT=$(xcrun --show-sdk-path)`.
