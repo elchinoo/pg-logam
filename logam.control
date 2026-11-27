@@ -1,0 +1,5 @@
+comment = 'Append/log-friendly table access method (sequential tail placement, heap-compatible)'
+default_version = '1.1'
+module_pathname = '$libdir/logam'
+relocatable = false
+trusted = false

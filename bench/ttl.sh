@@ -1,0 +1,51 @@
+#!/bin/sh
+# Bloat vs SSD writes over repeated insert / expire / VACUUM cycles.
+# Each cycle inserts 100k rows (~13 MB) and expires old rows so ~300k stay live (~40 MB).
+#   mode=ttl     expire the OLDEST rows (log retention; whole pages become empty)
+#   mode=random  expire a RANDOM 25% of all rows each cycle (holes scattered everywhere)
+# Needs autovacuum=off (pg_stat_io is global) and a small shared_buffers.
+# Usage: PGHOST=.. PGPORT=.. bench/ttl.sh [ttl|random] [cycles]
+MODE=${1:-ttl}; CYC=${2:-12}; DB=postgres
+q() { psql -X -q -At -d "$DB" "$@"; }
+# DEVICE=disk0 adds device-level MB written+read by the whole machine during the cycles (iostat), an
+# indicative number only: it includes WAL, the OS and anything else running.
+devmb() { [ -n "$DEVICE" ] && iostat -Id "$DEVICE" 2>/dev/null | tail -1 | awk '{print $3}'; }
+q -c "CREATE EXTENSION IF NOT EXISTS logam" >/dev/null 2>&1
+[ "$(q -c 'show autovacuum')" = on ] && echo "WARNING: autovacuum=on, numbers will be contaminated"
+run() { # label am [guc settings]
+  T=ttl_t
+  q -c "DROP TABLE IF EXISTS $T" -c "CREATE TABLE $T (id bigint, payload text) USING $2" >/dev/null
+  q -c "INSERT INTO $T SELECT g, repeat('x',100) FROM generate_series(1,300000) g" -c "CHECKPOINT" -c "CHECKPOINT" -c "SELECT pg_stat_reset_shared('io')" >/dev/null
+  next=300001
+  D0=$(devmb); T0=$(perl -MTime::HiRes=time -e 'printf "%.1f", time')
+  for c in $(seq 1 $CYC); do
+    if [ $MODE = ttl ]; then DEL="DELETE FROM $T WHERE id < $next - 300000 + 100000"; else DEL="DELETE FROM $T WHERE random() < 0.25"; fi
+    # keep the live set near 300k: ttl removes oldest 100k; random removes ~25% (steady state ~400k live, noted below)
+    q -c "$3" -c "INSERT INTO $T SELECT g, repeat('y',100) FROM generate_series($next, $next+99999) g" -c "$DEL" -c "VACUUM $T" >/dev/null
+    next=$((next+100000))
+  done
+  q -c "CHECKPOINT" -c "SELECT pg_stat_force_next_flush()" >/dev/null
+  T1=$(perl -MTime::HiRes=time -e 'printf "%.1f", time'); sleep 2; D1=$(devmb)
+  [ -n "$DEVICE" ] && DEVOUT="  device=$(echo "$D1 - $D0" | bc | cut -d. -f1) MB" || DEVOUT=""
+  printf '  [%ss wall]\n' "$(echo "$T1 - $T0" | bc)" >/dev/null
+  printf '%-34s table=%4s MB  live=%7s rows  writes=%5s MB  (%s MB/cycle)\n' "$1" \
+    "$(q -c "SELECT round(pg_relation_size('$T')/1048576.0)")" "$(q -c "SELECT count(*) FROM $T")" \
+    "$(q -c "SELECT round(sum(write_bytes)/1048576.0) FROM pg_stat_io WHERE object='relation'")" \
+    "$(q -c "SELECT round(sum(write_bytes)/1048576.0/$CYC) FROM pg_stat_io WHERE object='relation'")"
+  [ -n "$DEVOUT" ] && echo "                                     $DEVOUT"
+}
+echo "== mode=$MODE, $CYC cycles, shared_buffers=$(q -c 'show shared_buffers') =="
+# VARIANTS=all (default) or VARIANTS=sparse to skip the first three; ORDER=rev runs recycling, append-only, heap
+if [ "${ORDER:-fwd}" = rev ]; then
+run "logam recycling (default)"         logam "SELECT 1"
+run "logam append-only (recycle off)"   logam "SET logam.recycle_run_pages = 0"
+run "heap"                              heap  "SELECT 1"
+exit 0
+fi
+if [ "${VARIANTS:-all}" = all ]; then
+run "heap"                              heap  "SELECT 1"
+run "logam append-only (recycle off)"   logam "SET logam.recycle_run_pages = 0"
+run "logam recycling (default)"         logam "SELECT 1"
+fi
+run "logam + sparse reuse >= 50% empty" logam "SET logam.reuse_min_free_pct = 50"
+run "logam + sparse reuse >= 70% empty" logam "SET logam.reuse_min_free_pct = 70"
