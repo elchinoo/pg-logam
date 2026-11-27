@@ -326,6 +326,8 @@ logam_cursor_forget(LogamCursor *c, Oid relid, const RelFileLocator *locator)
 	c->relid = relid;
 	c->locator = *locator;
 	c->policy_gen = logam_policy_gen;
+	c->est_blk = InvalidBlockNumber;
+	c->admitted_blk = InvalidBlockNumber;
 }
 
 static LogamCursor *
@@ -391,6 +393,7 @@ logam_cursor_policy_reset(LogamCursor *c)
 	c->backoff_us = 0;
 	c->vac_sig = 0;
 	c->est_blk = InvalidBlockNumber;
+	c->admitted_blk = InvalidBlockNumber;
 	c->policy_gen = logam_policy_gen;
 	ST_INC(ST_CURSOR_POLICY_RESETS);
 }
@@ -824,6 +827,7 @@ logam_prepare_target(Relation rel, Size needed, Size consume,
 			c->nlist = 0;
 			c->li = 0;
 			c->pend_len = 0;
+			c->admitted_blk = InvalidBlockNumber;
 			if (c->scan_pos >= nb)
 				c->scan_pos = 0;
 		}
@@ -832,7 +836,8 @@ logam_prepare_target(Relation rel, Size needed, Size consume,
 		c->est_blk = InvalidBlockNumber;
 	}
 
-	for (guard = 0; guard < 4; guard++)
+	/* Try the existing range and then up to four newly acquired ranges. */
+	for (guard = 0; guard <= 4; guard++)
 	{
 		while (c->cur < c->end && c->cur < c->nblocks)
 		{
@@ -875,9 +880,10 @@ logam_prepare_target(Relation rel, Size needed, Size consume,
 			*requested = c->cur;
 			return free;
 		}
-		if (!logam_acquire_range(rel, c, &c->nblocks, fallback))
+		if (guard == 4 || !logam_acquire_range(rel, c, &c->nblocks, fallback))
 			break;
 		c->est_blk = InvalidBlockNumber;
+		c->admitted_blk = InvalidBlockNumber;
 	}
 
 	if (*fallback)
@@ -968,7 +974,7 @@ logam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 		logam_prepare_target(relation, logam_need(relation, bytes),
 							 bytes + sizeof(ItemIdData), &requested, &fallback);
 		if (fallback)
-			o &= ~TABLE_INSERT_SKIP_FSM;
+			o = options;
 	}
 
 	heap_methods->tuple_insert(relation, slot, cid, o, bistate);
@@ -999,7 +1005,7 @@ logam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
 		logam_prepare_target(relation, logam_need(relation, bytes),
 							 bytes + sizeof(ItemIdData), &requested, &fallback);
 		if (fallback)
-			o &= ~TABLE_INSERT_SKIP_FSM;
+			o = options;
 	}
 
 	heap_methods->tuple_insert_speculative(relation, slot, cid, o, bistate, specToken);
@@ -1069,7 +1075,7 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 		{
 			n = ntuples - done;	/* no hint: let heap bulk-extend the rest */
 			if (fallback)
-				po &= ~TABLE_INSERT_SKIP_FSM;
+				po = options;
 		}
 
 		/* heap prefers the BulkInsertState's current page over our hint */

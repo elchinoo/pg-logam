@@ -410,6 +410,30 @@ SELECT (SELECT count(*) FROM dif_h) = (SELECT count(*) FROM dif_l) AS same_count
                               UNION ALL (SELECT * FROM dif_l EXCEPT ALL SELECT * FROM dif_h)) d) AS differing_rows;
 DROP TABLE dif_h, dif_l;
 
+-- A stale FSM entry for block zero still needs admission on a fresh cursor.
+CREATE TABLE admission_probe (payload text) USING logam;
+ALTER TABLE admission_probe ALTER COLUMN payload SET STORAGE PLAIN;
+SET logam.reuse_free_space = on;
+INSERT INTO admission_probe VALUES ('seed');
+DELETE FROM admission_probe;
+VACUUM (TRUNCATE FALSE) admission_probe;
+INSERT INTO admission_probe VALUES (repeat('a', 1200));
+BEGIN;
+SET LOCAL logam.reuse_free_space = off;
+SET LOCAL logam.recycle_run_pages = 0;
+SET LOCAL logam.reuse_min_free_pct = 90;
+SET LOCAL logam.fsm_fallback = off;
+DO $$
+BEGIN
+    PERFORM logam_stats_reset();
+    INSERT INTO admission_probe VALUES ('probe');
+    IF logam_test_st('stale_fsm_entries') IS DISTINCT FROM 1 THEN
+        RAISE EXCEPTION 'recycled block zero was not checked against the admission threshold';
+    END IF;
+END $$;
+COMMIT;
+RESET logam.reuse_free_space;
+DROP TABLE admission_probe;
 DROP FUNCTION logam_test_st(text);
 DROP TABLE ttl, ff;
 DROP TABLE l, c, ctas, big, p_heap, p_log, ev;
