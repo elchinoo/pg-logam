@@ -575,6 +575,9 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    not 32). VACUUM records those empty pages in the FSM, so they are reused afterwards, but an insert-only table
    waits for autovacuum's insert threshold and trailing truncation takes only a contiguous empty suffix. There is
    no per-relation growth budget and no report of growth versus reusable space.
+   Abandoned pages never enter WAL, so a physical replica or PITR copy can be smaller than the primary by
+   up to the abandoned-range slack (32-188 KB measured after burst inserts; `test/qualify.sh` asserts the
+   bound). Content is identical; the difference stays within that slack.
    Worst case is multiplicative: 500 backends each abandoning 64 pages on each of 10 tables is about
    2.4 GiB of relation space (1.2 GiB at the default 32), and partitioned tables with many active partitions
    multiply it again. Separating logical reservation from physical extension would remove it but needs a
@@ -598,8 +601,9 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    That only shares page locks; it is correct.
 9. **Diagnostic extensions** (PG 19.0, `test/compat.sh`): `amcheck` B-tree checks, `pageinspect` and all of
    `pg_visibility` work on a logam table; **`verify_heapam`, `pgstattuple` and `pgstattuple_approx` fail with
-   "only heap AM is supported"** because they check the access method's identity. `pg_repack`, `pg_squeeze`
-   and `pg_upgrade` were not tested (not available here).
+   "only heap AM is supported"** because they check the access method's identity. `pg_repack` and
+   `pg_squeeze` were not tested; `pg_upgrade --link` across 17.12 -> 18.7 -> 19.0 with logam tables and
+   counters passes in `test/qualify.sh`.
 10. **Linux extension behaviour is unmeasured and depends on logam's own sizes**: `md.c` takes the
    `posix_fallocate` path only for extensions of more than 8 blocks per call, so the 2/4/8-page ranges and any
    pin-limited pieces write zeros even on Linux (section 4). The `extension_calls_*` counters are there to
@@ -610,12 +614,17 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    fleet-wide kill switch that sessions pick up on their next insert (placement reverts to plain heap; the cloned
    AM, TOAST choice and index-build wrappers stay). Pooled sessions keep any `SET` the previous client made; use
    `RESET ALL`/`DISCARD ALL` in the pooler. There is no per-table opt-out except choosing `USING heap`.
-12. **Qualification not done** (none of it was in scope of an extension-only prototype): prepared transactions
-   across a crash, ENOSPC part-way through a range, cancellation during relation extension, relation
-   segment-boundary crossings, replication/promotion/PITR/`pg_upgrade` runs, `pg_dump`/restore of a database with
-   logam tables and counters, many-hundred-backend growth, serializable (SSI) workloads, and any device-level
-   endurance measurement. PG 17.5 and 19.0 are exercised by the suites; 17.2 and 18.4 were exercised by the
-   reviewer, and the suites have since also passed on 17.12 and 18.7 (Linux x86-64, assert builds).
+12. **Qualification covered by `test/qualify.sh`** (throwaway clusters; PG 17.12/18.7/19.0 on Linux x86-64,
+   assert builds): physical streaming replication and promotion, base backup + PITR to a restore point,
+   `pg_dump`/restore (the counter registry is `pg_extension_config_dump`'d, so counters keep working after a
+   logical restore), `pg_upgrade --link` 17 -> 18 -> 19, crash recovery (kill -9; recovery replays exactly
+   the committed prefix), and ENOSPC — a full data volume errors the statement and the server resumes after
+   space is freed, a full WAL volume PANICs and crash-loops until space is freed (both on small loop-mounted
+   ext4 volumes). **Still not covered:** prepared transactions across a crash, cancellation during relation
+   extension, relation segment-boundary crossings, many-hundred-backend growth, serializable (SSI) workloads,
+   hosted platforms, and any device-level endurance measurement. PG 17.5 and 19.0 are exercised by the
+   suites; 17.2 and 18.4 were exercised by the reviewer, and the suites have since also passed on 17.12 and
+   18.7.
 13. Not implemented, by design of this prototype: table-specific policy (no table AM reloptions in 17/19;
    everything is a session GUC), adaptive policy selection, hot/cold lifetime classes, HOT-aware placement,
    extent-aware VACUUM and writeback, device placement hints (FDP/ZNS), per-table and per-extent
@@ -637,6 +646,11 @@ test/review.py DB   # (scratch database) focused evidence probes: advisory-lock 
                     # ordinary-role provisioning (needs a superuser)
 test/review-ingest.sql / test/review-retention.sql
                     # WAL/checkpoint measurement fixtures for a disposable cluster
+test/qualify.sh     # throwaway clusters, no running server needed: streaming replication + promotion, base
+                    # backup + PITR, pg_dump/restore, pg_upgrade --link across PG_CONFIGS, crash recovery
+                    # (kill -9), ENOSPC on data and WAL volumes (loop-mounted ext4 via udisks; the enospc
+                    # area is skipped without udisksctl/debugfs).  PG_CONFIGS="...17... ...18... ...19..."
+                    # test/qualify.sh [replication|pitr|upgrade|crash|enospc]...
 ```
 
 `logam--1.1.sql`, `logam--1.2.sql` and `logam--1.3.sql` are **generated** by `make` (PGXS `DATA_built`) from the
@@ -953,7 +967,8 @@ What this does and does not show:
   Append-only's extra ~200 MB is real (its table is 109 MB larger); heap vs recycling is a tie.
 - Throughput under `fsync=on` on this laptop is noisy (+/-50% between identical runs). Single runs of
   anything close are not evidence; the differences quoted above are the ones that repeated.
-- Still untested: Linux, `io_uring`, discard/TRIM, NVMe SMART or NAND-write counters, multi-TB tables,
-  replication. PG 18 is covered by the reviewer's 18.4 run and by a local 18.7 run of these suites
-  (section 14f).
+- Still untested: Linux performance numbers, `io_uring`, discard/TRIM, NVMe SMART or NAND-write counters,
+  multi-TB tables. Replication, PITR, `pg_dump`, `pg_upgrade`, crash recovery and ENOSPC are covered on
+  Linux by `test/qualify.sh` (section 10, item 12). PG 18 is covered by the reviewer's 18.4 run and by a
+  local 18.7 run of these suites (section 14f).
 
