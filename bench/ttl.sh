@@ -5,6 +5,7 @@
 #   mode=random  expire a RANDOM 25% of all rows each cycle (holes scattered everywhere)
 # Needs autovacuum=off (pg_stat_io is global) and a small shared_buffers.
 # Usage: PGHOST=.. PGPORT=.. bench/ttl.sh [ttl|random] [cycles]
+[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
 MODE=${1:-ttl}; CYC=${2:-12}; DB=postgres
 q() { psql -X -q -At -d "$DB" "$@"; }
 # DEVICE=disk0 adds device-level MB written+read by the whole machine during the cycles (iostat), an

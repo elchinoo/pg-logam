@@ -8,6 +8,7 @@
 # Each variant runs on a freshly created table in FRESH connections (settings via PGOPTIONS), REPS
 # times in rotating order, and reports the median tps plus the extension-lock waits seen.
 # Usage: PGHOST=.. PGPORT=.. bench/baseline.sh [clients] [rows_per_stmt] [seconds] [reps]
+[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
 C=${1:-8}; ROWS=${2:-200}; SECS=${3:-8}; REPS=${4:-3}; DB=postgres; T=$(mktemp -d)
 q() { psql -X -q -At -d "$DB" "$@"; }
 q -c "CREATE EXTENSION IF NOT EXISTS logam" >/dev/null 2>&1

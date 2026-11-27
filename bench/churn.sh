@@ -5,6 +5,7 @@
 #   3. insert M new rows; report WAL bytes, full-page-image bytes (pg_walinspect) and
 #      the number of distinct pages that received the new rows
 # Usage: PGHOST=.. PGPORT=.. bench/churn.sh [dbname]
+[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
 DB=${1:-postgres}
 psql -X -q -d "$DB" -c "CREATE EXTENSION IF NOT EXISTS logam" -c "CREATE EXTENSION IF NOT EXISTS pg_walinspect" 2>/dev/null
 for am in heap logam; do

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Counter workload: in-place UPDATE (heap, logam) vs delta rows + background fold.
 # Usage: PGHOST=.. PGPORT=.. bench/counter.sh [dbname] [keys] [seconds] [clients] [fold_interval_s]
+[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
 DB=${1:-postgres}; KEYS=${2:-10}; SECS=${3:-10}; CLIENTS=${4:-8}; FOLD_EVERY=${5:-1}
 T=$(mktemp -d)
 # RECLAIM=truncate loads the benchmark-only TRUNCATE fold (bench/unsafe_fold.sql); the default is the real, MVCC-safe fold
@@ -35,7 +36,8 @@ run() { # label script [folder]
   E=$(psql -X -At -d "$DB" -c "select pg_current_wal_insert_lsn()")
   N=$(echo "$OUT" | sed -n 's/.*actually processed: //p'); TPS=$(echo "$OUT" | sed -n 's/^tps = \([0-9.]*\).*/\1/p')
   W=$(psql -X -At -d "$DB" -c "select pg_wal_lsn_diff('$E','$S')::bigint")
-  printf '%-28s tps=%-9s txns=%-8s wal=%6s MB  wal/txn=%s B\n' "$1" "$TPS" "$N" "$((W/1048576))" "$((W/N))"
+  case $N in ''|*[!0-9]*) N=0;; esac   # pgbench failure leaves N empty; report instead of crashing
+  printf '%-28s tps=%-9s txns=%-8s wal=%6s MB  wal/txn=%s B\n' "$1" "$TPS" "$N" "$((W/1048576))" "$([ $N -gt 0 ] && echo $((W/N)) || echo -)"
 }
 echo "keys=$KEYS clients=$CLIENTS seconds=$SECS"
 run "UPDATE heap"            $T/cu_heap.sql

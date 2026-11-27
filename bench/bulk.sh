@@ -6,6 +6,7 @@
 # Each variant runs in a fresh connection, REPS times in rotating order.  Reports median wall time,
 # WAL bytes, resulting pages and relation extension bytes.   Needs autovacuum=off.
 # Usage: PGHOST=.. PGPORT=.. bench/bulk.sh [rows] [reps]
+[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
 ROWS=${1:-1500000}; REPS=${2:-3}; DB=postgres; T=$(mktemp -d)
 q() { psql -X -q -At -d "$DB" "$@"; }
 ms() { perl -MTime::HiRes=time -e 'printf "%d", time*1000'; }

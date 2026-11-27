@@ -143,7 +143,10 @@ BEGIN
      WHERE attrelid = delta_oid AND attname = 'g' AND NOT attisdropped;
     IF (SELECT relkind FROM pg_class WHERE oid = base_oid) <> 'r'
        OR (SELECT relkind FROM pg_class WHERE oid = delta_oid) <> 'p'
-       -- exactly the two partitions logam_counter_create made, in the counter's schema, with their bounds
+       -- exactly the two partitions logam_counter_create made, in the counter's schema, with their
+       -- bounds.  The bounds are compared against pg_get_expr's rendering of a smallint list
+       -- partition bound; if a future PostgreSQL formats it differently this check rejects a valid
+       -- counter, i.e. it fails closed (refuses to fold), never open.
        OR (SELECT count(*) FROM pg_inherits WHERE inhparent = delta_oid) <> 2
        OR (SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
             WHERE i.inhparent = delta_oid AND c.relnamespace = nsp_oid
@@ -268,21 +271,18 @@ BEGIN
         n := n + k;
 
         -- Keys whose pending total alone exceeds bigint (the base may bring the final value back
-        -- into range): exact arithmetic, checked per key.
+        -- into range): exact arithmetic.  A final value that does not fit raises
+        -- numeric_value_out_of_range in the cast below; the outer exception handler rolls the
+        -- whole fold back and reports it with a key name.
         FOR big IN EXECUTE format($q$
             SELECT k, sum(d)::numeric AS t FROM (%s) u GROUP BY k
             HAVING sum(d)::numeric NOT BETWEEN -9223372036854775808 AND 9223372036854775807
             ORDER BY k$q$, src)
         LOOP
-            BEGIN
-                EXECUTE format('INSERT INTO %s (k, v) VALUES ($1, 0) ON CONFLICT (k) DO NOTHING', p.base)
-                  USING big.k;
-                EXECUTE format('UPDATE %s SET v = (v::numeric + $2)::bigint WHERE k = $1', p.base)
-                  USING big.k, big.t;
-            EXCEPTION WHEN numeric_value_out_of_range THEN
-                RAISE EXCEPTION 'counter %: the value for key % would exceed bigint; nothing was folded', counter, big.k
-                    USING ERRCODE = 'numeric_value_out_of_range';
-            END;
+            EXECUTE format('INSERT INTO %s (k, v) VALUES ($1, 0) ON CONFLICT (k) DO NOTHING', p.base)
+              USING big.k;
+            EXECUTE format('UPDATE %s SET v = (v::numeric + $2)::bigint WHERE k = $1', p.base)
+              USING big.k, big.t;
             n := n + 1;
         END LOOP;
 

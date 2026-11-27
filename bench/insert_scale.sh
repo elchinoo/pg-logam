@@ -1,5 +1,6 @@
 #!/bin/sh
 # Insert-only scaling and wait events: heap vs logam. Usage: bench/insert_scale.sh [clients...]
+[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
 DB=postgres; SECS=${SECS:-8}; T=$(mktemp -d)
 q() { psql -X -q -At -d "$DB" "$@"; }
 q -c "CREATE EXTENSION IF NOT EXISTS logam" >/dev/null 2>&1

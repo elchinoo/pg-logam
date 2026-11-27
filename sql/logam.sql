@@ -48,9 +48,21 @@ COPY c FROM STDIN;
 \.
 SELECT * FROM c ORDER BY a;
 
+-- CTAS and matview refresh insert row by row through tuple_insert with a BulkInsertState,
+-- which logam deliberately leaves to heap (no range placement).  Pin that down: after a
+-- reset, all 500 CTAS rows went through logam's tuple_insert (insert_calls) but none of
+-- them asked for a page (placement_rows = 0).
+SELECT logam_stats_reset();
 CREATE TABLE ctas USING logam AS SELECT g AS a FROM generate_series(1, 500) g;
 SELECT count(*), a.amname FROM ctas, pg_class k, pg_am a
  WHERE k.relname = 'ctas' AND a.oid = k.relam GROUP BY a.amname;
+DO $$
+BEGIN
+    IF logam_test_st('insert_calls') IS DISTINCT FROM 500
+       OR logam_test_st('placement_rows') IS DISTINCT FROM 0 THEN
+        RAISE EXCEPTION 'CTAS should bypass logam placement (tuple_insert with a BulkInsertState)';
+    END IF;
+END $$;
 
 CREATE TABLE big (id int, doc text) USING logam;
 INSERT INTO big SELECT g, repeat(md5(g::text), 2000) FROM generate_series(1, 20) g;
@@ -302,7 +314,6 @@ CREATE TEMP TABLE bulk_src AS
 SELECT logam_stats_reset();
 INSERT INTO bk_h SELECT * FROM bulk_src;
 INSERT INTO bk_r SELECT * FROM bulk_src;      -- INSERT..SELECT goes through single-tuple inserts
-COPY bulk_src TO '/dev/null';
 SET logam.bulk_policy = 'native';
 INSERT INTO bk_n SELECT * FROM bulk_src;
 SET logam.bulk_policy = 'heap';
@@ -377,13 +388,17 @@ SELECT logam_test_st('max_range_pages') > 2 AS ramped_up;
 SELECT pg_sleep(0.2);
 CREATE TEMP TABLE idl_mark AS SELECT logam_test_st('pages_extended') AS before;
 DO $$
-DECLARE b bigint; a bigint;
+DECLARE b bigint; a bigint; i int := 0;
 BEGIN
     SELECT value INTO b FROM logam_stats() WHERE name = 'pages_extended';
     LOOP
         INSERT INTO idl VALUES (0, repeat('x', 100));
         SELECT value INTO a FROM logam_stats() WHERE name = 'pages_extended';
         EXIT WHEN a > b;
+        i := i + 1;
+        IF i > 10000 THEN
+            RAISE EXCEPTION 'no new range was extended after the idle reset';
+        END IF;
     END LOOP;
     CREATE TEMP TABLE idl_first_range AS SELECT a - b AS pages;
 END $$;

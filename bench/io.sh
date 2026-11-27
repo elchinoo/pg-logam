@@ -13,6 +13,7 @@
 # Needs autovacuum=off (pg_stat_io is global).
 #   SECTIONS=A|B|AB   RECLAIM=delete|truncate (counter fold reclaim mode)
 # Usage: PGHOST=.. PGPORT=.. bench/io.sh [dbname]
+[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
 DB=${1:-postgres}
 SECTIONS=${SECTIONS:-AB}
 RECLAIM=${RECLAIM:-delete}

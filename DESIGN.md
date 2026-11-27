@@ -2,10 +2,19 @@
 
 Status: placement AM (Phase 1), page-range recycling, and delta counters (Phase 2) are implemented
 and tested on PostgreSQL **17.5 and 19.0** (19.0 built with `--enable-cassert`) from one source file.
-Phase 3 is design only. PG 18 was not checked.
+Phase 3 is design only. PG 18: the suites pass on 18.7 (Linux x86-64, assert build), and the build still
+warns on 18.
 
 Every number below was measured on one laptop SSD (macOS/APFS) unless it says otherwise; trust the ratios,
 not the megabytes. Where a number was measured against older code or a single run, it says so.
+
+**Corrections from the sixth review (section 14f).** Documentation only, no code behaviour change: the
+advisory-lock wording in 14e was too broad (the lock outlives a caught timeout while the caller's transaction
+stays open); a regression test now pins that CTAS and matview refresh bypass placement (row-by-row
+`tuple_insert` with a BulkInsertState), confirming section 10; `LOGAM_LIST_MAX` is 64, not 75; section 11
+exists and the old 16/17 swap is resolved; all suites pass on PG 17.12, 18.7 and 19.0 here (Linux x86-64,
+assert builds) and the compile warning for 18 stays as a support marker; the benchmark scripts now refuse to
+run without `LOGAM_BENCH_UNSAFE=1`; the 1.3 fold lost a redundant inner exception block.
 
 **Corrections from the fifth review (section 14e).** One real placement defect, found by measuring a claim:
 a backend that inserted a single row and exited stranded a fresh two-page range, so 300 one-row connections
@@ -491,6 +500,11 @@ table above was measured with `TRUNCATE` folds; the safe default adds ~14% WAL p
 - Folds of one counter are serialized with `pg_try_advisory_xact_lock(hashtext('logam_counter_fold'),
   counter::oid::int)`. The review worried that casting the OID (uint32) to int wraps and collides; it
   does not: the cast is a bijection, and the two-int key space is separate from the common single-bigint one.
+- The advisory lock is taken before the fold's inner subtransaction, so its lifecycle is the CALLER's
+  transaction: a fold that gives up (`-1`) inside an explicit transaction that stays open keeps the lock
+  until that transaction ends, and a competing fold keeps getting `-1` meanwhile. Autocommit, `ROLLBACK`,
+  or `ROLLBACK TO` a savepoint from before the call releases it early. All four lifecycles are pinned by
+  `test/review.py`. Call the fold in a short transaction of its own, as the examples do.
 - Row layout: counter tables order their columns by type alignment (fixed-width, widest first, variable-length
   last), see section 13. Use column lists, not positional `INSERT`s, on `*_delta`.
 
@@ -550,9 +564,9 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    old version's `xmax` stamp dirties the old page. Use delta counters for counters.
 3. **Hint bits and freezing** dirty every page again after the load. Measured, section 12: they are **two
    thirds** of an insert-only table's data-page writes, and placement cannot touch them.
-4. **Not tested:** PG 18; Linux and `io_method=io_uring`; filesystem discard/TRIM and hole punching and their
+4. **Not tested:** Linux and `io_method=io_uring`; filesystem discard/TRIM and hole punching and their
    interaction with range extension and `TRUNCATE`; NVMe SMART / NAND-write counters; any device but this
-   laptop SSD. Section 17 covers what *was* checked (`fsync=on`, `autovacuum=on`, `io_method`, `io_combine_limit`,
+   laptop SSD. Section 16 covers what *was* checked (`fsync=on`, `autovacuum=on`, `io_method`, `io_combine_limit`,
    device-level `iostat`) and where the macOS platform limits it.
    `TRUNCATE` and `DROP` release space to the filesystem; whether that issues discards depends on the
    filesystem and mount options, which I did not inspect.
@@ -573,11 +587,13 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    heap put the tuple on another page (now counted as a placement miss, and the page is re-read); heap never
    overfills a page.
    `COPY ... (FREEZE)`, `CREATE TABLE AS` and materialized views: COPY FREEZE is verified (the frozen load in
-   section 12 ran on logam with no later rewrites); CTAS and matview refresh use a BulkInsertState and bypass
-   range placement by design.
+   section 12 ran on logam with no later rewrites); CTAS and matview refresh insert row by row through
+   `tuple_insert` with a BulkInsertState, which logam deliberately leaves to heap (no range placement;
+   pinned by a regression test, `sql/logam.sql`).
 7. Version dependence: the `rd_tableam` swap and the `heap_getnext` guard are not a public contract.
    Re-run `make installcheck` on each major version. The build now refuses PostgreSQL older than 17 and
-   warns on 18 (untested). An upstream heap-format compatibility capability would remove the swap.
+   warns on 18 (the suites pass on 18.7 here and on the reviewer's 18.4, section 14f; the warning stays as
+   a support marker until 18 is in CI). An upstream heap-format compatibility capability would remove the swap.
 8. Several backends can pick the same recycled run (one run per backend is the goal, not a guarantee).
    That only shares page locks; it is correct.
 9. **Diagnostic extensions** (PG 19.0, `test/compat.sh`): `amcheck` B-tree checks, `pageinspect` and all of
@@ -599,12 +615,60 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    segment-boundary crossings, replication/promotion/PITR/`pg_upgrade` runs, `pg_dump`/restore of a database with
    logam tables and counters, many-hundred-backend growth, serializable (SSI) workloads, and any device-level
    endurance measurement. PG 17.5 and 19.0 are exercised by the suites; 17.2 and 18.4 were exercised by the
-   reviewer (not here).
+   reviewer, and the suites have since also passed on 17.12 and 18.7 (Linux x86-64, assert builds).
 13. Not implemented, by design of this prototype: table-specific policy (no table AM reloptions in 17/19;
    everything is a session GUC), adaptive policy selection, hot/cold lifetime classes, HOT-aware placement,
    extent-aware VACUUM and writeback, device placement hints (FDP/ZNS), per-table and per-extent
    observability views (only the per-backend `logam_stats()`), differential testing against heap, replication
    and recovery fault-injection suites. The review's roadmap for these is credible; none of it is built.
+
+## 11. Build, test, use
+
+```sh
+make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=/path/to/pg_config
+make installcheck PG_CONFIG=/path/to/pg_config      # against a running server; run `make clean` between server versions
+test/stress.sh      # (scratch database) self-checking two-session and concurrency tests (exit 1 on failure): lock_timeout, exact sums,
+                    # fold vs readers, stale cursors, REPEATABLE READ snapshot safety, savepoint rollback
+test/upgrade.sh     # installs the published 1.1 (two variants) and 1.2 scripts from git history, with a dependent view
+                    # and a grant, upgrades to the current version, checks counters, OIDs, grants, function catalog
+test/compat.sh      # asserts which PostgreSQL diagnostic extensions work on a logam table (skips are counted, not passed)
+test/review.py DB   # (scratch database) focused evidence probes: advisory-lock lifecycles after a failed fold,
+                    # fold arithmetic at the bigint edge, registry validation, upgrade with a dependent view,
+                    # ordinary-role provisioning (needs a superuser)
+test/review-ingest.sql / test/review-retention.sql
+                    # WAL/checkpoint measurement fixtures for a disposable cluster
+```
+
+`logam--1.1.sql`, `logam--1.2.sql` and `logam--1.3.sql` are **generated** by `make` (PGXS `DATA_built`) from the
+numbered scripts (`logam--1.0.sql`, `logam--1.0--1.1.sql`, `logam--1.1--1.2.sql`, `logam--1.2--1.3.sql`): edit those, never the generated files, and
+never change a script of a version that has been published (add a new version instead). A server-version
+change needs `make clean` first: a library built for one major version loads into another only to fail at
+`dlopen` (it happened here).
+
+```sql
+CREATE EXTENSION logam;
+CREATE TABLE events (ts timestamptz, payload jsonb) USING logam;   -- or SET default_table_access_method = logam
+
+SELECT logam_counter_create('hits');                 -- bigint key/value, heap tables, 10 s window
+INSERT INTO hits_delta (k, d) VALUES (42, 1);
+SELECT logam_counter_add_many('hits', ARRAY[1,2,3]::bigint[]);
+SELECT * FROM hits;
+SELECT logam_counter_fold('hits');                   -- schedule this every few seconds; always MVCC-safe
+SELECT * FROM logam_stats();                         -- this backend's placement counters, as (name, value) rows
+SELECT logam_counter_migrate();                      -- once, after ALTER EXTENSION logam UPDATE from 1.1
+SET logam.warmup_kb = 64;                            -- default; tuples a backend places like heap before ranges start
+```
+
+On macOS, if the SDK path recorded in `pg_config` no longer exists, add `PG_SYSROOT=$(xcrun --show-sdk-path)`.
+
+Benchmarks (all need a running server; I/O ones need `autovacuum=off` and a small `shared_buffers`):
+`bench/baseline.sh` (what each part of logam contributes to insert throughput), `bench/bulk.sh` (COPY policies),
+`bench/ttl.sh` (bloat vs I/O; `GRID=1` sweeps the recycling parameters), `bench/insert_scale.sh` (contention and
+wait events), `bench/io.sh` (data-page writes), `bench/hintbits.sh` (post-load rewrites), `bench/counter.sh`,
+`bench/hotrow.sh`, `bench/churn_diag.sh` (variance diagnostics), `bench/churn.sh` (WAL),
+`bench/unsafe_fold.sql` (benchmark-only TRUNCATE fold; not part of the extension).
+The benchmarks drop fixed-name tables and the I/O ones reset GLOBAL statistics (`pg_stat_reset_shared`),
+so they refuse to run unless you confirm the target is disposable: `LOGAM_BENCH_UNSAFE=1 bench/ttl.sh`.
 
 ## 12. Hint bits and freezing: where the other writes come from (`bench/hintbits.sh`)
 
@@ -648,8 +712,8 @@ Checked with `clang -fdump-record-layouts`, `pg_controldata`, `stat`/`diskutil` 
 
 **In memory.** `LogamCursor` was `sizeof = 352`: three bools scattered at offsets 0/20/28 (13 padding bytes),
 the per-tuple fields spread from offset 4 to 352, and elements not cache-line sized; the array came from
-`palloc` (8-byte aligned). Now: 8-byte member first, every per-tuple field in bytes 0..47, bools packed,
-cold sweep state starting at the natural 8-byte boundary (48), `LOGAM_LIST_MAX = 75` so
+`palloc` (8-byte aligned). Now: 8-byte member first, every per-tuple field in bytes 0..55, bools packed,
+cold sweep state starting at the natural 8-byte boundary (56), `LOGAM_LIST_MAX = 64` so
 `sizeof = 384` = 3 x `PG_CACHE_LINE_SIZE` (128), allocated with `MemoryContextAllocAligned`. Compile-time
 `StaticAssertDecl`s fail the build if the layout regresses. The other statics are naturally aligned scalars;
 I did not restructure them because there is no measurable gain. No throughput change from the re-layout
@@ -705,7 +769,7 @@ A reviewer's list of concerns, checked against the code before acting on any of 
 | `PGC_BACKEND` semantics need documenting and testing | fair: now tested (`SET` is rejected in a session) and documented as read at connection start |
 | `guard < 4` / sparse pages handed out one at a time | accurate description of intended behaviour, not a defect (the guard bounds the loop; pages skipped as full are not revisited) |
 | add an explicit `logam--1.1.sql` | the file existed, but it was a hand-concatenated copy, which *can* drift: the Makefile now generates it from `logam--1.0.sql` + `logam--1.0--1.1.sql` |
-| run real-world I/O validation | done as far as this platform allows (section 17), still open on Linux/NVMe |
+| run real-world I/O validation | done as far as this platform allows (section 16), still open on Linux/NVMe |
 
 ### 14c. Third review (`analysis.txt`): verdicts, with what was reproduced
 
@@ -798,20 +862,44 @@ before I started; I verified each against the current tree.
 | C6 cursor lifecycle needs adversarial coverage | partly added: temporary relations, `VACUUM FULL`, `CLUSTER`, `SET ACCESS METHOD` heap <-> logam with TOAST, partition attach/detach, parallel/TID-range/bitmap/sample scans (`sql/logam.sql`, all correct). **Not tested:** prepared transactions, OID reuse, tablespace moves, many-backend eviction |
 | C7 range COPY may duplicate tuple sizing and add overhead | not benchmarked further; `bulk_policy = native` exists and equals `range` on fresh loads (section 6a) |
 | **C8 fallback clears a caller's `TABLE_INSERT_SKIP_FSM`** | **True**, fixed in de77e9a (the caller's `options` pass through). `reuse_free_space = on` leaves the cloned AM, TOAST choice and index wrappers in place, as stated |
-| C9 the `rd_tableam` swap and layout assertions | agreed (section 10, item 7). Both majors compile clean with `-Wall -Wextra -Werror` here; PG 18 still untested |
+| C9 the `rd_tableam` swap and layout assertions | agreed (section 10, item 7). Both majors compile clean with `-Wall -Wextra -Werror` here; PG 18: suites pass on 18.7 here and on the reviewer's 18.4 (section 14f) |
 | C10 heap-compatible tooling needs a contract | `verify_heapam`, `pgstattuple`, `pgstattuple_approx` still refuse (documented); `test/compat.sh` now **asserts** the expected outcome of each tool instead of printing OK for anything without "ERROR" |
 | C11 per-backend counters cannot answer fleet questions | true; unchanged (`logam_stats()` is per backend, resets with the connection) |
 | **Fold arithmetic (P0)** | **True, reproduced**: base -1 with pending +9223372036854775807 and +1 in one partition failed with "bigint out of range" while the view showed 9223372036854775807. The cross-partition case is order-dependent. Version 1.3 adds up per key in numeric over all folded partitions and checks the final value; a real overflow names the key and leaves the rows. My earlier note that `sum(d::numeric)` "would change nothing" was wrong for this case |
 | **Registry identity and DDL drift (P0)** | partly true, reproduced: an extra partition, a replaced view and a partition with other bounds were accepted. `logam_counter_parts()` now checks exact partitions, bounds, schema, list partitioning on `g`, key types and that the view depends on both tables; migrate uses it. Still true: a lookalike built on the same tables passes, renamed counters leave stale registry rows, concurrent DDL is not serialized |
-| **Permissions and tenancy (P0)** | reproduced (`permission denied for table logam_counters` for an ordinary role). Behaviour kept; the trust model is now written down (section 8) instead of an owner/writer/operator redesign. The advisory lock held after a failed fold is **wrong**: it is released with the rolled-back subtransaction (tested: 0 locks after `ROLLBACK TO`) |
+| **Permissions and tenancy (P0)** | reproduced (`permission denied for table logam_counters` for an ordinary role). Behaviour kept; the trust model is now written down (section 8) instead of an owner/writer/operator redesign. The advisory lock after a failed fold is subtler than either side said: it survives a caught lock timeout while the caller's transaction stays open (a competing fold keeps getting `-1`), and is released early only by autocommit, `ROLLBACK`, or `ROLLBACK TO` a savepoint from before the call. All four lifecycles pinned by `test/review.py`; documented in section 8 |
 | **Lock-wait holes (P1)** | **True, reproduced**: `100 microseconds` became `0ms` (timeout off) and 30 days was a raw GUC error; fixed (round up to 1 ms, explicit range error; `test/stress.sh` 1b). `now()` following transaction start: true, now `clock_timestamp()`. Per-lock (not total) timeout: documented. Fold in a short dedicated transaction and epoch handover: not built |
 | unbounded read/fold work; API edge cases | true and unchanged except `max_identifier_length` and a NULL current schema; bounded folding, key coercion and chunked batch APIs are not built |
-| **Upgrade drops functions (P0 for upgrades)** | **True, reproduced** in principle (PostgreSQL refuses to drop a function a view depends on): 1.1 -> 1.2 now replaces unchanged functions in place and 1.2 -> 1.3 only replaces. `test/upgrade.sh` installs the real published scripts from git history (both 1.1 variants and 1.2), with a dependent view and a custom grant, and compares OIDs, grants and the function catalog. Published artifacts are identified by commit, not checksum |
+| **Upgrade drops functions (P0 for upgrades)** | **True, reproduced** in principle (PostgreSQL refuses to drop a function a view depends on): 1.1 -> 1.2 now replaces unchanged functions in place and 1.2 -> 1.3 only replaces. `test/upgrade.sh` installs the real published scripts from git history (both 1.1 variants and 1.2), with a dependent view and a custom grant, and compares OIDs, grants and the function catalog. Published artifacts are identified by commit, not checksum. One substitution is made in the historical fixtures: the removed C symbol `logam_stats` is renamed to `logam_stats_rows`, because the new library no longer exports it and the old declaration could not be created otherwise; the fixtures are otherwise the published texts |
 | regression test cannot pass if the 1 ms timeout cancels the index build | **True**: the expected file contained one outcome of a race. Now a deliberately slow immutable expression always cancels mid-build, and the test checks no index is left |
 | `test/compat.sh` labels failures OK and can return nonzero spuriously | **True**: rewritten (`ON_ERROR_STOP`, status captured before filtering, expected outcome per tool, skips counted and not certified, scratch database). `test/stress.sh` now also uses a scratch database (it used to `DROP EXTENSION ... CASCADE` in the database you passed); wall-clock limits remain (measured 70-84 ms against a 1,500 ms limit) |
-| benchmarks reset global I/O stats and drop fixed-name tables | true: use a disposable cluster (they already say autovacuum must be off); machine-readable output not built |
+| benchmarks reset global I/O stats and drop fixed-name tables | true: they now refuse to run unless `LOGAM_BENCH_UNSAFE=1` confirms a disposable target (section 11); machine-readable output not built |
 | SSD/NAND experiment, FDP/ZNS, log-structured format, adaptive write-back | not built; the 75% relation-write reduction the review reports (not reproduced here) came from delaying checkpoints for a repeatedly updated hot set on Btrfs; by its own table it is a property of PostgreSQL's cache and identical for heap and logam |
 | validation on Linux x86-64 with 17.2, 18.4, 19.0 | not repeatable here (macOS arm64, 17.5 and 19.0 with cassert); this change was built and run on those, `-Werror` clean |
+
+### 14f. Sixth review (`analysis-01.md` revised, "evidence review and NAND design decision"): verdicts
+
+The review verified the 1.3 fixes on PostgreSQL 17.2, 18.4 and 19.0 (Linux x86-64): the focused probes
+(`test/review.py`) and both regression suites pass, and it reports no new code defects. Its decision — keep
+the heap-compatible AM as the development target, evaluate ordinary NVMe first, and gate any NAND claim on a
+controlled device experiment — matches sections 7a and 15. Its evidence items led to these corrections here:
+
+| claim | verdict |
+|---|---|
+| advisory-lock lifecycle after a failed fold | my 14e wording was too broad: after a caught lock timeout inside a still-open explicit transaction the lock **is** held until that transaction ends; autocommit, `ROLLBACK` and `ROLLBACK TO` a savepoint release it early. All four lifecycles are pinned by `test/review.py`; sections 8 and 14e corrected |
+| batched INSERT comparison (16,384 indexed rows in 4 batches) | WAL and checkpoint buffers tie; logam's main fork is 1.15% larger (7 pages = the abandoned range tail, known limit 5). No insert-write advantage for default logam on this workload; consistent with section 7a |
+| whole-partition expiry vs DELETE+VACUUM | expiry granularity dominates WAL (~50x) and checkpoint buffers; identical for heap and logam, as section 2 already recommends (`DROP`/`DETACH` for time-correlated expiry) |
+| PG 18 | built with the checkout's version warning; all suites pass on 18.4 (reviewer) and on 17.12 and 18.7 (here, Linux x86-64, assert builds). The `#warning` stays as a support marker until 18 is in CI |
+
+Documentation fixes from this round (no code behaviour change): `LOGAM_LIST_MAX` is 64, not 75 (the layout
+`StaticAssert`s made 75 impossible; section 13); section 10, item 6 was checked by a new regression pin rather
+than reworded: CTAS and matview refresh really do bypass placement (row-by-row `tuple_insert` with a
+BulkInsertState), so the original text stands, now pinned by a test; the stress check whose title still said
+"truncate fallback"; section numbering (11 now exists, and the old 16/17 swap is resolved); the benchmark
+scripts now refuse to run unless `LOGAM_BENCH_UNSAFE=1` (they reset global I/O statistics and drop fixed-name
+tables, section 11); `bench/counter.sh` no longer divides by zero when pgbench fails; the 1.3 fold lost a
+redundant inner exception block (the outer handler already names the key and rolls everything back); and
+`test/upgrade.sh`'s fixture substitution is documented in 14e.
 
 ## 15. Phase 3 (design only): true log-structured segments
 
@@ -838,7 +926,7 @@ that only for bulk loads into new tables, so the opportunity is real for ordinar
 cheaper steps first (sealed extents, grouped maintenance), not for a new format. Phase 3 stays design-only and
 should live in a separate branch so that heap-compatible improvements do not depend on it.
 
-## 17. Production-like validation (fsync=on, autovacuum=on, io settings, device I/O)
+## 16. Production-like validation (fsync=on, autovacuum=on, io settings, device I/O)
 
 PG 19.0, `shared_buffers=512MB` unless noted, `fsync=on`, `synchronous_commit=on`, `autovacuum=on`.
 **macOS caveat:** PostgreSQL's default `wal_sync_method` there does not force the drive's write cache to
@@ -866,45 +954,6 @@ What this does and does not show:
 - Throughput under `fsync=on` on this laptop is noisy (+/-50% between identical runs). Single runs of
   anything close are not evidence; the differences quoted above are the ones that repeated.
 - Still untested: Linux, `io_uring`, discard/TRIM, NVMe SMART or NAND-write counters, multi-TB tables,
-  replication, PG 18.
+  replication. PG 18 is covered by the reviewer's 18.4 run and by a local 18.7 run of these suites
+  (section 14f).
 
-## 16. Build, test, use
-
-```sh
-make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=/path/to/pg_config
-make installcheck PG_CONFIG=/path/to/pg_config      # against a running server; run `make clean` between server versions
-test/stress.sh      # (scratch database) self-checking two-session and concurrency tests (exit 1 on failure): lock_timeout, exact sums,
-                    # fold vs readers, stale cursors, REPEATABLE READ snapshot safety, savepoint rollback
-test/upgrade.sh     # installs the published 1.1 (two variants) and 1.2 scripts from git history, with a dependent view
-                    # and a grant, upgrades to the current version, checks counters, OIDs, grants, function catalog
-test/compat.sh      # asserts which PostgreSQL diagnostic extensions work on a logam table (skips are counted, not passed)
-```
-
-`logam--1.1.sql`, `logam--1.2.sql` and `logam--1.3.sql` are **generated** by `make` (PGXS `DATA_built`) from the
-numbered scripts (`logam--1.0.sql`, `logam--1.0--1.1.sql`, `logam--1.1--1.2.sql`, `logam--1.2--1.3.sql`): edit those, never the generated files, and
-never change a script of a version that has been published (add a new version instead). A server-version
-change needs `make clean` first: a library built for one major version loads into another only to fail at
-`dlopen` (it happened here).
-
-```sql
-CREATE EXTENSION logam;
-CREATE TABLE events (ts timestamptz, payload jsonb) USING logam;   -- or SET default_table_access_method = logam
-
-SELECT logam_counter_create('hits');                 -- bigint key/value, heap tables, 10 s window
-INSERT INTO hits_delta (k, d) VALUES (42, 1);
-SELECT logam_counter_add_many('hits', ARRAY[1,2,3]::bigint[]);
-SELECT * FROM hits;
-SELECT logam_counter_fold('hits');                   -- schedule this every few seconds; always MVCC-safe
-SELECT * FROM logam_stats();                         -- this backend's placement counters, as (name, value) rows
-SELECT logam_counter_migrate();                      -- once, after ALTER EXTENSION logam UPDATE from 1.1
-SET logam.warmup_kb = 64;                            -- default; tuples a backend places like heap before ranges start
-```
-
-On macOS, if the SDK path recorded in `pg_config` no longer exists, add `PG_SYSROOT=$(xcrun --show-sdk-path)`.
-
-Benchmarks (all need a running server; I/O ones need `autovacuum=off` and a small `shared_buffers`):
-`bench/baseline.sh` (what each part of logam contributes to insert throughput), `bench/bulk.sh` (COPY policies),
-`bench/ttl.sh` (bloat vs I/O; `GRID=1` sweeps the recycling parameters), `bench/insert_scale.sh` (contention and
-wait events), `bench/io.sh` (data-page writes), `bench/hintbits.sh` (post-load rewrites), `bench/counter.sh`,
-`bench/hotrow.sh`, `bench/churn_diag.sh` (variance diagnostics), `bench/churn.sh` (WAL),
-`bench/unsafe_fold.sql` (benchmark-only TRUNCATE fold; not part of the extension).

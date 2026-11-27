@@ -44,7 +44,7 @@ ok "view sum equals increments issued" "$(q -c 'select sum(v) from s2')" "$((A +
 ok "no fold or read errors" "$(grep -c ERROR $T/err.txt $T/read.txt | tr '\n' ' ')" "$T/err.txt:0 $T/read.txt:0 "
 ok "readers never saw the total decrease" "$(grep -E '^[0-9]+$' $T/read.txt | awk 'NR>1 && $1<p {b++} {p=$1} END{print b+0}')" "0"
 
-echo "== 3. fold does not stall behind a long reader (non-blocking truncate fallback)"
+echo "== 3. fold does not stall behind a long reader (DELETE reclaim takes no strong lock)"
 q -c "select logam_counter_create('s3', window_seconds => 86400)" -c "select logam_counter_add_many('s3', array_agg((g%10)+1)::bigint[]) from generate_series(1,100000) g" >/dev/null
 q -c "BEGIN" -c "SELECT count(*) FROM s3" -c "SELECT pg_sleep(4)" -c "COMMIT" >/dev/null &
 sleep 1; S=$(ms)
