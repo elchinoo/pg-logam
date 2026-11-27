@@ -6,6 +6,11 @@
 #   pitr         base backup + WAL archive, point-in-time recovery to a restore point, pg_dump/pg_restore
 #   upgrade      pg_upgrade --link across every consecutive pair of PG_CONFIGS
 #   crash        kill -9 the postmaster mid-workload; recovery must replay exactly the committed prefix
+#   prepared     two-phase commit across a kill -9 crash (prepared logam writes + counter adds)
+#   cancel       repeated pg_cancel_backend against inserting backends: no corruption, locks clean
+#   segments     a >1 GB logam relation: segment-boundary pages, index build, delete/recycle/insert
+#   manybackend  150 concurrent inserters into one table: no failures, bounded abandoned-page slack
+#   ssi          serializable write-skew through the logam insert path: exactly one writer commits
 #   enospc       full data volume (statement ERROR, server survives, resumes after space is freed) and
 #                full WAL volume (PANIC crash loop, recovers once space is freed), on small loop-mounted
 #                ext4 images (needs udisksctl and debugfs; the area is SKIPped without them)
@@ -50,6 +55,13 @@ boot() { # datadir bindir port [conf ...]  (WALDIR env places pg_wal elsewhere)
 }
 startc() { "$2/pg_ctl" -D "$1" -l "$1/$3" -w -t 90 start >/dev/null 2>&1; }
 stopc()  { "$2/pg_ctl" -D "$1" -w -t 90 -m fast stop >/dev/null 2>&1; }
+killcluster() { # datadir — kill -9 the postmaster and any orphaned backends (cwd == datadir)
+  PID=$(head -1 "$1/postmaster.pid")
+  kill -9 $PID
+  for PR in $(pgrep -x postgres); do
+    [ "$(readlink /proc/$PR/cwd 2>/dev/null)" = "$1" ] && kill -9 $PR 2>/dev/null
+  done
+}
 
 cleanup() {
   while IFS='|' read -r B D; do [ -n "$B" ] && "$B/pg_ctl" -D "$D" -m immediate -w -t 30 stop >/dev/null 2>&1; done < "$T/clusters"
@@ -258,11 +270,7 @@ area_crash() {
   done
   [ "$(wc -l < "$T/acked")" -ge 20 ] || { kill $WPID 2>/dev/null; die "workload did not reach 20 committed batches"; }
   PID=$(head -1 "$T/crash/postmaster.pid")
-  kill -9 $PID
-  # orphaned backends notice the dead postmaster on their own; make sure nothing lingers
-  for PR in $(pgrep -x postgres); do
-    [ "$(readlink /proc/$PR/cwd 2>/dev/null)" = "$T/crash" ] && kill -9 $PR 2>/dev/null
-  done
+  killcluster "$T/crash"
   wait $WPID 2>/dev/null
   ok "postmaster died mid-workload" "$([ -d /proc/$PID ] && echo alive || echo gone)" "gone"
   ACKED=$(tail -1 "$T/acked")
@@ -400,10 +408,127 @@ area_enospc() {
   stopc "$T/wdata" "$NEWB"
 }
 
-AREAS="${*:-replication pitr upgrade crash enospc}"
+area_prepared() {
+  echo "== prepared transactions across a crash ($("$NEWB"/postgres --version | awk '{print $NF}'))"
+  newport; XP=$P
+  boot "$T/prep" "$NEWB" $XP "autovacuum = off" "max_prepared_transactions = 10"
+  q $XP postgres "CREATE DATABASE qdb" >/dev/null
+  set1 $XP qdb "CREATE EXTENSION logam; CREATE TABLE px (id bigint PRIMARY KEY, tag text) USING logam; SELECT logam_counter_create('pc', delta_am => 'logam', window_seconds => 86400)"
+  set1 $XP qdb "INSERT INTO px SELECT g, 'base' FROM generate_series(1, 1000) g"
+  set1 $XP qdb "BEGIN; INSERT INTO px VALUES (2001, 'x1'); SELECT logam_counter_add('pc', 1::bigint, 5); PREPARE TRANSACTION 'x1'"
+  set1 $XP qdb "BEGIN; INSERT INTO px VALUES (2002, 'x2'); PREPARE TRANSACTION 'x2'"
+  PID=$(head -1 "$T/prep/postmaster.pid")
+  killcluster "$T/prep"
+  ok "postmaster died with prepared transactions open" "$([ -d /proc/$PID ] && echo alive || echo gone)" "gone"
+  startc "$T/prep" "$NEWB" server2.log || { tail -30 "$T/prep/server2.log"; die "restart after crash"; }
+  ok "prepared transactions survive the crash" "$(q $XP qdb "SELECT count(*) FROM pg_prepared_xacts")" "2"
+  ok "prepared rows are invisible before their commit" "$(q $XP qdb "SELECT count(*) FROM px WHERE id IN (2001, 2002)")" "0"
+  set1 $XP qdb "COMMIT PREPARED 'x1'"
+  ok "committed prepared row is there" "$(q $XP qdb "SELECT tag FROM px WHERE id = 2001")" "x1"
+  ok "counter add from the prepared transaction landed" "$(q $XP qdb "SELECT v FROM pc WHERE k = 1")" "5"
+  set1 $XP qdb "ROLLBACK PREPARED 'x2'"
+  ok "rolled-back prepared row is absent" "$(q $XP qdb "SELECT count(*) FROM px WHERE id = 2002")" "0"
+  qr $XP qdb "INSERT INTO px VALUES (2003, 'post')"
+  ok "logam takes writes after recovery" "$RC" "0"
+  stopc "$T/prep" "$NEWB"
+}
+
+area_cancel() {
+  echo "== cancellation during insert and relation extension ($("$NEWB"/postgres --version | awk '{print $NF}'))"
+  newport; CP=$P
+  boot "$T/cancel" "$NEWB" $CP "autovacuum = off"
+  q $CP postgres "CREATE DATABASE qdb" >/dev/null
+  set1 $CP qdb "CREATE EXTENSION logam; CREATE TABLE cx (id bigserial PRIMARY KEY, pad text) USING logam; CREATE EXTENSION amcheck"
+  ( while :; do
+      psql -X -q -h "$T/sock" -p $CP -U $PGUSER -d qdb \
+        -c "INSERT INTO cx (pad) SELECT repeat('x', 2000) FROM generate_series(1, 5000)" >/dev/null 2>&1
+    done ) &
+  WPID=$!
+  sleep 2   # let inserts get going
+  NC=0
+  while [ $NC -lt 30 ]; do
+    q $CP postgres "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND query LIKE 'INSERT INTO cx%'" >/dev/null
+    sleep 0.3; NC=$((NC + 1))
+  done
+  kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
+  ok "server alive after 30 cancellations" "$(q $CP qdb 'SELECT 1')" "1"
+  ok "no PANIC in the log" "$(grep -c 'PANIC' "$T/cancel/server.log" || true)" "0"
+  CNT=$(q $CP qdb "SELECT count(*) FROM cx"); neednum "$CNT" "cancel: count(*)" || { stopc "$T/cancel" "$NEWB"; return; }
+  ok "some inserts landed and none duplicated" "$(q $CP qdb "SELECT count(*) > 0 AND count(*) = count(DISTINCT id) FROM cx")" "t"
+  ok "index consistent after cancellations" "$(q $CP qdb "SELECT bt_index_check('cx_pkey'::regclass, true)")" ""
+  ok "logam takes writes after cancellations" \
+     "$(q $CP qdb "WITH x AS (INSERT INTO cx (pad) SELECT 'y' FROM generate_series(1, 1000) RETURNING 1) SELECT count(*) FROM x")" "1000"
+  qr $CP qdb "VACUUM cx"; ok "vacuum after cancellations" "$RC" "0"
+  stopc "$T/cancel" "$NEWB"
+}
+
+area_segments() {
+  echo "== relation segment-boundary crossing (>1 GB) ($("$NEWB"/postgres --version | awk '{print $NF}'))"
+  newport; SP=$P
+  boot "$T/seg" "$NEWB" $SP "autovacuum = off" "checkpoint_timeout = 3600" "max_wal_size = 8GB"
+  q $SP postgres "CREATE DATABASE qdb" >/dev/null
+  set1 $SP qdb "CREATE EXTENSION logam; CREATE TABLE sx (id bigint, pad text) USING logam; CREATE EXTENSION pageinspect"
+  # ~1.36 GB: 2.2M rows x ~620 B, generated server-side (fast, no client round trip)
+  set1 $SP qdb "COPY sx FROM PROGRAM 'seq 1 2200000 | awk ''{printf \"%s\t%0600d\n\", \$1, \$1}'''"
+  ok "relation crossed the 1 GB segment boundary" "$(q $SP qdb "SELECT pg_relation_size('sx') > 1073741824")" "t"
+  RF=$(q $SP qdb "SELECT pg_relation_filepath('sx')")
+  ok "second segment file exists" "$([ -f "$T/seg/$RF.1" ] && echo t || echo f)" t
+  ok "last page of segment 0 readable" "$(q $SP qdb "SELECT count(*) >= 0 FROM heap_page_items(get_raw_page('sx', 131071))")" "t"
+  ok "first page of segment 1 readable" "$(q $SP qdb "SELECT count(*) >= 0 FROM heap_page_items(get_raw_page('sx', 131072))")" "t"
+  set1 $SP qdb "ALTER TABLE sx ADD PRIMARY KEY (id)"    # also covers index build over a multi-segment logam table
+  q $SP qdb "CREATE EXTENSION IF NOT EXISTS amcheck" >/dev/null
+  ok "index consistent across segments" "$(q $SP qdb "SELECT bt_index_check('sx_pkey'::regclass, true)")" ""
+  set1 $SP qdb "DELETE FROM sx WHERE id <= 200000"
+  set1 $SP qdb "VACUUM sx"
+  set1 $SP qdb "INSERT INTO sx SELECT 3000000 + g, repeat('r', 600) FROM generate_series(1, 100000) g"
+  ok "count exact after delete/recycle/insert across segments" "$(q $SP qdb "SELECT count(*) FROM sx")" "2100000"
+  stopc "$T/seg" "$NEWB"
+}
+
+area_manybackend() {
+  echo "== many-backend growth on one logam table ($("$NEWB"/postgres --version | awk '{print $NF}'))"
+  newport; MP=$P
+  boot "$T/many" "$NEWB" $MP "autovacuum = off" "max_connections = 230"
+  q $MP postgres "CREATE DATABASE qdb" >/dev/null
+  set1 $MP qdb "CREATE EXTENSION logam; CREATE TABLE mx (id bigserial PRIMARY KEY, b int, pad text) USING logam"
+  printf 'INSERT INTO mx (b, pad) VALUES (1, repeat('"'"'x'"'"', 200));\n' > "$T/mx.sql"
+  pgbench -n -c 150 -j 30 -T 15 -h "$T/sock" -p $MP -U $PGUSER -f "$T/mx.sql" qdb > "$T/mx.out" 2>&1 \
+    || { cat "$T/mx.out"; die "pgbench"; }
+  ok "no failed transactions" "$(sed -n 's/^number of failed transactions: \([0-9]*\).*/\1/p' "$T/mx.out")" "0"
+  CNT=$(q $MP qdb "SELECT count(*) FROM mx"); neednum "$CNT" "manybackend: count(*)" || { stopc "$T/many" "$NEWB"; return; }
+  ok "no gaps (count = max id)" "$CNT" "$(q $MP qdb "SELECT max(id) FROM mx")"
+  SZ=$(q $MP qdb "SELECT pg_relation_size('mx')")
+  # ~224 bytes/row live; DESIGN's worst case is 64 abandoned pages per backend per table
+  RATIO=$(awk -v s=$SZ -v c=$CNT 'BEGIN { printf "%.3f", (c > 0) ? s / (c * 224.0) : 99 }')
+  ok "abandoned-page slack bounded (size/live ratio $RATIO <= 2.0)" \
+     "$(awk -v r=$RATIO 'BEGIN { exit !(r <= 2.0) }' && echo t || echo f)" t
+  q $MP qdb "CREATE EXTENSION IF NOT EXISTS amcheck" >/dev/null
+  ok "index consistent after many-backend run" "$(q $MP qdb "SELECT bt_index_check('mx_pkey'::regclass, true)")" ""
+  stopc "$T/many" "$NEWB"
+}
+
+area_ssi() {
+  echo "== serializable (SSI) workloads on logam ($("$NEWB"/postgres --version | awk '{print $NF}'))"
+  newport; SP=$P
+  boot "$T/ssi" "$NEWB" $SP "autovacuum = off"
+  q $SP postgres "CREATE DATABASE qdb" >/dev/null
+  set1 $SP qdb "CREATE EXTENSION logam; CREATE TABLE sv (id int PRIMARY KEY, v int) USING logam; INSERT INTO sv VALUES (1, 10), (2, 20)"
+  # write skew: both transactions read sum(v) and insert a row derived from it; SSI must abort one
+  skew() { # name idfile
+    printf 'BEGIN ISOLATION LEVEL SERIALIZABLE;\nSELECT sum(v) FROM sv;\nSELECT pg_sleep(0.6);\nINSERT INTO sv VALUES (%s, (SELECT sum(v) FROM sv));\nCOMMIT;\n' "$1" \
+      | psql -X -q -At -h "$T/sock" -p $SP -U $PGUSER -d qdb > "$2" 2>&1
+  }
+  skew 100 "$T/sA.out" & skew 200 "$T/sB.out" & wait
+  ok "exactly one skew writer committed" "$(q $SP qdb "SELECT count(*) FROM sv WHERE id IN (100, 200)")" "1"
+  ok "the loser got a serialization error" "$(grep -l 'could not serialize' "$T/sA.out" "$T/sB.out" | wc -l | tr -d ' ')" "1"
+  ok "table readable and writable after" "$(q $SP qdb "WITH x AS (INSERT INTO sv VALUES (300, 1) RETURNING 1) SELECT count(*) FROM x")" "1"
+  stopc "$T/ssi" "$NEWB"
+}
+
+AREAS="${*:-replication pitr upgrade crash enospc prepared cancel segments manybackend ssi}"
 for A in $AREAS; do
   case "$A" in
-    replication|pitr|upgrade|crash|enospc) area_$A ;;
+    replication|pitr|upgrade|crash|enospc|prepared|cancel|segments|manybackend|ssi) area_$A ;;
     *) echo "unknown area: $A"; exit 2 ;;
   esac
 done

@@ -618,13 +618,17 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    assert builds): physical streaming replication and promotion, base backup + PITR to a restore point,
    `pg_dump`/restore (the counter registry is `pg_extension_config_dump`'d, so counters keep working after a
    logical restore), `pg_upgrade --link` 17 -> 18 -> 19, crash recovery (kill -9; recovery replays exactly
-   the committed prefix), and ENOSPC — a full data volume errors the statement and the server resumes after
-   space is freed, a full WAL volume PANICs and crash-loops until space is freed (both on small loop-mounted
-   ext4 volumes). **Still not covered:** prepared transactions across a crash, cancellation during relation
-   extension, relation segment-boundary crossings, many-hundred-backend growth, serializable (SSI) workloads,
-   hosted platforms, and any device-level endurance measurement. PG 17.5 and 19.0 are exercised by the
-   suites; 17.2 and 18.4 were exercised by the reviewer, and the suites have since also passed on 17.12 and
-   18.7.
+   the committed prefix), two-phase commit across a crash (prepared inserts and counter adds survive and
+   commit/rollback correctly), cancellation during inserts and relation extension (30 cancels under load;
+   no corruption, no PANIC), a >1 GB relation crossing the segment boundary (page reads on both sides,
+   index build, delete/recycle/insert), 150 concurrent backends on one table (no failures; abandoned-page
+   slack measured 1.63x, bounded well under the worst case of item 5), serializable write-skew through the
+   logam insert path (exactly one writer commits), and ENOSPC — a full data volume errors the statement and
+   the server resumes after space is freed, a full WAL volume PANICs and crash-loops until space is freed
+   (both on small loop-mounted ext4 volumes). **Still not covered:** logical replication/decoding of logam
+   tables, hosted platforms, and any device-level endurance measurement (media bytes; section 16a measures
+   host bytes only). PG 17.5 and 19.0 are exercised by the suites; 17.2 and 18.4 were exercised by the
+   reviewer, and the suites have since also passed on 17.12 and 18.7.
 13. Not implemented, by design of this prototype: table-specific policy (no table AM reloptions in 17/19;
    everything is a session GUC), adaptive policy selection, hot/cold lifetime classes, HOT-aware placement,
    extent-aware VACUUM and writeback, device placement hints (FDP/ZNS), per-table and per-extent
@@ -648,9 +652,10 @@ test/review-ingest.sql / test/review-retention.sql
                     # WAL/checkpoint measurement fixtures for a disposable cluster
 test/qualify.sh     # throwaway clusters, no running server needed: streaming replication + promotion, base
                     # backup + PITR, pg_dump/restore, pg_upgrade --link across PG_CONFIGS, crash recovery
-                    # (kill -9), ENOSPC on data and WAL volumes (loop-mounted ext4 via udisks; the enospc
-                    # area is skipped without udisksctl/debugfs).  PG_CONFIGS="...17... ...18... ...19..."
-                    # test/qualify.sh [replication|pitr|upgrade|crash|enospc]...
+                    # (kill -9), 2PC across a crash, cancellation under load, >1GB segment crossing,
+                    # 150-backend growth, serializable write-skew, ENOSPC on data and WAL volumes
+                    # (loop-mounted ext4 via udisks; the enospc area is skipped without udisksctl/debugfs).
+                    # PG_CONFIGS="...17... ...18... ...19..." test/qualify.sh [area]...
 ```
 
 `logam--1.1.sql`, `logam--1.2.sql` and `logam--1.3.sql` are **generated** by `make` (PGXS `DATA_built`) from the
