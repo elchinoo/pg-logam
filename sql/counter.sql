@@ -119,6 +119,28 @@ SELECT * FROM wide;
 SELECT logam_counter_get('wide', 1::bigint);
 SELECT logam_counter_drop('wide');
 
+-- the FOLD adds exactly too: a total that is representable can be folded even when a partition's
+-- pending subtotal, or the running sum in the order the partitions are folded, is not
+SELECT logam_counter_create('fw', window_seconds => 86400);
+INSERT INTO fw_base VALUES (1, -1), (2, 5);
+INSERT INTO fw_delta (k, d, g) VALUES (1, 9223372036854775807, 0), (1, 1, 0),   -- subtotal alone is max + 1
+                                      (2, 9223372036854775807, 0), (2, -10, 1); -- partitions of opposite sign
+SELECT * FROM fw ORDER BY k;
+SELECT logam_counter_fold('fw', force => true) AS keys_folded;
+SELECT * FROM fw ORDER BY k;
+SELECT (SELECT count(*) FROM fw_delta) AS pending, (SELECT count(*) FROM fw_base) AS base_rows;
+-- a total that really exceeds bigint is an error naming the key, and nothing changes
+INSERT INTO fw_delta (k, d, g) VALUES (1, 1, 0), (2, 1, 1);
+SELECT logam_counter_fold('fw', force => true);
+SELECT (SELECT count(*) FROM fw_delta) AS pending, (SELECT v FROM fw_base WHERE k = 2) AS k2_base;
+DELETE FROM fw_delta WHERE k = 1;
+SELECT logam_counter_fold('fw', force => true) AS keys_folded;
+SELECT * FROM fw ORDER BY k;
+-- lock_wait: submillisecond values are rounded up (0 would switch the timeout off), huge ones rejected
+SELECT logam_counter_fold('fw', lock_wait => interval '100 microseconds', force => true) AS keys_folded;
+SELECT logam_counter_fold('fw', lock_wait => interval '30 days');
+SELECT logam_counter_drop('fw');
+
 -- lifecycle: a counter whose tables were replaced behind its back is refused, not folded or dropped
 SELECT logam_counter_create('tamper', window_seconds => 86400);
 ALTER TABLE tamper_base RENAME TO tamper_base_orig;
@@ -131,6 +153,25 @@ DROP TABLE tamper_base;
 ALTER TABLE tamper_base_orig RENAME TO tamper_base;
 SELECT logam_counter_fold('tamper', force => true);       -- works again once the objects are back
 SELECT logam_counter_drop('tamper');
+
+-- structure drift beyond a renamed table: an extra partition (its rows would be in the view but never
+-- folded), a replaced view, a partition with the wrong bounds
+SELECT logam_counter_create('drift', window_seconds => 86400);
+CREATE TABLE drift_delta_x PARTITION OF drift_delta FOR VALUES IN (2);
+SELECT logam_counter_fold('drift', force => true);
+SELECT logam_counter_migrate('drift');
+DROP TABLE drift_delta_x;
+SELECT logam_counter_fold('drift', force => true);
+CREATE OR REPLACE VIEW drift AS SELECT 1::bigint AS k, 1::bigint AS v;   -- a lookalike, not built on the tables
+SELECT logam_counter_fold('drift', force => true);
+SELECT logam_counter_migrate('drift');
+SELECT definition NOT LIKE '%drift_base%' AS lookalike_left_alone FROM pg_views WHERE viewname = 'drift';
+DROP VIEW drift;
+CREATE VIEW drift AS SELECT k, v FROM drift_base;                         -- built on the base table only
+SELECT logam_counter_fold('drift', force => true);
+DROP VIEW drift;
+DROP TABLE drift_base, drift_delta;
+DELETE FROM logam_counters WHERE counter_name = 'drift';
 
 -- permissions: an ordinary user needs USAGE/CREATE on the schema and SELECT/INSERT/DELETE on the registry
 DROP ROLE IF EXISTS logam_t_user;

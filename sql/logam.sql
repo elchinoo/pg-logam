@@ -5,6 +5,11 @@ $$ SELECT value FROM logam_stats() WHERE name = n $$;
 
 SELECT amname, amtype FROM pg_am WHERE amname = 'logam';
 
+-- Most tests below look at range placement from the first insert, so the warm-up threshold is 0 for
+-- them (also after \c, hence the database-level setting); it has its own test further down.
+DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET logam.warmup_kb = 0', current_database()); END $$;
+SET logam.warmup_kb = 0;
+
 -- ---------------------------------------------------------------------
 -- Basic DML round trip, including indexes, UPDATE and DELETE
 -- ---------------------------------------------------------------------
@@ -346,9 +351,15 @@ CREATE INDEX ix_ok_part ON ix (id) WHERE id > 10;            -- partial index
 SELECT logam_stats_reset();
 INSERT INTO ix SELECT g, 'y' FROM generate_series(21, 30) g; -- placement still logam's after the error
 SELECT logam_test_st('placement_rows') = 10 AS insert_still_goes_through_logam;
-SET statement_timeout = '1ms';
-CREATE INDEX ix_cancelled ON ix (md5(pad), id);              -- may or may not be cancelled; must not leave the swap behind
+-- the build evaluates the (deliberately slow) expression for every row, so the timeout always
+-- cancels it in the middle of the scan, never before it starts or after it finishes
+CREATE FUNCTION slow_id(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS
+$$ BEGIN PERFORM pg_sleep(0.05); RETURN $1; END $$;
+SET statement_timeout = '200ms';
+CREATE INDEX ix_cancelled ON ix (slow_id(id));
 RESET statement_timeout;
+SELECT to_regclass('ix_cancelled') IS NULL AS cancelled_build_left_no_index;
+DROP FUNCTION slow_id(int);
 SELECT logam_stats_reset();
 INSERT INTO ix SELECT g, 'z' FROM generate_series(31, 40) g;
 SELECT logam_test_st('placement_rows') = 10 AS insert_still_goes_through_logam_after_cancel;
@@ -434,6 +445,104 @@ END $$;
 COMMIT;
 RESET logam.reuse_free_space;
 DROP TABLE admission_probe;
+-- ---------------------------------------------------------------------
+-- Warm-up: a backend that has placed little shares heap's pages instead of stranding a range
+-- ---------------------------------------------------------------------
+CREATE TABLE wu (id int, pad text) USING logam;
+\c -
+SET logam.warmup_kb = 64;
+INSERT INTO wu VALUES (1, repeat('x', 100));
+SELECT logam_test_st('probation_ops') AS probation_ops, logam_test_st('ranges_extended') AS ranges_extended;
+\c -
+SET logam.warmup_kb = 64;
+INSERT INTO wu VALUES (2, repeat('x', 100));
+\c -
+SET logam.warmup_kb = 64;
+INSERT INTO wu VALUES (3, repeat('x', 100));
+SELECT count(*) AS rows, pg_relation_size('wu') / current_setting('block_size')::int AS pages
+  FROM wu;                                              -- three connections, one shared page
+-- the same backend keeps writing: after 64 kB it starts ranges
+INSERT INTO wu SELECT g, repeat('x', 100) FROM generate_series(4, 1000) g;
+SELECT logam_test_st('ranges_extended') >= 1 AS ranges_started,
+       logam_test_st('probation_ops') BETWEEN 2 AND 999 AS probation_was_short;
+-- a COPY batch below the threshold goes to heap, a large one does not
+\c -
+SET logam.warmup_kb = 64;
+COPY wu FROM STDIN;
+2000	a
+2001	b
+\.
+SELECT logam_test_st('bulk_calls') AS bulk_calls, logam_test_st('probation_ops') AS probation_ops,
+       logam_test_st('ranges_extended') AS ranges_extended;
+INSERT INTO wu SELECT g, repeat('x', 100) FROM generate_series(3000, 4000) g;
+SELECT logam_test_st('ranges_extended') >= 1 AS ranges_after_warm_up;
+-- 0 turns the warm-up off
+\c -
+SET logam.warmup_kb = 0;
+INSERT INTO wu VALUES (5000, 'z');
+SELECT logam_test_st('probation_ops') AS probation_ops, logam_test_st('ranges_extended') AS ranges_extended;
+SELECT count(*) AS rows FROM wu;
+DROP TABLE wu;
+SET logam.warmup_kb = 0;
+
+-- ---------------------------------------------------------------------
+-- Interoperability with heap's own commands and scan types
+-- ---------------------------------------------------------------------
+-- temporary relation: vacuum frees pages, inserts reuse them
+CREATE TEMP TABLE io_t (id int, pad text) USING logam;
+INSERT INTO io_t SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g;
+DELETE FROM io_t WHERE id % 2 = 0;
+VACUUM io_t;
+INSERT INTO io_t SELECT g, repeat('y', 100) FROM generate_series(1, 10000) g;
+SELECT count(*) AS temp_rows FROM io_t;
+DROP TABLE io_t;
+
+-- rewrites and access-method changes in both directions, with out-of-line (TOAST) values
+CREATE TABLE io_w (id int PRIMARY KEY, p text) USING logam;
+INSERT INTO io_w SELECT g, (SELECT string_agg(md5(g::text || i), '') FROM generate_series(1, 200) i)
+  FROM generate_series(1, 100) g;
+SELECT count(*) AS rows, sum(length(p)) AS payload_bytes FROM io_w;
+ALTER TABLE io_w SET ACCESS METHOD heap;
+SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'io_w';
+INSERT INTO io_w SELECT g, 'heap' FROM generate_series(101, 110) g;
+ALTER TABLE io_w SET ACCESS METHOD logam;
+INSERT INTO io_w SELECT g, 'logam' FROM generate_series(111, 120) g;
+VACUUM FULL io_w;
+INSERT INTO io_w SELECT g, 'vf' FROM generate_series(121, 130) g;
+CLUSTER io_w USING io_w_pkey;
+INSERT INTO io_w SELECT g, 'cl' FROM generate_series(131, 140) g;
+SELECT count(*) AS rows, sum(length(p)) AS payload_bytes FROM io_w;
+-- scan types that go through the table AM
+ANALYZE io_w;
+SELECT count(*) AS tablesample_rows FROM io_w TABLESAMPLE SYSTEM (100);
+SELECT count(*) AS tid_range_rows FROM io_w WHERE ctid >= '(0,1)' AND ctid < '(100000,1)';
+SET enable_seqscan = off; SET enable_indexscan = off;
+SELECT count(*) AS bitmap_rows FROM io_w WHERE id < 50;
+RESET enable_seqscan; RESET enable_indexscan;
+DROP TABLE io_w;
+
+-- partitions: attach and detach a logam partition, inserts keep working on both sides
+CREATE TABLE io_p (id int, p text) PARTITION BY RANGE (id);
+CREATE TABLE io_p1 PARTITION OF io_p FOR VALUES FROM (0) TO (100) USING logam;
+CREATE TABLE io_p2 (LIKE io_p) USING logam;
+INSERT INTO io_p SELECT g, 'a' FROM generate_series(0, 99) g;
+ALTER TABLE io_p ATTACH PARTITION io_p2 FOR VALUES FROM (100) TO (200);
+INSERT INTO io_p SELECT g, 'b' FROM generate_series(100, 199) g;
+ALTER TABLE io_p DETACH PARTITION io_p1;
+INSERT INTO io_p1 SELECT g, 'c' FROM generate_series(0, 99) g;
+SELECT (SELECT count(*) FROM io_p) AS parent_rows, (SELECT count(*) FROM io_p1) AS detached_rows;
+DROP TABLE io_p, io_p1;
+
+-- a parallel scan reads logam like heap
+CREATE TABLE io_par (id int, p text) USING logam;
+INSERT INTO io_par SELECT g, repeat('x', 50) FROM generate_series(1, 100000) g;
+SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SELECT count(*) AS parallel_rows, sum(id) AS parallel_sum FROM io_par;
+RESET max_parallel_workers_per_gather; RESET parallel_setup_cost; RESET parallel_tuple_cost;
+RESET min_parallel_table_scan_size;
+DROP TABLE io_par;
+
 DROP FUNCTION logam_test_st(text);
 DROP TABLE ttl, ff;
 DROP TABLE l, c, ctas, big, p_heap, p_log, ev;

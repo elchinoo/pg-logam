@@ -6,10 +6,12 @@
 -- Two different scripts were published under the name 1.1: the original, whose
 -- logam_counter_fold(counter, lock_wait, force) folded with TRUNCATE (not
 -- snapshot-safe), and a later one that changed it to a 4-argument function and
--- added logam_stats().  This script upgrades either of them, so it drops every
--- variant before recreating the functions, and it migrates counters that already
--- exist (their views are separate objects that CREATE OR REPLACE FUNCTION would
--- never touch).
+-- added a record-returning logam_stats().  This script upgrades either of them.
+-- Functions whose signature did not change are replaced in place (CREATE OR REPLACE), so their
+-- OIDs, grants, ownership and dependent objects (a view that calls one) survive the upgrade; only
+-- the two that cannot be replaced are dropped: the 4-argument fold of the later variant and the old
+-- logam_stats().  Counters that already exist are migrated separately (their views are separate
+-- objects that CREATE OR REPLACE FUNCTION would never touch).
 --
 -- Changes: folding is always MVCC-safe (DELETE); counter validation (NULL
 -- arguments, lock_wait, object structure, generated-name length); delta tables
@@ -19,18 +21,10 @@
 -- ---------------------------------------------------------------------
 
 DROP FUNCTION IF EXISTS logam_counter_fold(regclass, interval, boolean, text);
-DROP FUNCTION IF EXISTS logam_counter_fold(regclass, interval, boolean);
-DROP FUNCTION IF EXISTS logam_counter_get(regclass, anyelement);
-DROP FUNCTION IF EXISTS logam_counter_add_many(regclass, anyarray, bigint[]);
-DROP FUNCTION IF EXISTS logam_counter_add(regclass, anyelement, bigint);
-DROP FUNCTION IF EXISTS logam_counter_parts(regclass);
-DROP FUNCTION IF EXISTS logam_counter_drop(regclass);
-DROP FUNCTION IF EXISTS logam_counter_migrate(regclass);
-DROP FUNCTION IF EXISTS logam_counter_create(text, regtype, regtype, name, name, integer);
 DROP FUNCTION IF EXISTS logam_stats();
 
 -- Create a counter: <name>_base, <name>_delta (+ _delta_0/_delta_1) and the view <name>.
-CREATE FUNCTION logam_counter_create(
+CREATE OR REPLACE FUNCTION logam_counter_create(
     name           text,
     key_type       regtype DEFAULT 'bigint',
     value_type     regtype DEFAULT 'bigint',
@@ -116,7 +110,7 @@ END $$;
 
 -- Remove a counter and everything logam_counter_create made for it.  Waits for a fold in
 -- progress (same lock) instead of failing, so a counter is never dropped under a fold.
-CREATE FUNCTION logam_counter_drop(counter regclass)
+CREATE OR REPLACE FUNCTION logam_counter_drop(counter regclass)
 RETURNS void
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
@@ -134,7 +128,7 @@ END $$;
 -- Resolve the counter's object names from the counter view, and check that the objects
 -- it was created with are still what we expect (a counter whose tables were dropped and
 -- replaced by something else must not be folded or dropped).
-CREATE FUNCTION logam_counter_parts(counter regclass,
+CREATE OR REPLACE FUNCTION logam_counter_parts(counter regclass,
     OUT sch text, OUT rel text, OUT base text, OUT delta text,
     OUT value_type text, OUT window_seconds int)
 LANGUAGE plpgsql STABLE
@@ -178,7 +172,7 @@ EXCEPTION WHEN no_data_found THEN
 END $$;
 
 -- Record one increment (append-only).
-CREATE FUNCTION logam_counter_add(counter regclass, key anyelement, delta bigint DEFAULT 1)
+CREATE OR REPLACE FUNCTION logam_counter_add(counter regclass, key anyelement, delta bigint DEFAULT 1)
 RETURNS void
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
@@ -199,7 +193,7 @@ END $$;
 -- instead of one per increment.  deltas defaults to 1 per key (NULL is the
 -- "use the default" convention, so this function is not STRICT); NULL keys or NULL
 -- deltas inside the arrays are rejected.
-CREATE FUNCTION logam_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
+CREATE OR REPLACE FUNCTION logam_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
 RETURNS bigint
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
@@ -227,7 +221,7 @@ BEGIN
 END $$;
 
 -- Current value of one key.  Cost is O(pending deltas): keep folding.
-CREATE FUNCTION logam_counter_get(counter regclass, key anyelement)
+CREATE OR REPLACE FUNCTION logam_counter_get(counter regclass, key anyelement)
 RETURNS bigint
 LANGUAGE plpgsql STABLE
     SET search_path = pg_catalog, @extschema@, pg_temp
@@ -267,7 +261,7 @@ END $$;
 -- COMMITTED: under a snapshot taken before the lock was granted it would
 -- miss rows.  lock_wait must be positive: PostgreSQL treats lock_timeout = 0
 -- as "no timeout", which would mean waiting forever.
-CREATE FUNCTION logam_counter_fold(counter regclass,
+CREATE OR REPLACE FUNCTION logam_counter_fold(counter regclass,
                                    lock_wait interval DEFAULT '2 seconds',
                                    force boolean DEFAULT false)
 RETURNS bigint
@@ -351,7 +345,7 @@ LANGUAGE C VOLATILE;
 --   SELECT logam_counter_migrate();            -- every registered counter
 --   SELECT logam_counter_migrate('my_counter'); -- one counter
 -- Needs to own the counter's objects (SECURITY INVOKER).  Returns the number of counters migrated.
-CREATE FUNCTION logam_counter_migrate(counter regclass DEFAULT NULL)
+CREATE OR REPLACE FUNCTION logam_counter_migrate(counter regclass DEFAULT NULL)
 RETURNS integer
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp

@@ -1,13 +1,16 @@
 #!/bin/sh
 # Self-checking concurrency tests that a single-session regression test cannot express.
 # Needs a running server (PGHOST/PGPORT), pgbench, and the logam extension installable.
-# Exits non-zero if any check fails.   Usage: test/stress.sh [dbname]
-DB=${1:-postgres}; FAIL=0; T=$(mktemp -d)
+# Exits non-zero if any check fails.  Runs in a scratch database that it creates and drops, so it is safe
+# to point at a server that has other databases.   Usage: PGHOST=.. PGPORT=.. test/stress.sh
+DB=logam_stress_$$; FAIL=0; T=$(mktemp -d)
+createdb "$DB" || { echo "cannot create scratch database $DB"; exit 2; }
+trap 'dropdb --if-exists "$DB" >/dev/null 2>&1; rm -rf "$T"' EXIT
 q()  { psql -X -q -At -d "$DB" "$@" 2>&1 | grep -v '^Pager'; }
 ms() { perl -MTime::HiRes=time -e 'printf "%d", time*1000'; }
 ok() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1 (got '$2', want '$3')"; FAIL=1; fi; }
 le() { if [ "$2" -le "$3" ] 2>/dev/null; then echo "PASS  $1 ($2 <= $3)"; else echo "FAIL  $1 (got '$2', limit '$3')"; FAIL=1; fi; }
-q -c "DROP EXTENSION IF EXISTS logam CASCADE" -c "CREATE EXTENSION logam" >/dev/null
+q -c "CREATE EXTENSION logam" >/dev/null
 
 echo "== 1. fold gives lock_timeout back even when it gives up on a lock"
 q -c "select logam_counter_create('s1', window_seconds => 86400)" >/dev/null
@@ -15,6 +18,14 @@ q -c "BEGIN" -c "INSERT INTO s1_delta (k,d,g) VALUES (1,1,0)" -c "INSERT INTO s1
 sleep 1
 R=$(printf "SET lock_timeout='7s';\nBEGIN;\nSELECT logam_counter_fold('s1','200 ms',true);\nSHOW lock_timeout;\nCOMMIT;\n" | psql -X -q -At -d "$DB" 2>&1 | grep -v -E '^Pager|NOTICE' | tr '\n' ' ')
 ok "gave up (-1) and lock_timeout restored" "$R" "-1 7s "
+wait
+
+echo "== 1b. a submillisecond lock_wait still times out (it used to become 0 ms = no timeout at all)"
+q -c "BEGIN" -c "INSERT INTO s1_delta (k,d,g) VALUES (1,1,0)" -c "INSERT INTO s1_delta (k,d,g) VALUES (1,1,1)" -c "SELECT pg_sleep(3)" -c "COMMIT" >/dev/null &
+sleep 1; S=$(ms)
+R=$(q -c "select logam_counter_fold('s1', interval '100 microseconds', true)" | grep -v NOTICE | tr -d ' \n'); E=$(ms)
+ok "gave up (-1)" "$R" "-1"
+le "and did not wait for the holder (ms)" "$((E - S))" 1500
 wait
 
 echo "== 2. exact sum: writers + batch writers + 2 unforced + 1 forced fold + a reader, 1 s window"
@@ -71,6 +82,4 @@ ok "second insert succeeds (no stale block count)" "$(cat $T/sp.txt)" "10"
 q -c "DROP TABLE sp6" >/dev/null
 
 echo "== cleanup"
-q -c "select logam_counter_drop('s1'), logam_counter_drop('s2'), logam_counter_drop('s3'), logam_counter_drop('s5')" -c "DROP TABLE st" >/dev/null
-rm -rf $T
 [ $FAIL = 0 ] && echo "ALL CHECKS PASSED" || { echo "SOME CHECKS FAILED"; exit 1; }

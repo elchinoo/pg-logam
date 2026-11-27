@@ -114,6 +114,7 @@ static bool logam_fsm_fallback = false;
 static int	logam_bulk_policy = LOGAM_BULK_RANGE;
 static bool logam_align_ranges = false;
 static int	logam_idle_reset_ms = 30000;
+static int	logam_warmup_kb = 64;
 
 /*
  * Generation of the placement policy.  Every cursor remembers the generation it
@@ -197,6 +198,7 @@ typedef struct LogamCursor
 	uint32		pend_len;		/* continued by the next sweep (revalidated at admission) */
 	uint32		scan_covered;	/* blocks probed since the last success / full revolution */
 	bool		fsm_known;		/* the FSM fork exists (cached: smgrexists() reopens the file) */
+	uint16		warm_units;		/* bytes this cursor placed heap-style so far, in 16-byte units */
 	BlockNumber list[LOGAM_LIST_MAX];
 } LogamCursor;
 
@@ -208,6 +210,8 @@ StaticAssertDecl(offsetof(LogamCursor, next_scan) == 56,
 				 "cold section starts right after the hot one");
 StaticAssertDecl(offsetof(LogamCursor, next_scan) % MAXIMUM_ALIGNOF == 0,
 				 "cold 8-byte members must be naturally aligned");
+StaticAssertDecl(offsetof(LogamCursor, list) == 128,
+				 "the cold members must fit in the first 128 bytes, before the sparse list");
 StaticAssertDecl(sizeof(LogamCursor) % PG_CACHE_LINE_SIZE == 0,
 				 "LogamCursor must be a whole number of cache lines");
 
@@ -229,6 +233,7 @@ typedef enum LogamStat
 	ST_BULK_PIECES_SPLIT,		/* pieces with at least one missed tuple */
 	ST_NO_HINT,					/* no page offered; heap used its own policy */
 	ST_FSM_FALLBACKS,			/* handed to heap's FSM because of logam.fsm_fallback */
+	ST_PROBATION_OPS,			/* inserts/bulk batches placed heap-style while the cursor was warming up */
 	ST_RANGES_EXTENDED,
 	ST_RANGES_RECYCLED,
 	ST_RANGES_SPARSE,
@@ -259,7 +264,7 @@ typedef enum LogamStat
 static const char *const logam_stat_names[ST_COUNT] = {
 	"insert_calls", "bulk_calls", "placement_requests", "placement_rows",
 	"placement_rows_matched", "placement_rows_missed", "bulk_pieces", "bulk_pieces_split",
-	"no_hint", "fsm_fallbacks", "ranges_extended", "ranges_recycled", "ranges_sparse",
+	"no_hint", "fsm_fallbacks", "probation_ops", "ranges_extended", "ranges_recycled", "ranges_sparse",
 	"pages_extended", "pages_recycled", "pages_abandoned", "max_range_pages",
 	"extension_calls", "extension_calls_partial", "extension_calls_1_page",
 	"extension_calls_2_to_8_pages", "extension_calls_9_to_16_pages",
@@ -530,6 +535,9 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
 			pos = 0;
 			runlen = 0;			/* a run cannot wrap around the end */
 		}
+		/* cursor state is only committed after the loop, so an error here leaves nothing half done */
+		if ((scanned & 255) == 0)
+			CHECK_FOR_INTERRUPTS();
 	}
 	c->scan_pos = pos;
 	if (runs && runlen > 0)
@@ -937,6 +945,42 @@ logam_consume(Relation rel, Size bytes)
 }
 
 /*
+ * Warm-up ("probation").  A page range is worth having only for a backend that keeps writing.  A
+ * backend that inserts a row and exits (cron jobs, non-pooled clients) would otherwise strand a
+ * fresh two-page range per connection: measured 600 pages for 300 one-row connections against 6 for
+ * heap.  Until a cursor has placed logam.warmup_kb of tuples it therefore places them exactly as
+ * heap would (shared pages, the free space map), and only then starts ranges.  An operation that is
+ * itself at least that large (a COPY batch) starts ranges at once.  Returns true if the caller must
+ * hand this operation to heap with the caller's own options.
+ */
+static bool
+logam_probation(Relation rel, Size bytes)
+{
+	Size		limit = (Size) logam_warmup_kb * 1024;
+	LogamCursor *c;
+	Size		units;
+
+	if (limit == 0)
+		return false;
+	c = logam_cursor(rel);
+	if (c->cur < c->end)
+		return false;			/* a range is active: already warm */
+	units = (bytes + 15) / 16;
+	if (limit / 16 > PG_UINT16_MAX)
+		limit = (Size) PG_UINT16_MAX * 16;
+	if ((Size) c->warm_units * 16 >= limit)
+		return false;
+	if (bytes >= limit)
+	{
+		c->warm_units = (uint16) (limit / 16);
+		return false;
+	}
+	c->warm_units = (uint16) Min((Size) c->warm_units + units, limit / 16);
+	ST_INC(ST_PROBATION_OPS);
+	return true;
+}
+
+/*
  * Bytes heap will want on a page for this tuple (before the fillfactor reserve).  The length is
  * capped at the TOAST threshold because TOAST usually brings a wide tuple under it, which is NOT
  * guaranteed: non-toastable columns keep it large, and compression can shrink it.  *wide reports
@@ -971,10 +1015,15 @@ logam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 	{
 		Size		bytes = logam_tuple_bytes(slot, &wide);
 
-		logam_prepare_target(relation, logam_need(relation, bytes),
-							 bytes + sizeof(ItemIdData), &requested, &fallback);
-		if (fallback)
-			o = options;
+		if (logam_probation(relation, bytes + sizeof(ItemIdData)))
+			o = options;		/* heap placement while the cursor warms up */
+		else
+		{
+			logam_prepare_target(relation, logam_need(relation, bytes),
+								 bytes + sizeof(ItemIdData), &requested, &fallback);
+			if (fallback)
+				o = options;
+		}
 	}
 
 	heap_methods->tuple_insert(relation, slot, cid, o, bistate);
@@ -1002,10 +1051,15 @@ logam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
 	{
 		Size		bytes = logam_tuple_bytes(slot, &wide);
 
-		logam_prepare_target(relation, logam_need(relation, bytes),
-							 bytes + sizeof(ItemIdData), &requested, &fallback);
-		if (fallback)
-			o = options;
+		if (logam_probation(relation, bytes + sizeof(ItemIdData)))
+			o = options;		/* heap placement while the cursor warms up */
+		else
+		{
+			logam_prepare_target(relation, logam_need(relation, bytes),
+								 bytes + sizeof(ItemIdData), &requested, &fallback);
+			if (fallback)
+				o = options;
+		}
 	}
 
 	heap_methods->tuple_insert_speculative(relation, slot, cid, o, bistate, specToken);
@@ -1038,6 +1092,25 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			o = options;
 		heap_methods->multi_insert(relation, slots, ntuples, cid, o, bistate);
 		return;
+	}
+
+	if (logam_warmup_kb > 0 && ntuples > 0)
+	{
+		/* a batch too small to be worth a range goes to heap like a few single inserts would */
+		Size		total = 0;
+		int			i;
+
+		for (i = 0; i < ntuples && total < (Size) logam_warmup_kb * 1024; i++)
+		{
+			bool		w;
+
+			total += logam_tuple_bytes(slots[i], &w) + sizeof(ItemIdData);
+		}
+		if (logam_probation(relation, total))
+		{
+			heap_methods->multi_insert(relation, slots, ntuples, cid, options, bistate);
+			return;
+		}
 	}
 
 	while (done < ntuples)
@@ -1314,6 +1387,16 @@ _PG_init(void)
 							&logam_idle_reset_ms,
 							30000, 0, 3600000,
 							PGC_USERSET, GUC_UNIT_MS, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("logam.warmup_kb",
+							"Tuple volume a backend places like heap does before it starts using page ranges.",
+							"A backend that inserts only a little (one row per connection, say) then shares "
+							"heap's pages instead of stranding a fresh range per connection. 0 starts ranges "
+							"on the first insert. A single insert or COPY batch at least this large starts "
+							"them at once. Counted per backend and table, in 16-byte units, at most 1023 kB.",
+							&logam_warmup_kb,
+							64, 0, 1023,
+							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("logam.cursor_slots",
 							"Number of logam tables a backend keeps a page range for.",
