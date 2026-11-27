@@ -1,3 +1,4 @@
+\set VERBOSITY terse
 CREATE EXTENSION IF NOT EXISTS logam;
 -- a one-day window makes "which partition is current" stable for the whole test
 SELECT logam_counter_create('hits', window_seconds => 86400);
@@ -96,7 +97,15 @@ SET logam.cursor_slots = 8;
 SELECT logam_counter_create(repeat('a', 56));
 SELECT logam_counter_create(NULL);
 SELECT logam_counter_fold(NULL);
-SELECT logam_counter_fold('hits', reclaim => 'nope');
+SELECT logam_counter_fold('hits', lock_wait => NULL);
+SELECT logam_counter_fold('hits', lock_wait => '0 seconds');
+SELECT logam_counter_fold('hits', force => NULL);
+SELECT logam_counter_add('hits', NULL::bigint);
+SELECT logam_counter_add('hits', 1::bigint, NULL);
+SELECT logam_counter_get('hits', NULL::bigint);
+SELECT logam_counter_add_many('hits', NULL::bigint[]);
+SELECT logam_counter_add_many('hits', ARRAY[1, NULL]::bigint[]);
+SELECT logam_counter_add_many('hits', ARRAY[1, 2]::bigint[], ARRAY[1, NULL]::bigint[]);
 SELECT logam_counter_create(repeat('b', 55), window_seconds => 86400);
 SELECT logam_counter_drop(repeat('b', 55)::regclass);
 
@@ -109,6 +118,50 @@ SELECT logam_counter_add('wide', 1::bigint, 9000000000000000000);
 SELECT * FROM wide;
 SELECT logam_counter_get('wide', 1::bigint);
 SELECT logam_counter_drop('wide');
+
+-- lifecycle: a counter whose tables were replaced behind its back is refused, not folded or dropped
+SELECT logam_counter_create('tamper', window_seconds => 86400);
+ALTER TABLE tamper_base RENAME TO tamper_base_orig;
+SELECT logam_counter_fold('tamper');
+SELECT logam_counter_drop('tamper');
+CREATE TABLE tamper_base (x int);
+SELECT logam_counter_fold('tamper');
+SELECT logam_counter_drop('tamper');
+DROP TABLE tamper_base;
+ALTER TABLE tamper_base_orig RENAME TO tamper_base;
+SELECT logam_counter_fold('tamper', force => true);       -- works again once the objects are back
+SELECT logam_counter_drop('tamper');
+
+-- permissions: an ordinary user needs USAGE/CREATE on the schema and SELECT/INSERT/DELETE on the registry
+DROP ROLE IF EXISTS logam_t_user;
+CREATE ROLE logam_t_user;
+GRANT USAGE, CREATE ON SCHEMA public TO logam_t_user;
+SET ROLE logam_t_user;
+SELECT logam_counter_create('perm', window_seconds => 86400);   -- no registry grants yet
+RESET ROLE;
+GRANT SELECT, INSERT, DELETE ON logam_counters TO logam_t_user;
+SET ROLE logam_t_user;
+SELECT logam_counter_create('perm', window_seconds => 86400);
+SELECT logam_counter_add('perm', 1::bigint, 5);
+SELECT logam_counter_add_many('perm', ARRAY[1, 2]::bigint[]);
+SELECT logam_counter_fold('perm', force => true);
+SELECT * FROM perm ORDER BY k;
+SELECT logam_counter_migrate('perm');
+SELECT logam_counter_drop('perm');
+RESET ROLE;
+-- another user cannot touch it
+SELECT logam_counter_create('mine', window_seconds => 86400);
+CREATE ROLE logam_t_other;
+GRANT SELECT, INSERT, DELETE ON logam_counters TO logam_t_other;
+GRANT USAGE ON SCHEMA public TO logam_t_other;
+SET ROLE logam_t_other;
+SELECT logam_counter_add('mine', 1::bigint, 1);
+SELECT logam_counter_drop('mine');
+RESET ROLE;
+SELECT logam_counter_drop('mine');
+DROP OWNED BY logam_t_other;
+DROP OWNED BY logam_t_user;
+DROP ROLE logam_t_other, logam_t_user;
 
 -- misuse
 SELECT logam_counter_create('fl', value_type => 'numeric');

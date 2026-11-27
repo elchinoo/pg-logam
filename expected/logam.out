@@ -1,4 +1,7 @@
+\set VERBOSITY terse
 CREATE EXTENSION logam;
+CREATE FUNCTION logam_test_st(n text) RETURNS bigint LANGUAGE sql AS
+$$ SELECT value FROM logam_stats() WHERE name = n $$;
 SELECT amname, amtype FROM pg_am WHERE amname = 'logam';
  amname | amtype 
 --------+--------
@@ -268,18 +271,388 @@ SELECT max(c) <= 4096 / 200 + 1 AS fillfactor_respected FROM
  t
 (1 row)
 
--- placement feedback: every request is a hit or a miss, ranges never exceed the configured maximum
-SELECT placements > 0 AS asked_for_pages,
-       placement_hits + placement_misses = placements AS hits_plus_misses_equal_requests,
-       placement_hits::numeric / placements > 0.9 AS placement_success_above_90pct,
-       max_range_pages <= current_setting('logam.extend_pages')::int AS ranges_within_cap,
-       ranges_extended > 0 AS extended
-  FROM logam_stats();
- asked_for_pages | hits_plus_misses_equal_requests | placement_success_above_90pct | ranges_within_cap | extended 
------------------+---------------------------------+-------------------------------+-------------------+----------
- t               | t                               | t                             | t                 | t
+-- placement feedback: every row of a request is matched or missed, and ranges never exceed the maximum
+SELECT logam_test_st('placement_rows') > 0 AS asked_for_pages,
+       logam_test_st('placement_rows_matched') + logam_test_st('placement_rows_missed') = logam_test_st('placement_rows') AS matched_plus_missed_equal_rows,
+       logam_test_st('placement_rows_matched')::numeric / logam_test_st('placement_rows') > 0.9 AS placement_success_above_90pct,
+       logam_test_st('max_range_pages') <= current_setting('logam.extend_pages')::int AS ranges_within_cap,
+       logam_test_st('ranges_extended') > 0 AS extended;
+ asked_for_pages | matched_plus_missed_equal_rows | placement_success_above_90pct | ranges_within_cap | extended 
+-----------------+--------------------------------+-------------------------------+-------------------+----------
+ t               | t                              | t                             | t                 | t
 (1 row)
 
+SELECT logam_stats_reset();
+ logam_stats_reset 
+-------------------
+ 
+(1 row)
+
+SELECT sum(value) AS all_counters_zero_after_reset FROM logam_stats();
+ all_counters_zero_after_reset 
+-------------------------------
+                             0
+(1 row)
+
+-- ---------------------------------------------------------------------
+-- Admission: a recycled page must still meet the policy that selected it
+-- ---------------------------------------------------------------------
+-- Exactly one run of 32 empty pages (blocks 100..131), so both sessions are forced onto the same pages.
+-- Session A fills the first page almost completely, leaving its FSM entry stale (it still says "empty").
+-- Each step runs in a fresh connection: the session that built the table still holds a cursor on its tail.
+CREATE TABLE adm (id int, pad text) USING logam;
+INSERT INTO adm SELECT g, repeat('x', 100) FROM generate_series(1, 40000) g;
+DELETE FROM adm WHERE (ctid::text::point)[0]::int BETWEEN 100 AND 131;
+VACUUM adm;
+\c
+SET logam.recycle_run_pages = 32;
+INSERT INTO adm SELECT g, 'A' FROM generate_series(100001, 100200) g;
+\c
+SET logam.recycle_run_pages = 32;
+INSERT INTO adm SELECT g, 'B' FROM generate_series(200001, 200010) g;
+SELECT count(*) AS b_rows_on_pages_a_already_filled
+  FROM adm b WHERE b.pad = 'B'
+   AND (b.ctid::text::point)[0] IN (SELECT (a.ctid::text::point)[0] FROM adm a WHERE a.pad = 'A');
+ b_rows_on_pages_a_already_filled 
+----------------------------------
+                                0
+(1 row)
+
+SELECT logam_test_st('stale_fsm_entries') > 0 AS stale_fsm_entry_detected;
+ stale_fsm_entry_detected 
+--------------------------
+ t
+(1 row)
+
+DROP TABLE adm;
+-- ---------------------------------------------------------------------
+-- A cursor honours placement-GUC changes, including reverts after a savepoint rollback
+-- ---------------------------------------------------------------------
+CREATE TABLE gucc (id int, pad text) USING logam;
+INSERT INTO gucc SELECT g, repeat('x', 100) FROM generate_series(1, 40000) g;
+DELETE FROM gucc WHERE (ctid::text::point)[0]::int BETWEEN 100 AND 170;
+VACUUM gucc;
+\c
+CREATE TEMP TABLE gucc_len AS SELECT pg_relation_size('gucc') / 8192 AS pages;
+SET logam.recycle_run_pages = 32;
+INSERT INTO gucc SELECT g, 'first' FROM generate_series(100001, 100100) g;
+SELECT max((ctid::text::point)[0]::int) < (SELECT pages FROM gucc_len) AS first_batch_recycled
+  FROM gucc WHERE pad = 'first';
+ first_batch_recycled 
+----------------------
+ t
+(1 row)
+
+-- recycling switched off: the rest of the recycled run must not be consumed
+SET logam.recycle_run_pages = 0;
+INSERT INTO gucc SELECT g, 'second' FROM generate_series(200001, 200100) g;
+SELECT min((ctid::text::point)[0]::int) >= (SELECT pages FROM gucc_len) AS second_batch_not_recycled
+  FROM gucc WHERE pad = 'second';
+ second_batch_not_recycled 
+---------------------------
+ t
+(1 row)
+
+-- re-enabled by rolling a SET LOCAL back: the policy is back, so recycling resumes once the cursor's
+-- current extended range (kept on purpose: its pages are valid) is used up
+SET logam.recycle_run_pages = 32;
+BEGIN;
+SAVEPOINT s;
+SET LOCAL logam.recycle_run_pages = 0;
+INSERT INTO gucc SELECT g, 'inside' FROM generate_series(300001, 300010) g;
+ROLLBACK TO s;
+INSERT INTO gucc SELECT g, 'after' FROM generate_series(400001, 403000) g;
+COMMIT;
+SELECT min((ctid::text::point)[0]::int) < (SELECT pages FROM gucc_len) AS recycling_resumed_after_revert
+  FROM gucc WHERE pad = 'after';
+ recycling_resumed_after_revert 
+--------------------------------
+ t
+(1 row)
+
+-- fsm_fallback: with no recycled run available heap's own free space map is used instead of extending
+-- (fresh connection: a cursor that still holds a range does not consult the policy until it is used up)
+\c
+SET logam.recycle_run_pages = 0;
+SET logam.fsm_fallback = on;
+CREATE TEMP TABLE gucc_len2 AS SELECT pg_relation_size('gucc') / 8192 AS pages;
+INSERT INTO gucc SELECT g, 'fallback' FROM generate_series(500001, 500100) g;
+SELECT logam_test_st('fsm_fallbacks') > 0 AS fsm_fallbacks_counted;
+ fsm_fallbacks_counted 
+-----------------------
+ t
+(1 row)
+
+SELECT min((ctid::text::point)[0]::int) < (SELECT pages FROM gucc_len2) AS fallback_reused_existing_space
+  FROM gucc WHERE pad = 'fallback';
+ fallback_reused_existing_space 
+--------------------------------
+ t
+(1 row)
+
+RESET logam.fsm_fallback;
+RESET logam.recycle_run_pages;
+DROP TABLE gucc;
+-- ---------------------------------------------------------------------
+-- Wide tuples and low fillfactors: space stays near heap's, and the estimate is refreshed
+-- ---------------------------------------------------------------------
+CREATE TABLE wide_res (width int, ff int, kind text, heap_pages int, logam_pages int);
+DO $$
+DECLARE
+    w int; f int; kind text; n int; hp int; lp int;
+BEGIN
+    FOREACH w IN ARRAY ARRAY[128, 512, 2000, 4000, 7000] LOOP
+        FOREACH f IN ARRAY ARRAY[50, 70, 90, 100] LOOP
+            FOREACH kind IN ARRAY ARRAY['plain', 'compressible'] LOOP
+                CONTINUE WHEN kind = 'compressible' AND w < 4000;   -- below the TOAST threshold nothing is compressed
+                n := GREATEST(40, 300000 / w);
+                EXECUTE format('CREATE TEMP TABLE wh (id int, pad text) WITH (fillfactor = %s)', f);
+                EXECUTE format('CREATE TEMP TABLE wl (id int, pad text) USING logam WITH (fillfactor = %s)', f);
+                IF kind = 'plain' THEN
+                    EXECUTE 'ALTER TABLE wh ALTER COLUMN pad SET STORAGE PLAIN';
+                    EXECUTE 'ALTER TABLE wl ALTER COLUMN pad SET STORAGE PLAIN';
+                END IF;
+                EXECUTE format('INSERT INTO wh SELECT g, substr(repeat(md5(g::text), %s), 1, %s) FROM generate_series(1, %s) g', w / 32 + 1, w, n);
+                EXECUTE format('INSERT INTO wl SELECT g, substr(repeat(md5(g::text), %s), 1, %s) FROM generate_series(1, %s) g', w / 32 + 1, w, n);
+                hp := pg_relation_size('wh') / 8192;
+                lp := pg_relation_size('wl') / 8192;
+                INSERT INTO wide_res VALUES (w, f, kind, hp, lp);
+                DROP TABLE wh, wl;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $$;
+-- one range of slack (32 pages) plus 10% is the allowance
+SELECT count(*) AS combinations,
+       count(*) FILTER (WHERE logam_pages <= heap_pages * 1.1 + 34) AS within_allowance
+  FROM wide_res;
+ combinations | within_allowance 
+--------------+------------------
+           28 |               28
+(1 row)
+
+SELECT width, ff, kind, heap_pages, logam_pages FROM wide_res WHERE logam_pages > heap_pages * 1.1 + 34 ORDER BY 1, 2, 3;
+ width | ff | kind | heap_pages | logam_pages 
+-------+----+------+------------+-------------
+(0 rows)
+
+DROP TABLE wide_res;
+-- a non-toastable 7000-byte tuple fits one per page whatever the fillfactor; the placement estimate
+-- must not keep offering a page that is already used up
+CREATE TABLE wide1 (id int, pad text) USING logam WITH (fillfactor = 50);
+ALTER TABLE wide1 ALTER COLUMN pad SET STORAGE PLAIN;
+SELECT logam_stats_reset();
+ logam_stats_reset 
+-------------------
+ 
+(1 row)
+
+DO $$ BEGIN FOR i IN 1..60 LOOP INSERT INTO wide1 VALUES (i, repeat('x', 7000)); END LOOP; END $$;
+SELECT logam_test_st('placement_rows_missed')::numeric / logam_test_st('placement_rows') < 0.1 AS wide_tuple_miss_rate_below_10pct;
+ wide_tuple_miss_rate_below_10pct 
+----------------------------------
+ t
+(1 row)
+
+DROP TABLE wide1;
+-- ---------------------------------------------------------------------
+-- Bulk inserts: policies, counters, and content identical to heap
+-- ---------------------------------------------------------------------
+CREATE TABLE bk_h (id int, pad text);
+CREATE TABLE bk_r (id int, pad text) USING logam;
+CREATE TABLE bk_n (id int, pad text) USING logam;
+CREATE TABLE bk_p (id int, pad text) USING logam;
+CREATE TEMP TABLE bulk_src AS
+  SELECT g AS id, repeat('b', CASE WHEN g % 7 = 0 THEN 3000 WHEN g % 3 = 0 THEN 400 ELSE 20 END) AS pad
+    FROM generate_series(1, 3000) g;
+SELECT logam_stats_reset();
+ logam_stats_reset 
+-------------------
+ 
+(1 row)
+
+INSERT INTO bk_h SELECT * FROM bulk_src;
+INSERT INTO bk_r SELECT * FROM bulk_src;      -- INSERT..SELECT goes through single-tuple inserts
+COPY bulk_src TO '/dev/null';
+SET logam.bulk_policy = 'native';
+INSERT INTO bk_n SELECT * FROM bulk_src;
+SET logam.bulk_policy = 'heap';
+INSERT INTO bk_p SELECT * FROM bulk_src;
+RESET logam.bulk_policy;
+SELECT (SELECT count(*) FROM bk_h) AS h, (SELECT count(*) FROM bk_r) AS r, (SELECT count(*) FROM bk_n) AS n, (SELECT count(*) FROM bk_p) AS p;
+  h   |  r   |  n   |  p   
+------+------+------+------
+ 3000 | 3000 | 3000 | 3000
+(1 row)
+
+SELECT count(*) AS differences FROM (
+  (SELECT * FROM bk_h EXCEPT ALL SELECT * FROM bk_r) UNION ALL (SELECT * FROM bk_r EXCEPT ALL SELECT * FROM bk_h)
+  UNION ALL (SELECT * FROM bk_h EXCEPT ALL SELECT * FROM bk_n) UNION ALL (SELECT * FROM bk_n EXCEPT ALL SELECT * FROM bk_h)
+  UNION ALL (SELECT * FROM bk_h EXCEPT ALL SELECT * FROM bk_p) UNION ALL (SELECT * FROM bk_p EXCEPT ALL SELECT * FROM bk_h)) d;
+ differences 
+-------------
+           0
+(1 row)
+
+-- COPY goes through multi_insert: pieces are counted per row, and a miss splits a piece
+SELECT logam_stats_reset();
+ logam_stats_reset 
+-------------------
+ 
+(1 row)
+
+CREATE TABLE bk_c (id int, pad text) USING logam;
+COPY bk_c FROM STDIN;
+SELECT logam_test_st('bulk_calls') >= 1 AS bulk_call_seen,
+       logam_test_st('bulk_pieces') >= 1 AS pieces_counted,
+       logam_test_st('placement_rows') = 3 AS rows_counted_individually,
+       logam_test_st('placement_rows_matched') + logam_test_st('placement_rows_missed') = logam_test_st('placement_rows') AS rows_add_up;
+ bulk_call_seen | pieces_counted | rows_counted_individually | rows_add_up 
+----------------+----------------+---------------------------+-------------
+ t              | t              | t                         | t
+(1 row)
+
+SELECT count(*) FROM bk_c;
+ count 
+-------
+     3
+(1 row)
+
+-- COPY FREEZE keeps working on logam
+BEGIN;
+CREATE TABLE bk_f (id int, pad text) USING logam;
+COPY bk_f FROM STDIN (FREEZE);
+COMMIT;
+SELECT count(*) AS frozen_copy_rows FROM bk_f;
+ frozen_copy_rows 
+------------------
+                2
+(1 row)
+
+DROP TABLE bk_h, bk_r, bk_n, bk_p, bk_c, bk_f;
+SET logam.bulk_policy = 'nope';
+ERROR:  invalid value for parameter "logam.bulk_policy": "nope"
+-- ---------------------------------------------------------------------
+-- rd_tableam swap during index builds is undone on errors and cancellation
+-- ---------------------------------------------------------------------
+CREATE FUNCTION boom(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS
+$$ BEGIN IF $1 = 5 THEN RAISE EXCEPTION 'boom on 5'; END IF; RETURN $1; END $$;
+CREATE TABLE ix (id int, pad text) USING logam;
+INSERT INTO ix SELECT g, 'x' FROM generate_series(1, 20) g;
+CREATE INDEX ix_boom ON ix (boom(id));                       -- fails inside the build
+ERROR:  boom on 5
+CREATE INDEX ix_ok_expr ON ix ((id * 2));                    -- expression index
+CREATE INDEX ix_ok_part ON ix (id) WHERE id > 10;            -- partial index
+SELECT logam_stats_reset();
+ logam_stats_reset 
+-------------------
+ 
+(1 row)
+
+INSERT INTO ix SELECT g, 'y' FROM generate_series(21, 30) g; -- placement still logam's after the error
+SELECT logam_test_st('placement_rows') = 10 AS insert_still_goes_through_logam;
+ insert_still_goes_through_logam 
+---------------------------------
+ t
+(1 row)
+
+SET statement_timeout = '1ms';
+CREATE INDEX ix_cancelled ON ix (md5(pad), id);              -- may or may not be cancelled; must not leave the swap behind
+RESET statement_timeout;
+SELECT logam_stats_reset();
+ logam_stats_reset 
+-------------------
+ 
+(1 row)
+
+INSERT INTO ix SELECT g, 'z' FROM generate_series(31, 40) g;
+SELECT logam_test_st('placement_rows') = 10 AS insert_still_goes_through_logam_after_cancel;
+ insert_still_goes_through_logam_after_cancel 
+----------------------------------------------
+ t
+(1 row)
+
+SELECT count(*) AS rows_after FROM ix;
+ rows_after 
+------------
+         40
+(1 row)
+
+DROP TABLE ix;
+DROP FUNCTION boom(int);
+-- ---------------------------------------------------------------------
+-- Idle reset: a cursor that has been quiet starts over with the smallest range
+-- ---------------------------------------------------------------------
+CREATE TABLE idl (id int, pad text) USING logam;
+SET logam.idle_reset_ms = 50;
+INSERT INTO idl SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g;   -- ramps the range size up
+SELECT logam_test_st('max_range_pages') > 2 AS ramped_up;
+ ramped_up 
+-----------
+ t
+(1 row)
+
+SELECT pg_sleep(0.2);
+ pg_sleep 
+----------
+ 
+(1 row)
+
+CREATE TEMP TABLE idl_mark AS SELECT logam_test_st('pages_extended') AS before;
+DO $$
+DECLARE b bigint; a bigint;
+BEGIN
+    SELECT value INTO b FROM logam_stats() WHERE name = 'pages_extended';
+    LOOP
+        INSERT INTO idl VALUES (0, repeat('x', 100));
+        SELECT value INTO a FROM logam_stats() WHERE name = 'pages_extended';
+        EXIT WHEN a > b;
+    END LOOP;
+    CREATE TEMP TABLE idl_first_range AS SELECT a - b AS pages;
+END $$;
+SELECT pages AS first_range_after_idle FROM idl_first_range;
+ first_range_after_idle 
+------------------------
+                      2
+(1 row)
+
+RESET logam.idle_reset_ms;
+DROP TABLE idl;
+-- ---------------------------------------------------------------------
+-- Differential test: identical statements on heap and logam leave identical contents
+-- ---------------------------------------------------------------------
+CREATE TABLE dif_h (id int PRIMARY KEY, v int, pad text);
+CREATE TABLE dif_l (id int PRIMARY KEY, v int, pad text) USING logam;
+DO $$
+DECLARE t text; stmts text[];
+BEGIN
+    FOREACH t IN ARRAY ARRAY['dif_h', 'dif_l'] LOOP
+        EXECUTE format('INSERT INTO %I SELECT g, g %% 10, repeat(md5(g::text), 1 + g %% 5) FROM generate_series(1, 5000) g', t);
+        EXECUTE format('UPDATE %I SET v = v + 1, pad = pad || ''u'' WHERE id %% 3 = 0', t);
+        EXECUTE format('DELETE FROM %I WHERE id %% 7 = 0', t);
+        EXECUTE format('INSERT INTO %I SELECT g, 0, ''again'' FROM generate_series(1, 6000, 7) g ON CONFLICT (id) DO UPDATE SET v = %I.v + 100', t, t);
+        BEGIN
+            EXECUTE format('INSERT INTO %I SELECT g, 9, ''rolled back'' FROM generate_series(7001, 7100) g', t);
+            RAISE EXCEPTION 'undo';
+        EXCEPTION WHEN raise_exception THEN NULL;
+        END;
+        EXECUTE format('DELETE FROM %I WHERE id %% 11 = 0 AND id > 3000', t);
+        EXECUTE format('INSERT INTO %I SELECT g, g %% 4, ''late'' FROM generate_series(8001, 9000) g', t);
+    END LOOP;
+END $$;
+VACUUM dif_h, dif_l;
+INSERT INTO dif_h SELECT g, 1, 'after vacuum' FROM generate_series(20001, 20500) g;
+INSERT INTO dif_l SELECT g, 1, 'after vacuum' FROM generate_series(20001, 20500) g;
+SELECT (SELECT count(*) FROM dif_h) = (SELECT count(*) FROM dif_l) AS same_count,
+       (SELECT count(*) FROM ((SELECT * FROM dif_h EXCEPT ALL SELECT * FROM dif_l)
+                              UNION ALL (SELECT * FROM dif_l EXCEPT ALL SELECT * FROM dif_h)) d) AS differing_rows;
+ same_count | differing_rows 
+------------+----------------
+ t          |              0
+(1 row)
+
+DROP TABLE dif_h, dif_l;
+DROP FUNCTION logam_test_st(text);
 DROP TABLE ttl, ff;
 DROP TABLE l, c, ctas, big, p_heap, p_log, ev;
 DROP EXTENSION logam;

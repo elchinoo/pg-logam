@@ -38,6 +38,29 @@ run() { # label am [guc settings]
   [ -n "$DEVOUT" ] && echo "                                     $DEVOUT"
 }
 echo "== mode=$MODE, $CYC cycles, shared_buffers=$(q -c 'show shared_buffers') =="
+# VARIANTS=fallback: only heap and the fsm_fallback variant (for checking that fallback behaves like heap)
+if [ "${VARIANTS:-all}" = fallback ]; then
+run "heap"                                  heap  "SELECT 1"
+run "logam run off + fsm_fallback"          logam "SET logam.recycle_run_pages = 0; SET logam.fsm_fallback = on"
+run "logam run=32 + fsm_fallback"           logam "SET logam.fsm_fallback = on"
+run "logam run=8 + sparse>=50% + fallback"  logam "SET logam.recycle_run_pages = 8; SET logam.reuse_min_free_pct = 50; SET logam.fsm_fallback = on"
+exit 0
+fi
+# GRID=1: sweep the recycling parameters (run length x sparse reuse) and the optional behaviours
+if [ "${GRID:-0}" = 1 ]; then
+run "heap"                                  heap  "SELECT 1"
+run "logam append-only (run off)"           logam "SET logam.recycle_run_pages = 0"
+for r in 4 8 16 32; do
+run "logam run=$r"                          logam "SET logam.recycle_run_pages = $r"
+done
+for p in 50 70 90; do
+run "logam run=32 + sparse>=$p%"            logam "SET logam.reuse_min_free_pct = $p"
+done
+run "logam run=8 + sparse>=50%"             logam "SET logam.recycle_run_pages = 8; SET logam.reuse_min_free_pct = 50"
+run "logam run off + fsm_fallback"          logam "SET logam.recycle_run_pages = 0; SET logam.fsm_fallback = on"
+run "logam run=32 + align_ranges"           logam "SET logam.align_ranges = on"
+exit 0
+fi
 # VARIANTS=all (default) or VARIANTS=sparse to skip the first three; ORDER=rev runs recycling, append-only, heap
 if [ "${ORDER:-fwd}" = rev ]; then
 run "logam recycling (default)"         logam "SELECT 1"

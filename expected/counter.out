@@ -1,3 +1,4 @@
+\set VERBOSITY terse
 CREATE EXTENSION IF NOT EXISTS logam;
 -- a one-day window makes "which partition is current" stable for the whole test
 SELECT logam_counter_create('hits', window_seconds => 86400);
@@ -93,7 +94,6 @@ SELECT logam_counter_add_many('hits', ARRAY[5, 6]::bigint[], ARRAY[50, 60]::bigi
 
 SELECT logam_counter_add_many('hits', ARRAY[1, 2]::bigint[], ARRAY[1]::bigint[]);
 ERROR:  keys and deltas must have the same length
-CONTEXT:  PL/pgSQL function logam_counter_add_many(regclass,anyarray,bigint[]) line 7 at RAISE
 SELECT * FROM hits ORDER BY k;
  k |  v  
 ---+-----
@@ -316,8 +316,6 @@ SELECT * FROM ov;
 -- a single increment that does not fit the declared type is rejected on insert
 SELECT logam_counter_add('ov', 1, 3000000000);
 ERROR:  integer out of range
-CONTEXT:  SQL statement "INSERT INTO public.ov_delta (k, d) VALUES ($1, $2)"
-PL/pgSQL function logam_counter_add(regclass,anyelement,bigint) line 5 at EXECUTE
 SELECT format_type(atttypid, atttypmod) AS base_total_type FROM pg_attribute
  WHERE attrelid = 'ov_base'::regclass AND attname = 'v';
  base_total_type 
@@ -344,17 +342,28 @@ ERROR:  parameter "logam.cursor_slots" cannot be set after connection start
 -- hardening: names that would be silently truncated, NULLs, bad reclaim mode
 SELECT logam_counter_create(repeat('a', 56));
 ERROR:  counter name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" is too long: at most 55 bytes (generated table names add a suffix)
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 18 at RAISE
 SELECT logam_counter_create(NULL);
 ERROR:  logam_counter_create: arguments must not be NULL
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 9 at RAISE
 SELECT logam_counter_fold(NULL);
 ERROR:  counter must not be NULL
-CONTEXT:  PL/pgSQL function logam_counter_parts(regclass) line 5 at RAISE
-PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 3 during statement block local variable initialization
-SELECT logam_counter_fold('hits', reclaim => 'nope');
-ERROR:  reclaim must be 'delete' or 'truncate', not nope
-CONTEXT:  PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 14 at RAISE
+SELECT logam_counter_fold('hits', lock_wait => NULL);
+ERROR:  lock_wait must be a positive interval (0 would disable the lock timeout)
+SELECT logam_counter_fold('hits', lock_wait => '0 seconds');
+ERROR:  lock_wait must be a positive interval (0 would disable the lock timeout)
+SELECT logam_counter_fold('hits', force => NULL);
+ERROR:  force must not be NULL
+SELECT logam_counter_add('hits', NULL::bigint);
+ERROR:  key must not be NULL
+SELECT logam_counter_add('hits', 1::bigint, NULL);
+ERROR:  delta must not be NULL
+SELECT logam_counter_get('hits', NULL::bigint);
+ERROR:  key must not be NULL
+SELECT logam_counter_add_many('hits', NULL::bigint[]);
+ERROR:  keys must not be NULL
+SELECT logam_counter_add_many('hits', ARRAY[1, NULL]::bigint[]);
+ERROR:  keys must not contain NULL
+SELECT logam_counter_add_many('hits', ARRAY[1, 2]::bigint[], ARRAY[1, NULL]::bigint[]);
+ERROR:  deltas must not contain NULL
 SELECT logam_counter_create(repeat('b', 55), window_seconds => 86400);
  logam_counter_create 
 ----------------------
@@ -406,27 +415,131 @@ SELECT logam_counter_drop('wide');
  
 (1 row)
 
+-- lifecycle: a counter whose tables were replaced behind its back is refused, not folded or dropped
+SELECT logam_counter_create('tamper', window_seconds => 86400);
+ logam_counter_create 
+----------------------
+ 
+(1 row)
+
+ALTER TABLE tamper_base RENAME TO tamper_base_orig;
+SELECT logam_counter_fold('tamper');
+ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+SELECT logam_counter_drop('tamper');
+ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+CREATE TABLE tamper_base (x int);
+SELECT logam_counter_fold('tamper');
+ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+SELECT logam_counter_drop('tamper');
+ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+DROP TABLE tamper_base;
+ALTER TABLE tamper_base_orig RENAME TO tamper_base;
+SELECT logam_counter_fold('tamper', force => true);       -- works again once the objects are back
+ logam_counter_fold 
+--------------------
+                  0
+(1 row)
+
+SELECT logam_counter_drop('tamper');
+ logam_counter_drop 
+--------------------
+ 
+(1 row)
+
+-- permissions: an ordinary user needs USAGE/CREATE on the schema and SELECT/INSERT/DELETE on the registry
+DROP ROLE IF EXISTS logam_t_user;
+NOTICE:  role "logam_t_user" does not exist, skipping
+CREATE ROLE logam_t_user;
+GRANT USAGE, CREATE ON SCHEMA public TO logam_t_user;
+SET ROLE logam_t_user;
+SELECT logam_counter_create('perm', window_seconds => 86400);   -- no registry grants yet
+ERROR:  permission denied for table logam_counters
+RESET ROLE;
+GRANT SELECT, INSERT, DELETE ON logam_counters TO logam_t_user;
+SET ROLE logam_t_user;
+SELECT logam_counter_create('perm', window_seconds => 86400);
+ logam_counter_create 
+----------------------
+ 
+(1 row)
+
+SELECT logam_counter_add('perm', 1::bigint, 5);
+ logam_counter_add 
+-------------------
+ 
+(1 row)
+
+SELECT logam_counter_add_many('perm', ARRAY[1, 2]::bigint[]);
+ logam_counter_add_many 
+------------------------
+                      2
+(1 row)
+
+SELECT logam_counter_fold('perm', force => true);
+ logam_counter_fold 
+--------------------
+                  2
+(1 row)
+
+SELECT * FROM perm ORDER BY k;
+ k | v 
+---+---
+ 1 | 6
+ 2 | 1
+(2 rows)
+
+SELECT logam_counter_migrate('perm');
+ logam_counter_migrate 
+-----------------------
+                     1
+(1 row)
+
+SELECT logam_counter_drop('perm');
+ logam_counter_drop 
+--------------------
+ 
+(1 row)
+
+RESET ROLE;
+-- another user cannot touch it
+SELECT logam_counter_create('mine', window_seconds => 86400);
+ logam_counter_create 
+----------------------
+ 
+(1 row)
+
+CREATE ROLE logam_t_other;
+GRANT SELECT, INSERT, DELETE ON logam_counters TO logam_t_other;
+GRANT USAGE ON SCHEMA public TO logam_t_other;
+SET ROLE logam_t_other;
+SELECT logam_counter_add('mine', 1::bigint, 1);
+ERROR:  permission denied for table mine_delta
+SELECT logam_counter_drop('mine');
+ERROR:  must be owner of view mine
+RESET ROLE;
+SELECT logam_counter_drop('mine');
+ logam_counter_drop 
+--------------------
+ 
+(1 row)
+
+DROP OWNED BY logam_t_other;
+DROP OWNED BY logam_t_user;
+DROP ROLE logam_t_other, logam_t_user;
 -- misuse
 SELECT logam_counter_create('fl', value_type => 'numeric');
 ERROR:  value_type must be smallint, integer or bigint, not numeric
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 27 at RAISE
 SELECT logam_counter_create('fl', value_type => 'float8');
 ERROR:  value_type must be smallint, integer or bigint, not double precision
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 27 at RAISE
 SELECT logam_counter_fold('pg_class'::regclass);
 ERROR:  pg_class is not a logam counter
-CONTEXT:  PL/pgSQL function logam_counter_parts(regclass) line 20 at RAISE
-PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 3 during statement block local variable initialization
 SELECT logam_counter_add_many('hits', ARRAY[1]::bigint[], ARRAY[1, 2]::bigint[]);
 ERROR:  keys and deltas must have the same length
-CONTEXT:  PL/pgSQL function logam_counter_add_many(regclass,anyarray,bigint[]) line 7 at RAISE
 SELECT logam_counter_create('bad', window_seconds => 0);
 ERROR:  window_seconds must be >= 1
-CONTEXT:  PL/pgSQL function logam_counter_create(text,regtype,regtype,name,name,integer) line 12 at RAISE
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT logam_counter_fold('hits');
 ERROR:  logam_counter_fold requires READ COMMITTED isolation
-CONTEXT:  PL/pgSQL function logam_counter_fold(regclass,interval,boolean,text) line 11 at RAISE
 ROLLBACK;
 -- physical column order follows type alignment (names, not positions, are the interface)
 SELECT logam_counter_create('al_i', 'int', 'bigint', 'heap', 'heap', 86400);

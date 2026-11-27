@@ -1,51 +1,35 @@
-\echo Use "CREATE EXTENSION logam" to load this file. \quit
-
-CREATE FUNCTION logam_tableam_handler(internal)
-RETURNS table_am_handler
-AS 'MODULE_PATHNAME'
-LANGUAGE C STRICT;
-
-CREATE ACCESS METHOD logam TYPE TABLE HANDLER logam_tableam_handler;
-
-COMMENT ON ACCESS METHOD logam IS
-  'Append/log-friendly table AM: heap page format and WAL; inserts follow per-backend sequential page ranges (new pages, or runs of emptied pages)';
-
+\echo Use "ALTER EXTENSION logam UPDATE TO '1.2'" to load this file. \quit
 
 -- ---------------------------------------------------------------------
--- Delta counters
+-- 1.1 -> 1.2
 --
--- A counter "hits" is:
---   hits_base   (k, v)     one row per key, holds the folded total
---   hits_delta  (k, d, g)  append-only increments, partitioned by g in {0,1};
---                          never updated or deleted row by row
---   hits        (k, v)     view = base + sum(all deltas)
+-- Two different scripts were published under the name 1.1: the original, whose
+-- logam_counter_fold(counter, lock_wait, force) folded with TRUNCATE (not
+-- snapshot-safe), and a later one that changed it to a 4-argument function and
+-- added logam_stats().  This script upgrades either of them, so it drops every
+-- variant before recreating the functions, and it migrates counters that already
+-- exist (their views are separate objects that CREATE OR REPLACE FUNCTION would
+-- never touch).
 --
--- Increments are plain INSERTs.  The partition they go to is chosen by the
--- CLOCK: g = floor(epoch / window) % 2, so the write path reads no shared
--- state at all (no state table, no lock, no sequence).  logam_counter_fold()
--- folds the partition that is NOT current, so writers are never stalled by a
--- fold: it locks the retired partition SHARE ROW EXCLUSIVE (waits for its
--- in-flight writers to commit), adds per-key sums to the base table in key
--- order, and removes them (DELETE by default, MVCC-safe), all in one transaction.
---
--- Correctness does not depend on the clock.  Whatever partition a row is in,
--- the fold takes the lock before it reads and removes the rows in the same
--- transaction, so a row is either seen by the fold or waits for it.  A stale
--- or skewed clock only decides which partition is "retired", i.e. whether a
--- writer may have to wait.
+-- Changes: folding is always MVCC-safe (DELETE); counter validation (NULL
+-- arguments, lock_wait, object structure, generated-name length); delta tables
+-- default to heap; drop and fold share one lock; the view adds exactly (numeric)
+-- and checks only the final value; logam_stats() returns (name, value) rows and
+-- logam_stats_reset() exists.
 -- ---------------------------------------------------------------------
 
--- Registry of counters.  Metadata lives in a table, not in a comment string
--- that anyone can edit.  Keyed by (schema, name) of the counter view so it
--- survives dump/restore (OIDs would not).
-CREATE TABLE @extschema@.logam_counters (
-    schema_name    name NOT NULL,
-    counter_name   name NOT NULL,
-    window_seconds int  NOT NULL CHECK (window_seconds >= 1),
-    PRIMARY KEY (schema_name, counter_name)
-);
-SELECT pg_catalog.pg_extension_config_dump('@extschema@.logam_counters', '');
+DROP FUNCTION IF EXISTS logam_counter_fold(regclass, interval, boolean, text);
+DROP FUNCTION IF EXISTS logam_counter_fold(regclass, interval, boolean);
+DROP FUNCTION IF EXISTS logam_counter_get(regclass, anyelement);
+DROP FUNCTION IF EXISTS logam_counter_add_many(regclass, anyarray, bigint[]);
+DROP FUNCTION IF EXISTS logam_counter_add(regclass, anyelement, bigint);
+DROP FUNCTION IF EXISTS logam_counter_parts(regclass);
+DROP FUNCTION IF EXISTS logam_counter_drop(regclass);
+DROP FUNCTION IF EXISTS logam_counter_migrate(regclass);
+DROP FUNCTION IF EXISTS logam_counter_create(text, regtype, regtype, name, name, integer);
+DROP FUNCTION IF EXISTS logam_stats();
 
+-- Create a counter: <name>_base, <name>_delta (+ _delta_0/_delta_1) and the view <name>.
 CREATE FUNCTION logam_counter_create(
     name           text,
     key_type       regtype DEFAULT 'bigint',
@@ -130,7 +114,8 @@ BEGIN
     INSERT INTO @extschema@.logam_counters VALUES (sch, name, window_seconds);
 END $$;
 
--- Remove a counter and everything logam_counter_create made for it.
+-- Remove a counter and everything logam_counter_create made for it.  Waits for a fold in
+-- progress (same lock) instead of failing, so a counter is never dropped under a fold.
 CREATE FUNCTION logam_counter_drop(counter regclass)
 RETURNS void
 LANGUAGE plpgsql
@@ -139,13 +124,16 @@ AS $$
 DECLARE
     p record := logam_counter_parts(counter);
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('logam_counter_fold'), counter::oid::int);
     EXECUTE format('DROP VIEW %I.%I', p.sch, p.rel);
     EXECUTE format('DROP TABLE %s', p.delta);
     EXECUTE format('DROP TABLE %s', p.base);
     DELETE FROM @extschema@.logam_counters WHERE schema_name = p.sch AND counter_name = p.rel;
 END $$;
 
--- Resolve the counter's object names from the counter view.
+-- Resolve the counter's object names from the counter view, and check that the objects
+-- it was created with are still what we expect (a counter whose tables were dropped and
+-- replaced by something else must not be folded or dropped).
 CREATE FUNCTION logam_counter_parts(counter regclass,
     OUT sch text, OUT rel text, OUT base text, OUT delta text,
     OUT value_type text, OUT window_seconds int)
@@ -153,6 +141,8 @@ LANGUAGE plpgsql STABLE
     SET search_path = pg_catalog, @extschema@, pg_temp
 AS $$
 DECLARE
+    base_oid oid;
+    delta_oid oid;
 BEGIN
     IF counter IS NULL THEN
         RAISE EXCEPTION 'counter must not be NULL';
@@ -166,10 +156,24 @@ BEGIN
      WHERE c.oid = counter AND c.relkind = 'v';
     base  := format('%I.%I', sch, rel || '_base');
     delta := format('%I.%I', sch, rel || '_delta');
+    base_oid := to_regclass(base);
+    delta_oid := to_regclass(delta);
+    IF base_oid IS NULL OR delta_oid IS NULL
+       OR (SELECT relkind FROM pg_class WHERE oid = base_oid) <> 'r'
+       OR (SELECT relkind FROM pg_class WHERE oid = delta_oid) <> 'p'
+       OR (SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+            WHERE i.inhparent = delta_oid
+              AND c.relname IN (rel || '_delta_0', rel || '_delta_1')) <> 2
+       OR (SELECT count(*) FROM pg_attribute
+            WHERE attrelid = base_oid AND attname IN ('k', 'v') AND NOT attisdropped) <> 2
+       OR (SELECT count(*) FROM pg_attribute
+            WHERE attrelid = delta_oid AND attname IN ('k', 'd', 'g') AND NOT attisdropped) <> 3 THEN
+        RAISE EXCEPTION '% is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made', counter;
+    END IF;
     SELECT format_type(a.atttypid, a.atttypmod) INTO STRICT value_type
       FROM pg_attribute a
-     WHERE a.attrelid = to_regclass(base) AND a.attname = 'v';
-EXCEPTION WHEN no_data_found OR undefined_table THEN
+     WHERE a.attrelid = base_oid AND a.attname = 'v';
+EXCEPTION WHEN no_data_found THEN
     RAISE EXCEPTION '% is not a logam counter', counter;
 END $$;
 
@@ -182,11 +186,19 @@ AS $$
 DECLARE
     p record := logam_counter_parts(counter);
 BEGIN
+    IF key IS NULL THEN
+        RAISE EXCEPTION 'key must not be NULL';
+    END IF;
+    IF delta IS NULL THEN
+        RAISE EXCEPTION 'delta must not be NULL';
+    END IF;
     EXECUTE format('INSERT INTO %s (k, d) VALUES ($1, $2)', p.delta) USING key, delta;
 END $$;
 
 -- Record many increments in one statement: one executor run and one parse
--- instead of one per increment.  deltas defaults to 1 per key.
+-- instead of one per increment.  deltas defaults to 1 per key (NULL is the
+-- "use the default" convention, so this function is not STRICT); NULL keys or NULL
+-- deltas inside the arrays are rejected.
 CREATE FUNCTION logam_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
 RETURNS bigint
 LANGUAGE plpgsql
@@ -196,8 +208,17 @@ DECLARE
     p record := logam_counter_parts(counter);
     n bigint;
 BEGIN
+    IF keys IS NULL THEN
+        RAISE EXCEPTION 'keys must not be NULL';
+    END IF;
     IF deltas IS NOT NULL AND cardinality(deltas) <> cardinality(keys) THEN
         RAISE EXCEPTION 'keys and deltas must have the same length';
+    END IF;
+    IF EXISTS (SELECT 1 FROM unnest(keys) AS u(k) WHERE k IS NULL) THEN
+        RAISE EXCEPTION 'keys must not contain NULL';
+    END IF;
+    IF deltas IS NOT NULL AND EXISTS (SELECT 1 FROM unnest(deltas) AS u(d) WHERE d IS NULL) THEN
+        RAISE EXCEPTION 'deltas must not contain NULL';
     END IF;
     EXECUTE format('INSERT INTO %s (k, d) SELECT k, d FROM unnest($1, $2) AS u(k, d)', p.delta)
       USING keys, COALESCE(deltas, array_fill(1::bigint, ARRAY[cardinality(keys)]));
@@ -215,6 +236,9 @@ DECLARE
     p record := logam_counter_parts(counter);
     r bigint;
 BEGIN
+    IF key IS NULL THEN
+        RAISE EXCEPTION 'key must not be NULL';
+    END IF;
     EXECUTE format($q$
         SELECT COALESCE((SELECT v FROM %1$s WHERE k = $1), 0)
              + COALESCE((SELECT sum(d) FROM %2$s WHERE k = $1), 0)$q$,
@@ -232,14 +256,20 @@ END $$;
 -- current window are folded on a later call.  force => true folds both,
 -- which makes writers of the active partition wait for the fold.
 --
+-- The folded rows are removed with DELETE, which is MVCC-safe: a REPEATABLE READ
+-- or SERIALIZABLE transaction whose snapshot predates the fold still sees both the
+-- old base row and the not-yet-deleted deltas.  (TRUNCATE is not: such a reader
+-- could see the partition empty and read a total that is too small.  There is no
+-- TRUNCATE mode in this API; bench/unsafe_fold.sql has one for benchmarks only.)
+--
 -- Runs in one transaction, so it can be called from anywhere (pg_cron, a
 -- loop, psql) and a failure leaves nothing half done.  It needs READ
 -- COMMITTED: under a snapshot taken before the lock was granted it would
--- miss rows and then truncate them.
+-- miss rows.  lock_wait must be positive: PostgreSQL treats lock_timeout = 0
+-- as "no timeout", which would mean waiting forever.
 CREATE FUNCTION logam_counter_fold(counter regclass,
                                    lock_wait interval DEFAULT '2 seconds',
-                                   force boolean DEFAULT false,
-                                   reclaim text DEFAULT 'delete')
+                                   force boolean DEFAULT false)
 RETURNS bigint
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
@@ -252,11 +282,14 @@ DECLARE
     k bigint;
     old_lock_timeout text := current_setting('lock_timeout');
 BEGIN
+    IF lock_wait IS NULL OR lock_wait <= interval '0' THEN
+        RAISE EXCEPTION 'lock_wait must be a positive interval (0 would disable the lock timeout)';
+    END IF;
+    IF force IS NULL THEN
+        RAISE EXCEPTION 'force must not be NULL';
+    END IF;
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'logam_counter_fold requires READ COMMITTED isolation';
-    END IF;
-    IF reclaim IS NULL OR reclaim NOT IN ('delete', 'truncate') THEN
-        RAISE EXCEPTION 'reclaim must be ''delete'' or ''truncate'', not %', reclaim;
     END IF;
 
     -- One fold per counter at a time.  Two folds that lock the two partitions
@@ -275,35 +308,17 @@ BEGIN
         LOOP
             -- waits for in-flight writers of this partition to commit
             EXECUTE format('LOCK TABLE %I.%I IN SHARE ROW EXCLUSIVE MODE', p.sch, p.rel || '_delta_' || part);
-            -- fresh snapshot per statement (READ COMMITTED): sees everything they committed
+            -- fresh snapshot per statement (READ COMMITTED): sees everything they committed.
+            -- The per-key sum of one fold's deltas must fit bigint (the final total is checked
+            -- when it is stored); beyond that this fold fails and the rows stay pending.
             EXECUTE format($q$
                 INSERT INTO %1$s AS b (k, v)
                 SELECT k, sum(d)::bigint FROM %2$s GROUP BY k ORDER BY k
                 ON CONFLICT (k) DO UPDATE SET v = b.v + EXCLUDED.v$q$,
-                p.base, format('%I.%I', p.sch, p.rel || '_delta_' || part), p.value_type);
+                p.base, format('%I.%I', p.sch, p.rel || '_delta_' || part));
             GET DIAGNOSTICS k = ROW_COUNT;
             n := n + k;
-            IF reclaim = 'delete' THEN
-                -- MVCC-safe: transactions whose snapshot predates this fold still see the rows
-                -- (their deleter commits after their snapshot), so REPEATABLE READ and
-                -- SERIALIZABLE readers keep reading consistent totals.  Costs row-level WAL and
-                -- dead tuples that autovacuum reclaims (the partitions are tuned for it).
-                EXECUTE format('DELETE FROM %I.%I', p.sch, p.rel || '_delta_' || part);
-            ELSE
-                -- TRUNCATE is fast and leaves no dead rows, but it is NOT MVCC-safe: a
-                -- REPEATABLE READ / SERIALIZABLE transaction whose snapshot predates this fold
-                -- and that has not yet read the partition will see it empty, and so read the
-                -- old base value without the folded deltas (reproduced: 100 instead of 150).
-                -- Use only when no such transactions exist.  It never queues for the strong
-                -- lock (a queued request would block every new reader of the view); with
-                -- readers active it falls back to DELETE.
-                BEGIN
-                    EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE NOWAIT', p.sch, p.rel || '_delta_' || part);
-                    EXECUTE format('TRUNCATE %I.%I', p.sch, p.rel || '_delta_' || part);
-                EXCEPTION WHEN lock_not_available THEN
-                    EXECUTE format('DELETE FROM %I.%I', p.sch, p.rel || '_delta_' || part);
-                END;
-            END IF;
+            EXECUTE format('DELETE FROM %I.%I', p.sch, p.rel || '_delta_' || part);
         END LOOP;
         -- give the caller's transaction its own lock_timeout back
         PERFORM set_config('lock_timeout', old_lock_timeout, true);
@@ -314,14 +329,69 @@ BEGIN
     RETURN n;
 END $$;
 
--- This backend's placement counters (see DESIGN.md).  placement_hits / placements is the
--- "placement success" rate: how often a tuple landed on the page logam asked heap to use.
-CREATE FUNCTION logam_stats(
-    OUT placements bigint, OUT placement_hits bigint, OUT placement_misses bigint,
-    OUT no_hint bigint, OUT ranges_extended bigint, OUT ranges_recycled bigint,
-    OUT ranges_sparse bigint, OUT pages_extended bigint, OUT max_range_pages bigint,
-    OUT sweeps bigint, OUT sweeps_empty bigint, OUT cursor_evictions bigint,
-    OUT cursor_invalidations bigint)
-RETURNS record
-AS 'MODULE_PATHNAME', 'logam_stats'
-LANGUAGE C STRICT;
+-- This backend's placement counters as (name, value) rows; see DESIGN.md for what each
+-- means.  placement_rows_matched / placement_rows is the placement-success rate.  Counters
+-- are per backend and count physical operations (including those of aborted transactions).
+CREATE FUNCTION logam_stats()
+RETURNS TABLE (name text, value bigint)
+AS 'MODULE_PATHNAME', 'logam_stats_rows'
+LANGUAGE C VOLATILE;
+
+CREATE FUNCTION logam_stats_reset()
+RETURNS void
+AS 'MODULE_PATHNAME', 'logam_stats_reset'
+LANGUAGE C VOLATILE;
+
+-- Migrate counters made by an older logam_counter_create().  Their views and delta partitions are
+-- ordinary user objects, not members of the extension, and PostgreSQL does not let an extension
+-- script replace non-member objects, so this cannot run as part of the upgrade.  Run it once after
+-- ALTER EXTENSION logam UPDATE (it is idempotent).  Until then old counters keep working: the new
+-- fold and functions accept the old views; only the exact-arithmetic view and the autovacuum
+-- settings on the delta partitions are missing.
+--   SELECT logam_counter_migrate();            -- every registered counter
+--   SELECT logam_counter_migrate('my_counter'); -- one counter
+-- Needs to own the counter's objects (SECURITY INVOKER).  Returns the number of counters migrated.
+CREATE FUNCTION logam_counter_migrate(counter regclass DEFAULT NULL)
+RETURNS integer
+LANGUAGE plpgsql
+    SET search_path = pg_catalog, @extschema@, pg_temp
+AS $$
+DECLARE
+    r record;
+    n integer := 0;
+BEGIN
+    FOR r IN SELECT l.schema_name AS sch, l.counter_name AS nm
+               FROM @extschema@.logam_counters l
+              WHERE counter IS NULL
+                 OR counter = to_regclass(format('%I.%I', l.schema_name, l.counter_name))
+              ORDER BY 1, 2
+    LOOP
+        BEGIN
+            -- add exactly (numeric) and check only the final value; same column names and types
+            EXECUTE format($v$
+                CREATE OR REPLACE VIEW %1$I.%2$I AS
+                SELECT COALESCE(b.k, s.k) AS k,
+                       (COALESCE(b.v, 0)::numeric + COALESCE(s.d, 0))::bigint AS v
+                  FROM %1$I.%3$I b
+                  FULL JOIN (SELECT k, sum(d) AS d FROM %1$I.%4$I GROUP BY k) s
+                    ON b.k = s.k
+                $v$, r.sch, r.nm, r.nm || '_base', r.nm || '_delta');
+            -- rows are removed by DELETE now, so keep autovacuum on their heels
+            EXECUTE format('ALTER TABLE %I.%I SET (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 5000)',
+                           r.sch, r.nm || '_delta_0');
+            EXECUTE format('ALTER TABLE %I.%I SET (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 5000)',
+                           r.sch, r.nm || '_delta_1');
+            n := n + 1;
+        EXCEPTION WHEN undefined_table OR undefined_object OR invalid_table_definition THEN
+            RAISE NOTICE 'logam: counter %.% has missing or changed objects and was not migrated', r.sch, r.nm;
+        END;
+    END LOOP;
+    RETURN n;
+END $$;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM @extschema@.logam_counters) THEN
+        RAISE NOTICE 'logam 1.2: existing counters keep working; run SELECT logam_counter_migrate() once to update their views and delta-table autovacuum settings';
+    END IF;
+END $$;

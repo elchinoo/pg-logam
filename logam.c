@@ -8,26 +8,25 @@
  * from heapam (its TableAmRoutine is copied and a few callbacks replaced).
  * What differs is *placement*, which is decided here:
  *
- *   - Inserts never consult the free space map to pick a page.  Each backend
- *     keeps a private cursor over a *range of pages* for each logam table and
- *     fills it strictly in block order.  A range comes from one of:
+ *   - Each backend keeps a cursor per recently written table: a range of
+ *     pages that it tries to fill in block order by pointing heap_insert() at
+ *     the cursor's page.  Ranges are backend-local hints, not reservations:
+ *     other backends and heap's own fallback may write to the same pages.  A
+ *     range comes from one of:
  *
  *       recycle  a run of >= logam.recycle_run_pages consecutive pages that
- *                the FSM records as (almost) completely empty, i.e. space
- *                VACUUM reclaimed.  Reusing whole runs rewrites each page
- *                completely, in sequence, instead of scattering small
- *                updates over half-full pages.
- *       sparse   (opt-in, logam.reuse_min_free_pct > 0) individual pages that
- *                are at least that percent empty, visited in block order.
- *                Bounds the write amplification of reusing scattered holes
- *                to 100/pct, instead of heap's "any hole will do".
- *       extend   logam.extend_pages brand new pages added in ONE relation
- *                extension, so the extension lock is taken once per range
- *                instead of once per page.  Ranges are private, so backends
- *                do not fight over page content locks either.
+ *                the FSM records as (almost) empty, i.e. space VACUUM freed
+ *       sparse   (opt-in, logam.reuse_min_free_pct > 0) individual pages at
+ *                least that percent empty
+ *       extend   new pages added under one relation-extension lock
  *
- *   - Bulk loads (multi_insert) are cut into per-page pieces so they also
- *     follow the cursor, still with one WAL record per page.
+ *     The FSM is only a hint (cursor inserts do not update it), so every
+ *     recycled or sparse page is re-checked when the cursor first reaches
+ *     it ("admission") and skipped if it no longer meets the policy that
+ *     selected it.  Once admitted a page is filled normally.
+ *
+ *   - Bulk loads (multi_insert) can follow the cursor in page-sized pieces
+ *     (logam.bulk_policy = range) or be delegated to heap.
  *
  *   - logam.reuse_free_space = on restores plain heap placement.
  *
@@ -40,15 +39,15 @@
 #include "postgres.h"
 
 #include "access/heapam.h"
-#include "access/xact.h"
-#include "funcapi.h"
 #include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/tableam.h"
+#include "access/xact.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
@@ -56,10 +55,12 @@
 #include "storage/lmgr.h"
 #include "storage/proc.h"
 #include "storage/smgr.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/timestamp.h"
+#include "utils/tuplestore.h"
 
 #include "logam_compat.h"
 
@@ -77,113 +78,200 @@ PG_MODULE_MAGIC;
 #endif
 
 PG_FUNCTION_INFO_V1(logam_tableam_handler);
-PG_FUNCTION_INFO_V1(logam_stats);
+/*
+ * The (name, value) statistics function has its own symbol.  An earlier 1.1 script declared a
+ * differently shaped function with the symbol name "logam_stats"; calling a new library through that
+ * old declaration must fail with "could not find function", not run code that returns the wrong shape.
+ */
+PG_FUNCTION_INFO_V1(logam_stats_rows);
+PG_FUNCTION_INFO_V1(logam_stats_reset);
 
 static TableAmRoutine logam_methods;
 static const TableAmRoutine *heap_methods = NULL;
 static bool logam_methods_ready = false;
 
-/* GUCs */
+/* ---- GUCs ---- */
+typedef enum LogamBulkPolicy
+{
+	LOGAM_BULK_RANGE,			/* split batches into page-sized pieces that follow the cursor */
+	LOGAM_BULK_NATIVE,			/* delegate to heap, still skipping the FSM */
+	LOGAM_BULK_HEAP				/* delegate to heap, plain heap placement (FSM) */
+} LogamBulkPolicy;
+
+static const struct config_enum_entry logam_bulk_policy_options[] = {
+	{"range", LOGAM_BULK_RANGE, false},
+	{"native", LOGAM_BULK_NATIVE, false},
+	{"heap", LOGAM_BULK_HEAP, false},
+	{NULL, 0, false}
+};
+
 static bool logam_reuse_free_space = false;
 static int	logam_extend_pages = 32;
 static int	logam_recycle_run_pages = 32;
 static int	logam_cursor_slots = 64;
 static int	logam_reuse_min_free_pct = 0;
+static bool logam_fsm_fallback = false;
+static int	logam_bulk_policy = LOGAM_BULK_RANGE;
+static bool logam_align_ranges = false;
+static int	logam_idle_reset_ms = 30000;
+
+/*
+ * Generation of the placement policy.  Every cursor remembers the generation it
+ * last ran under; when any placement GUC changes (including a revert after a
+ * savepoint rollback) cursors drop the recycled/sparse state they selected under
+ * the old policy the next time they are used.
+ */
+static uint32 logam_policy_gen = 1;
+
+static void
+logam_policy_assign_bool(bool newval, void *extra)
+{
+	logam_policy_gen++;
+}
+
+static void
+logam_policy_assign_int(int newval, void *extra)
+{
+	logam_policy_gen++;
+}
 
 /* ExtendBufferedRelBy() accepts at most this many buffers (bufmgr.c, not exported) */
 #define LOGAM_MAX_EXTEND		64
 /* first range of a new cursor, doubling up to logam.extend_pages */
 #define LOGAM_FIRST_EXTEND		2
 /* FSM probes per recycle sweep */
-/*
- * Sparse pages remembered per sweep.  Chosen so that sizeof(LogamCursor) is
- * exactly three 128-byte cache lines (asserted below); see the struct.
- */
-#define LOGAM_LIST_MAX			75
 #define LOGAM_SCAN_BUDGET		4096
 /* after a fruitless sweep, wait this long (doubling) before sweeping again */
 #define LOGAM_BACKOFF_MIN_US	100000
 #define LOGAM_BACKOFF_MAX_US	5000000
+/*
+ * Sparse pages remembered per sweep.  Chosen so that sizeof(LogamCursor) is
+ * exactly three 128-byte cache lines (asserted below); see the struct.
+ */
+#define LOGAM_LIST_MAX			64
 
 /*
- * Layout matters here: logam_prepare_target() touches these fields for every
- * tuple.  Everything it reads or writes sits in the first 64 bytes, 8-byte
- * members first and the three bools packed together, so there are no padding
- * holes and a tuple costs one cache line.  Sweep bookkeeping (touched once
- * per range, i.e. every few thousand tuples) and the sparse page list follow.
- * The total is a multiple of PG_CACHE_LINE_SIZE so elements of the array never
- * share a line, and the array itself is allocated cache-line aligned.
+ * Layout matters here: logam_prepare_target() touches the hot fields for every
+ * tuple.  Everything it reads or writes sits in the first 56 bytes, 8-byte
+ * members first and the bools packed together, so there are no padding holes and
+ * a tuple costs one cache line.  Per-range bookkeeping (touched once per range,
+ * i.e. every few thousand tuples) and the sparse page list follow.  The total is
+ * a multiple of PG_CACHE_LINE_SIZE so array elements never share a line, and the
+ * array itself is allocated cache-line aligned.
  */
 typedef struct LogamCursor
 {
-	/* ---- hot: per-tuple path (bytes 0..47) ---- */
-	Size		est_free;		/* conservative room left on est_blk */
+	/* ---- hot: per-tuple path (bytes 0..55) ---- */
+	Size		est_free;		/* room left on est_blk; may be optimistic or pessimistic */
 	Oid			relid;
-	RelFileNumber relnumber;	/* detects rewrite/truncate: cursor then stale */
+	RelFileLocator locator;		/* full physical identity: rewrite/move => cursor is stale */
 	BlockNumber cur;			/* next page to fill */
 	BlockNumber end;			/* one past the range */
 	BlockNumber est_blk;
-	BlockNumber nblocks;		/* once per transaction; cannot shrink while we hold a lock */
+	BlockNumber nblocks;		/* once per transaction; see logam_subxact_callback */
 	LocalTransactionId lxid;
 	int			extend_next;	/* size of the next new range: slow start */
+	uint32		policy_gen;		/* placement-policy generation this cursor last ran under */
 	bool		in_use;
-	bool		recycled;		/* range came from the FSM (vs. fresh pages) */
+	bool		recycled;		/* range came from the FSM (admission check applies) */
 	bool		scan_started;
+	bool		sweep_complete;	/* last sweep covered the whole relation (or could not run) */
 
-	/* ---- cold: once per range (starts at byte 48) ---- */
+	/* ---- cold: once per range (starts at byte 56) ---- */
 	/*
-	 * Throttle for fruitless FSM sweeps.  A sweep is skipped until next_scan,
-	 * unless the table's statistics changed (vac_sig): VACUUM and ANALYZE
-	 * update pg_class and invalidate the relcache, so that is how a backend
-	 * notices that space may have been freed.
+	 * Throttle for fruitless FSM sweeps.  A sweep is skipped until next_scan, unless the table's
+	 * statistics changed (vac_sig).  VACUUM and ANALYZE both update pg_class, but so can other
+	 * things, and a VACUUM can free space without changing these numbers, so this is only a
+	 * heuristic for "maintenance may have happened"; the timer is what bounds the cost.
 	 */
 	TimestampTz next_scan;
 	int64		backoff_us;
 	uint64		vac_sig;
+	Size		admit_min;		/* free bytes a recycled/sparse page needs when first reached */
+	TimestampTz last_extend;	/* when this cursor last added pages (idle detection) */
 	BlockNumber scan_pos;		/* where the next FSM sweep resumes */
 	int			nlist;			/* sparse pages found by the last sweep */
 	int			li;				/* next list entry to hand out */
+	BlockNumber admitted_blk;	/* last recycled/sparse page that passed admission */
+	BlockNumber pend_start;		/* unfinished empty run at the end of the last sweep, */
+	uint32		pend_len;		/* continued by the next sweep (revalidated at admission) */
+	uint32		scan_covered;	/* blocks probed since the last success / full revolution */
+	bool		fsm_known;		/* the FSM fork exists (cached: smgrexists() reopens the file) */
 	BlockNumber list[LOGAM_LIST_MAX];
 } LogamCursor;
 
 StaticAssertDecl(offsetof(LogamCursor, est_free) == 0,
 				 "8-byte hot member must come first");
-StaticAssertDecl(offsetof(LogamCursor, scan_started) < 48,
-				 "per-tuple fields must stay in the first 48 bytes");
+StaticAssertDecl(offsetof(LogamCursor, sweep_complete) < 56,
+				 "per-tuple fields must stay in the first 56 bytes");
+StaticAssertDecl(offsetof(LogamCursor, next_scan) == 56,
+				 "cold section starts right after the hot one");
 StaticAssertDecl(offsetof(LogamCursor, next_scan) % MAXIMUM_ALIGNOF == 0,
 				 "cold 8-byte members must be naturally aligned");
 StaticAssertDecl(sizeof(LogamCursor) % PG_CACHE_LINE_SIZE == 0,
 				 "LogamCursor must be a whole number of cache lines");
 
 /*
- * Private cursors, one per recently written table, allocated on first use
- * with logam.cursor_slots entries.  Writing to more tables than that in one
- * backend evicts round robin, and an evicted cursor abandons the unused part
- * of its range (<= logam.extend_pages pages, reclaimed by VACUUM).
+ * Per-backend counters, readable through logam_stats().  They count physical
+ * operations, including those of transactions that later abort, so they measure
+ * allocation effort, not committed rows; and they are per backend, so a
+ * multi-client benchmark must collect them from each connection.
  */
-/*
- * Per-backend counters, readable through logam_stats().  "Placement success" is
- * placement_hits / placements: how often a tuple really landed on the page logam
- * asked heap to use.
- */
-typedef struct LogamStats
+typedef enum LogamStat
 {
-	uint64		placements;		/* inserts / bulk pieces that asked for a page */
-	uint64		placement_hits;	/* landed on the requested page */
-	uint64		placement_misses;	/* heap put it elsewhere (page full, estimate too optimistic) */
-	uint64		no_hint;		/* no page could be offered; heap used its own policy */
-	uint64		ranges_extended;
-	uint64		ranges_recycled;
-	uint64		ranges_sparse;
-	uint64		pages_extended;
-	uint64		max_range_pages;
-	uint64		sweeps;			/* FSM sweeps run */
-	uint64		sweeps_empty;	/* ... that found nothing */
-	uint64		cursor_evictions;
-	uint64		cursor_invalidations;	/* subtransaction aborts */
-} LogamStats;
+	ST_INSERT_CALLS,			/* single-tuple inserts seen (any table, any policy) */
+	ST_BULK_CALLS,				/* multi_insert calls seen */
+	ST_PLACEMENT_REQUESTS,		/* inserts / bulk pieces for which a page was requested */
+	ST_PLACEMENT_ROWS,			/* tuples covered by those requests */
+	ST_ROWS_MATCHED,			/* tuples that landed on the requested page */
+	ST_ROWS_MISSED,				/* tuples heap put elsewhere (page full, estimate optimistic) */
+	ST_BULK_PIECES,
+	ST_BULK_PIECES_SPLIT,		/* pieces with at least one missed tuple */
+	ST_NO_HINT,					/* no page offered; heap used its own policy */
+	ST_FSM_FALLBACKS,			/* handed to heap's FSM because of logam.fsm_fallback */
+	ST_RANGES_EXTENDED,
+	ST_RANGES_RECYCLED,
+	ST_RANGES_SPARSE,
+	ST_PAGES_EXTENDED,
+	ST_PAGES_RECYCLED,
+	ST_PAGES_ABANDONED,			/* unused pages of an extended range left behind */
+	ST_MAX_RANGE_PAGES,
+	ST_EXTENSION_CALLS,			/* ExtendBufferedRelBy() calls */
+	ST_EXTENSION_PARTIAL,		/* ... that returned fewer pages than asked */
+	ST_EXT_1,					/* histogram of pages returned per call */
+	ST_EXT_2_8,
+	ST_EXT_9_16,
+	ST_EXT_17_32,
+	ST_EXT_33_64,
+	ST_SWEEPS,					/* FSM sweeps that probed the FSM */
+	ST_SWEEPS_NO_FSM,			/* sweeps skipped: no FSM fork yet */
+	ST_SWEEPS_FRUITLESS,
+	ST_FSM_PAGES_PROBED,
+	ST_STALE_FSM_ENTRIES,		/* recycled/sparse pages rejected at admission */
+	ST_CURSOR_EVICTIONS,
+	ST_CURSOR_SUBXACT_RESETS,
+	ST_CURSOR_POLICY_RESETS,
+	ST_CURSOR_REL_RESETS,		/* table rewritten/moved */
+	ST_CURSOR_SHRINKS,			/* table found shorter than the cursor remembered */
+	ST_COUNT
+} LogamStat;
 
-static LogamStats logam_st;
+static const char *const logam_stat_names[ST_COUNT] = {
+	"insert_calls", "bulk_calls", "placement_requests", "placement_rows",
+	"placement_rows_matched", "placement_rows_missed", "bulk_pieces", "bulk_pieces_split",
+	"no_hint", "fsm_fallbacks", "ranges_extended", "ranges_recycled", "ranges_sparse",
+	"pages_extended", "pages_recycled", "pages_abandoned", "max_range_pages",
+	"extension_calls", "extension_calls_partial", "extension_calls_1_page",
+	"extension_calls_2_to_8_pages", "extension_calls_9_to_16_pages",
+	"extension_calls_17_to_32_pages", "extension_calls_33_to_64_pages",
+	"sweeps", "sweeps_skipped_no_fsm", "sweeps_fruitless", "fsm_pages_probed",
+	"stale_fsm_entries", "cursor_evictions", "cursor_subxact_resets",
+	"cursor_policy_resets", "cursor_rel_resets", "cursor_shrinks"
+};
+
+static uint64 logam_st[ST_COUNT];
+#define ST_INC(x)		(logam_st[x]++)
+#define ST_ADD(x, n)	(logam_st[x] += (n))
 
 static LogamCursor *cursors = NULL;
 static int	ncursors = 0;
@@ -203,18 +291,51 @@ logam_placement_active(void)
 {
 	return !logam_reuse_free_space &&
 		(logam_extend_pages > 1 || logam_recycle_run_pages > 0 ||
-		 logam_reuse_min_free_pct > 0);
+		 logam_reuse_min_free_pct > 0 || logam_fsm_fallback);
+}
+
+/* Largest free-space value the FSM can record for a page (BLCKSZ/256 steps, minus the header). */
+static inline Size
+logam_fsm_max(void)
+{
+	return ((BLCKSZ - SizeOfPageHeaderData) / (BLCKSZ / 256)) * (BLCKSZ / 256);
+}
+
+static inline Size
+logam_sparse_threshold(void)
+{
+	Size		t = (Size) BLCKSZ * logam_reuse_min_free_pct / 100;
+
+	return Min(t, logam_fsm_max());
+}
+
+static inline Size
+logam_run_threshold(void)
+{
+	return (BLCKSZ - SizeOfPageHeaderData) * 9 / 10;
+}
+
+static void
+logam_cursor_forget(LogamCursor *c, Oid relid, const RelFileLocator *locator)
+{
+	/* an extended range that was never used leaves empty pages behind */
+	if (c->in_use && !c->recycled && c->cur < c->end)
+		ST_ADD(ST_PAGES_ABANDONED, c->end - c->cur);
+	memset(c, 0, sizeof(*c));
+	c->in_use = true;
+	c->relid = relid;
+	c->locator = *locator;
+	c->policy_gen = logam_policy_gen;
 }
 
 static LogamCursor *
 logam_cursor(Relation rel)
 {
 	Oid			relid = RelationGetRelid(rel);
-	RelFileNumber rn = rel->rd_locator.relNumber;
 	LogamCursor *c;
 	int			i;
 
-	if (cursors == NULL)
+	if (unlikely(cursors == NULL))
 	{
 		ncursors = logam_cursor_slots;
 		cursors = MemoryContextAllocAligned(TopMemoryContext,
@@ -239,25 +360,39 @@ logam_cursor(Relation rel)
 		{
 			c = &cursors[cursor_victim];
 			if (c->in_use)
-				logam_st.cursor_evictions++;
+				ST_INC(ST_CURSOR_EVICTIONS);
 			cursor_victim = (cursor_victim + 1) % ncursors;
-			memset(c, 0, sizeof(*c));
-			c->in_use = true;
-			c->relid = relid;
-			c->relnumber = rn;
+			logam_cursor_forget(c, relid, &rel->rd_locator);
 		}
 		last_cursor = c;
 	}
 
-	if (c->relnumber != rn)
+	if (unlikely(!RelFileLocatorEquals(c->locator, rel->rd_locator)))
 	{
-		/* table was rewritten or truncated: forget the old layout */
-		memset(c, 0, sizeof(*c));
-		c->in_use = true;
-		c->relid = relid;
-		c->relnumber = rn;
+		/* table was rewritten, truncated or moved: forget the old layout entirely */
+		ST_INC(ST_CURSOR_REL_RESETS);
+		logam_cursor_forget(c, relid, &rel->rd_locator);
 	}
 	return c;
+}
+
+/* The placement policy changed since this cursor last ran: drop what it selected under the old one. */
+static void
+logam_cursor_policy_reset(LogamCursor *c)
+{
+	if (c->recycled)
+		c->cur = c->end;		/* give up the recycled / sparse range; its pages stay reusable */
+	c->recycled = false;
+	c->nlist = 0;
+	c->li = 0;
+	c->pend_len = 0;
+	c->scan_covered = 0;
+	c->next_scan = 0;
+	c->backoff_us = 0;
+	c->vac_sig = 0;
+	c->est_blk = InvalidBlockNumber;
+	c->policy_gen = logam_policy_gen;
+	ST_INC(ST_CURSOR_POLICY_RESETS);
 }
 
 /* Free bytes on a page, as heap would see it. */
@@ -280,42 +415,56 @@ logam_page_free(Relation rel, BlockNumber blk)
 
 /*
  * Sweep the FSM for a run of logam_recycle_run_pages consecutive nearly empty
- * pages.  The FSM is only a hint (inserts through the cursor do not update it),
- * so every page is re-verified before use and corrected if stale.
+ * pages (and, if enabled, for individually sparse pages).  The FSM is only a hint
+ * (inserts through the cursor do not update it), so every page is re-verified at
+ * admission.  A run that is still open when the budget ends is remembered and
+ * continued by the next sweep, and a full sparse list does not stop the search for
+ * a contiguous run.
  */
 static bool
-logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
+logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
 {
+	/*
+	 * Probe only blocks the FSM can describe.  VACUUM fills the FSM and records pg_class.relpages at
+	 * the same time, so relpages bounds what it knows about; pages added since (including this
+	 * backend's own extended ranges) are not in it.  Probing past the end of the FSM is not free:
+	 * fsm_readbuf() re-checks the FSM file with an open()/lseek() on every such probe, which
+	 * profiled at ~40% of a recycling COPY.
+	 */
+	BlockNumber nblocks = Min(rel_blocks, (BlockNumber) Max(rel->rd_rel->relpages, 0));
 	uint32		want = (uint32) logam_recycle_run_pages;
-	Size		thresh = (BLCKSZ - SizeOfPageHeaderData) * 9 / 10;
+	Size		thresh = logam_run_threshold();
+	Size		sparse = (logam_reuse_min_free_pct > 0) ? logam_sparse_threshold() : 0;
+	bool		runs = (logam_recycle_run_pages > 0) && nblocks >= want;
 	BlockNumber pos;
 	BlockNumber runstart = 0;
 	uint32		runlen = 0;
 	uint32		scanned = 0;
-	Size		sparse = (logam_reuse_min_free_pct > 0) ?
-		(Size) BLCKSZ * logam_reuse_min_free_pct / 100 : 0;
-	/* The FSM stores free space in BLCKSZ/256 steps and no page is ever 100% free (header),
-	 * so a threshold above its largest recordable value could never match. */
-	Size		fsm_max = ((BLCKSZ - SizeOfPageHeaderData) / (BLCKSZ / 256)) * (BLCKSZ / 256);
-	bool		runs = (logam_recycle_run_pages > 0);
+	uint32		limit;
 
-	if (runs && nblocks < want)
-		runs = false;
-	if (!runs && sparse == 0)
+	c->sweep_complete = true;	/* until a sweep ends early with part of the relation unexamined */
+	if ((!runs && sparse == 0) || nblocks == 0)
 		return false;
-	if (nblocks == 0)
-		return false;
-
-	if (sparse > fsm_max)
-		sparse = fsm_max;
-	logam_st.sweeps++;
 
 	c->nlist = 0;
 	c->li = 0;
 
-	/* never vacuumed: no FSM fork, and probing it would cost a syscall per block */
-	if (!smgrexists(RelationGetSmgr(rel), FSM_FORKNUM))
-		return false;
+	/*
+	 * Never vacuumed: no FSM fork, and probing it would cost a syscall per block.  smgrexists()
+	 * closes and reopens the file, which profiled at a third of a recycling COPY's time when run for
+	 * every sweep, so a positive answer is remembered (a rewrite or truncate changes the locator and
+	 * resets the cursor).  A negative answer is rechecked, but only as often as sweeps are allowed.
+	 */
+	if (!c->fsm_known)
+	{
+		if (!smgrexists(RelationGetSmgr(rel), FSM_FORKNUM))
+		{
+			ST_INC(ST_SWEEPS_NO_FSM);
+			return false;
+		}
+		c->fsm_known = true;
+	}
+	ST_INC(ST_SWEEPS);
 
 	if (!c->scan_started)
 	{
@@ -325,13 +474,29 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
 	}
 	pos = (c->scan_pos >= nblocks) ? 0 : c->scan_pos;
 
-	while (scanned < LOGAM_SCAN_BUDGET && scanned < nblocks)
+	/* continue an empty run that the previous sweep had not finished */
+	if (runs && c->pend_len > 0 && c->pend_start + c->pend_len == pos)
+	{
+		runstart = c->pend_start;
+		runlen = c->pend_len;
+	}
+	c->pend_len = 0;
+
+	/*
+	 * One full revolution plus enough extra to finish a run that straddles the starting position
+	 * (a sweep starts at a pid-derived offset), bounded by the probe budget on big relations.
+	 */
+	limit = (nblocks + want < LOGAM_SCAN_BUDGET) ? nblocks + want : LOGAM_SCAN_BUDGET;
+
+	while (scanned < limit)
 	{
 		Size		avail = GetRecordedFreeSpace(rel, pos);
 
-		if (runs && avail >= thresh && !(runlen == 0 && (pos & 1)))
+		ST_INC(ST_FSM_PAGES_PROBED);
+		if (runs && avail >= thresh &&
+			!(runlen == 0 && logam_align_ranges && (pos & 1)))
 		{
-			/* runs begin on an even block, i.e. a 16 kB file offset */
+			/* with alignment on, runs begin on an even block, i.e. a 16 kB file offset */
 			if (runlen == 0)
 				runstart = pos;
 			if (++runlen >= want)
@@ -339,25 +504,21 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
 				c->cur = runstart;
 				c->end = runstart + runlen;
 				c->recycled = true;
+				c->admit_min = thresh;
 				c->nlist = 0;
 				c->scan_pos = (c->end >= nblocks) ? 0 : c->end;
-				logam_st.ranges_recycled++;
+				c->scan_covered = 0;
+				ST_INC(ST_RANGES_RECYCLED);
+				ST_ADD(ST_PAGES_RECYCLED, runlen);
 				return true;
 			}
 		}
 		else
 			runlen = 0;
 
-		if (sparse > 0 && avail >= sparse && c->nlist < LOGAM_LIST_MAX)
-		{
+		/* a full list stops collecting but not the search for a contiguous run */
+		if (sparse > 0 && avail >= sparse && c->nlist < LOGAM_LIST_MAX && scanned < nblocks)
 			c->list[c->nlist++] = pos;
-			if (c->nlist >= LOGAM_LIST_MAX)
-			{
-				/* enough sparse pages for one range; stop sweeping here */
-				pos = (pos + 1 >= nblocks) ? 0 : pos + 1;
-				break;
-			}
-		}
 
 		scanned++;
 		pos++;
@@ -368,8 +529,27 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber nblocks)
 		}
 	}
 	c->scan_pos = pos;
+	if (runs && runlen > 0)
+	{
+		c->pend_start = runstart;
+		c->pend_len = runlen;
+	}
+
+	/*
+	 * A sweep that ran out of probe budget before examining the whole relation has NOT shown that
+	 * there is nothing to recycle; the next range acquisition continues from scan_pos with no
+	 * backoff.  Only a full revolution without a result counts as fruitless.
+	 */
+	c->scan_covered += Min(scanned, nblocks);
+	if (c->scan_covered >= nblocks)
+	{
+		c->scan_covered = 0;
+		c->sweep_complete = true;
+	}
+	else
+		c->sweep_complete = (c->nlist > 0);
 	if (c->nlist == 0)
-		logam_st.sweeps_empty++;
+		ST_INC(ST_SWEEPS_FRUITLESS);
 	return c->nlist > 0;		/* sparse pages found even though no run was */
 }
 
@@ -382,17 +562,22 @@ logam_next_sparse(LogamCursor *c)
 	c->cur = c->list[c->li++];
 	c->end = c->cur + 1;
 	c->recycled = true;
-	logam_st.ranges_sparse++;
+	c->admit_min = logam_sparse_threshold();
+	ST_INC(ST_RANGES_SPARSE);
+	ST_INC(ST_PAGES_RECYCLED);
 	return true;
 }
 
 /*
- * Add pages for a new range.  ExtendBufferedRelBy() may return FEWER pages
- * than asked for (it is capped by this backend's pin allowance, which is only
- * a few buffers on a small shared_buffers), and each call takes the relation
- * extension lock.  So take that lock once, loop until the range is full, and
- * release the buffers after every call to get the pin allowance back.  The
- * pages are then contiguous by construction: nobody else can extend meanwhile.
+ * Add pages for a new range.  ExtendBufferedRelBy() may return FEWER pages than asked for (it is
+ * capped by this backend's pin allowance, which is only a few buffers on a small shared_buffers),
+ * and each call takes the relation extension lock.  So take that lock once, loop until the range
+ * is full, and release the buffers after every call to get the pin allowance back.  The pages are
+ * then contiguous by construction: nobody else can extend meanwhile.
+ *
+ * Note for file extension: md.c only uses posix_fallocate() for extensions of MORE than 8 blocks
+ * in one call, so the first ranges (2, 4, 8) and pin-limited pieces always take the zero-writing
+ * path.  logam.extend_pages therefore also decides which I/O path extension takes.
  */
 static bool
 logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
@@ -402,15 +587,21 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 	uint32		total = 0;
 	BlockNumber first = InvalidBlockNumber;
 	bool		locked = !RELATION_IS_LOCAL(rel);
+	TimestampTz now = GetCurrentTimestamp();
 
 	if (logam_extend_pages <= 1)
 		return false;
 
 	/*
-	 * Slow start: a cursor begins with a few pages and doubles each time it
-	 * uses a range up, so a table touched only briefly (or evicted from the
-	 * cursor array) strands a handful of pages, not logam_extend_pages.
+	 * Slow start: a cursor begins with a few pages and doubles each time it uses a range up, so a
+	 * table touched only briefly (or evicted from the cursor array) strands a handful of pages,
+	 * not logam.extend_pages.  A cursor that has been quiet for logam.idle_reset_ms starts over,
+	 * so a pooled connection that once loaded millions of rows does not keep over-allocating.
 	 */
+	if (logam_idle_reset_ms > 0 && c->last_extend != 0 &&
+		now - c->last_extend > (int64) logam_idle_reset_ms * 1000)
+		c->extend_next = LOGAM_FIRST_EXTEND;
+	c->last_extend = now;
 	if (c->extend_next < LOGAM_FIRST_EXTEND)
 		c->extend_next = LOGAM_FIRST_EXTEND;
 	want = Min(c->extend_next, logam_extend_pages);
@@ -420,14 +611,13 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 		LockRelationForExtension(rel, ExclusiveLock);
 
 	/*
-	 * Make the range END on a boundary of its own size (a power of two,
-	 * 2..32 pages = 16..256 kB of file).  With the extension lock held the
-	 * current length is exact, so the next range then starts aligned too.
-	 * Page n of a relation lives at byte offset n * BLCKSZ, so a range that
-	 * starts on a multiple of 2 pages starts on a 16 kB boundary, the common
-	 * NAND page size, and larger ranges on 32..256 kB boundaries.  A short
-	 * first range is fine: its pages are used like any other.
+	 * Optional alignment: make the range END on a boundary of its own size (a power of two).  With
+	 * the extension lock held the current length is exact, so the next range then starts aligned
+	 * too.  Page n lives at byte offset n * BLCKSZ, so this puts ranges on 16 kB..256 kB file
+	 * offsets.  No device benefit has been demonstrated, so it is off by default
+	 * (logam.align_ranges).
 	 */
+	if (logam_align_ranges)
 	{
 		uint32		align = 1;
 		BlockNumber cur_len = RelationGetNumberOfBlocks(rel);
@@ -445,15 +635,31 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 
 	while (total < want)
 	{
+		uint32		ask = Min(want - total, LOGAM_MAX_EXTEND);
 		uint32		got = 0;
 		uint32		i;
 		BlockNumber b;
 
 		b = ExtendBufferedRelBy(BMR_REL(rel), MAIN_FORKNUM, NULL,
 								locked ? EB_SKIP_EXTENSION_LOCK : 0,
-								Min(want - total, LOGAM_MAX_EXTEND), bufs, &got);
+								ask, bufs, &got);
 		for (i = 0; i < got; i++)
 			ReleaseBuffer(bufs[i]);
+
+		ST_INC(ST_EXTENSION_CALLS);
+		if (got < ask)
+			ST_INC(ST_EXTENSION_PARTIAL);
+		if (got <= 1)
+			ST_INC(ST_EXT_1);
+		else if (got <= 8)
+			ST_INC(ST_EXT_2_8);
+		else if (got <= 16)
+			ST_INC(ST_EXT_9_16);
+		else if (got <= 32)
+			ST_INC(ST_EXT_17_32);
+		else
+			ST_INC(ST_EXT_33_64);
+
 		if (got == 0)
 			break;
 		if (total == 0)
@@ -473,14 +679,19 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 	c->end = first + total;
 	c->recycled = false;
 	*nblocks = first + total;
-	logam_st.ranges_extended++;
-	logam_st.pages_extended += total;
-	if (total > logam_st.max_range_pages)
-		logam_st.max_range_pages = total;
+	ST_INC(ST_RANGES_EXTENDED);
+	ST_ADD(ST_PAGES_EXTENDED, total);
+	if (total > logam_st[ST_MAX_RANGE_PAGES])
+		logam_st[ST_MAX_RANGE_PAGES] = total;
 	return true;
 }
 
-/* Changes whenever VACUUM or ANALYZE has refreshed the table's statistics. */
+/*
+ * A heuristic for "VACUUM or ANALYZE may have run": it changes when pg_class statistics do.  That
+ * is neither necessary (VACUUM can free space without changing these numbers) nor sufficient
+ * (ANALYZE changes them without freeing anything), which is why the timer in logam_acquire_range()
+ * is what actually bounds sweep cost.
+ */
 static uint64
 logam_vacuum_signature(Relation rel)
 {
@@ -502,10 +713,17 @@ logam_vacuum_signature(Relation rel)
 		((uint64) f->relfrozenxid << 7);
 }
 
+/*
+ * Get the cursor a new range.  Order: contiguous recycled run, then sparse pages, then (if
+ * logam.fsm_fallback) heap's ordinary FSM placement, otherwise relation extension.  *fallback is
+ * set when the caller should let heap consult its FSM for this insert.
+ */
 static bool
-logam_acquire_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
+logam_acquire_range(Relation rel, LogamCursor *c, BlockNumber *nblocks, bool *fallback)
 {
-	if (logam_next_sparse(c))
+	*fallback = false;
+
+	if (logam_reuse_min_free_pct > 0 && logam_next_sparse(c))
 		return true;
 
 	if (logam_recycle_run_pages > 0 || logam_reuse_min_free_pct > 0)
@@ -525,34 +743,92 @@ logam_acquire_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 					return logam_next_sparse(c);
 				return true;
 			}
-			c->backoff_us = (c->backoff_us == 0) ? LOGAM_BACKOFF_MIN_US :
-				Min(c->backoff_us * 2, LOGAM_BACKOFF_MAX_US);
-			c->next_scan = now + c->backoff_us;
+			if (c->sweep_complete)
+			{
+				c->backoff_us = (c->backoff_us == 0) ? LOGAM_BACKOFF_MIN_US :
+					Min(c->backoff_us * 2, LOGAM_BACKOFF_MAX_US);
+				c->next_scan = now + c->backoff_us;
+			}
+			/* else: partial sweep; keep sweeping on the next acquisition, no backoff */
 		}
+	}
+
+	if (logam_fsm_fallback)
+	{
+		*fallback = true;
+		return false;
 	}
 	return logam_extend_range(rel, c, nblocks);
 }
 
 /*
- * Point heap at the cursor's current page, advancing past pages that cannot
- * take a tuple needing "needed" bytes (fillfactor reserve included), and
- * charge "consume" bytes to the page's running estimate.  Returns the room
- * the chosen page had, or 0 if no hint was set (heap then falls back to its
- * own tail policy).
+ * Free space heap wants on a page for a tuple of "len" bytes, as RelationGetBufferForTuple()
+ * computes it: len plus the fillfactor reserve, except that a tuple too big to leave the reserve on
+ * an otherwise empty page just needs a nearly empty page.
+ */
+static inline Size
+logam_need(Relation rel, Size len)
+{
+	Size		save = RelationGetTargetPageFreeSpace(rel, HEAP_DEFAULT_FILLFACTOR);
+	Size		nearly_empty = MaxHeapTupleSize - (MaxHeapTuplesPerPage / 8 * sizeof(ItemIdData));
+
+	if (len + save > nearly_empty)
+		return Max(len, nearly_empty);
+	return len + save;
+}
+
+/* The fillfactor reserve the bulk-piece budget must leave free (0 for tuples that ignore it). */
+static inline Size
+logam_reserve_for(Relation rel, Size len)
+{
+	Size		save = RelationGetTargetPageFreeSpace(rel, HEAP_DEFAULT_FILLFACTOR);
+	Size		nearly_empty = MaxHeapTupleSize - (MaxHeapTuplesPerPage / 8 * sizeof(ItemIdData));
+
+	return (len + save > nearly_empty) ? 0 : save;
+}
+
+/*
+ * Point heap at the cursor's current page, advancing past pages that cannot take a tuple needing
+ * "needed" bytes, and charge "consume" bytes to the page's running estimate.  Recycled and sparse
+ * pages are admitted only if they still meet the policy that selected them (the FSM entry may be
+ * stale), and that check happens once per page, when the cursor first reaches it.  Returns the
+ * room the chosen page had, or 0 if no hint was set; then *fallback says whether heap should use
+ * its own FSM (logam.fsm_fallback) or its tail policy.
  */
 static Size
-logam_prepare_target(Relation rel, Size needed, Size consume, BlockNumber *requested)
+logam_prepare_target(Relation rel, Size needed, Size consume,
+					 BlockNumber *requested, bool *fallback)
 {
 	LogamCursor *c = logam_cursor(rel);
 	int			guard;
 
 	*requested = InvalidBlockNumber;
+	*fallback = false;
 
-	if (c->lxid != MyProc->vxid.lxid)
+	if (unlikely(c->policy_gen != logam_policy_gen))
+		logam_cursor_policy_reset(c);
+
+	if (unlikely(c->lxid != MyProc->vxid.lxid))
 	{
 		/* first use in this transaction: the table may have been truncated since */
+		BlockNumber nb = RelationGetNumberOfBlocks(rel);
+
+		if (nb < c->nblocks)
+		{
+			/* shorter than we remembered: drop everything that points past the new end */
+			ST_INC(ST_CURSOR_SHRINKS);
+			if (c->end > nb)
+				c->end = nb;
+			if (c->cur > c->end)
+				c->cur = c->end;
+			c->nlist = 0;
+			c->li = 0;
+			c->pend_len = 0;
+			if (c->scan_pos >= nb)
+				c->scan_pos = 0;
+		}
 		c->lxid = MyProc->vxid.lxid;
-		c->nblocks = RelationGetNumberOfBlocks(rel);
+		c->nblocks = nb;
 		c->est_blk = InvalidBlockNumber;
 	}
 
@@ -567,6 +843,21 @@ logam_prepare_target(Relation rel, Size needed, Size consume, BlockNumber *reque
 				free = logam_page_free(rel, c->cur);
 				c->est_blk = c->cur;
 				c->est_free = free;
+
+				if (c->recycled && c->admitted_blk != c->cur)
+				{
+					/* first visit to a recycled/sparse page: the FSM may be stale */
+					if (free < c->admit_min)
+					{
+						ST_INC(ST_STALE_FSM_ENTRIES);
+						RecordPageWithFreeSpace(rel, c->cur, free);
+						c->cur++;
+						c->est_blk = InvalidBlockNumber;
+						continue;
+					}
+					c->admitted_blk = c->cur;
+				}
+
 				if (free < needed)
 				{
 					/* full: teach the FSM so recycling does not offer it again */
@@ -584,36 +875,50 @@ logam_prepare_target(Relation rel, Size needed, Size consume, BlockNumber *reque
 			*requested = c->cur;
 			return free;
 		}
-		if (!logam_acquire_range(rel, c, &c->nblocks))
+		if (!logam_acquire_range(rel, c, &c->nblocks, fallback))
 			break;
 		c->est_blk = InvalidBlockNumber;
 	}
 
-	/*
-	 * No page to offer.  Do not leave heap's previously cached target block in place: it
-	 * would be used instead of heap's tail fallback.  An invalid target makes heap (with
-	 * SKIP_FSM) pick the last page of the relation.
-	 */
-	RelationSetTargetBlock(rel, InvalidBlockNumber);
-	logam_st.no_hint++;
+	if (*fallback)
+	{
+		/*
+		 * logam.fsm_fallback: behave exactly like heap.  Heap keeps its cached target block until the
+		 * page is full and only then asks the FSM, so its cached target must be left alone.  (Clearing
+		 * it made heap ask the FSM for EVERY tuple, which spreads rows over many pages: measured at 5x
+		 * heap's write volume.)
+		 */
+		ST_INC(ST_FSM_FALLBACKS);
+	}
+	else
+	{
+		/*
+		 * No page to offer.  Do not leave heap's previously cached target block in place: it would be
+		 * used instead of heap's tail fallback.  An invalid target makes heap (with SKIP_FSM) pick the
+		 * last page of the relation.
+		 */
+		RelationSetTargetBlock(rel, InvalidBlockNumber);
+		ST_INC(ST_NO_HINT);
+	}
 	return 0;
 }
 
-/* Record where a tuple actually went versus where we asked for it to go. */
+/*
+ * Record where tuples actually went versus where we asked for them to go.  A miss, or a wide tuple
+ * whose stored size we only estimated, makes the next visit to the page re-read its real free
+ * space instead of trusting the running estimate.
+ */
 static void
-logam_note_placement(LogamCursor *c, BlockNumber requested, BlockNumber actual)
+logam_note_rows(Relation rel, BlockNumber requested, int nrows, int nmatched, bool refresh)
 {
 	if (requested == InvalidBlockNumber)
 		return;
-	logam_st.placements++;
-	if (actual == requested)
-		logam_st.placement_hits++;
-	else
-	{
-		logam_st.placement_misses++;
-		/* our room estimate was too optimistic (or another backend used the page): re-read it */
-		c->est_blk = InvalidBlockNumber;
-	}
+	ST_INC(ST_PLACEMENT_REQUESTS);
+	ST_ADD(ST_PLACEMENT_ROWS, nrows);
+	ST_ADD(ST_ROWS_MATCHED, nmatched);
+	ST_ADD(ST_ROWS_MISSED, nrows - nmatched);
+	if (nmatched < nrows || refresh)
+		logam_cursor(rel)->est_blk = InvalidBlockNumber;
 }
 
 /* Charge bytes actually placed by a bulk piece to the cursor's estimate. */
@@ -625,23 +930,24 @@ logam_consume(Relation rel, Size bytes)
 	c->est_free -= Min(bytes, c->est_free);
 }
 
-/* Bytes heap will want on a page for this tuple (before fillfactor reserve). */
+/*
+ * Bytes heap will want on a page for this tuple (before the fillfactor reserve).  The length is
+ * capped at the TOAST threshold because TOAST usually brings a wide tuple under it, which is NOT
+ * guaranteed: non-toastable columns keep it large, and compression can shrink it.  *wide reports
+ * tuples above the threshold so the caller can refresh its estimate after the insert instead of
+ * trusting it.
+ */
 static Size
-logam_tuple_bytes(TupleTableSlot *slot)
+logam_tuple_bytes(TupleTableSlot *slot, bool *wide)
 {
 	bool		shouldFree;
 	HeapTuple	tup = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
 	Size		len = Min((Size) tup->t_len, (Size) TOAST_TUPLE_THRESHOLD);
 
+	*wide = tup->t_len > TOAST_TUPLE_THRESHOLD;
 	if (shouldFree)
 		pfree(tup);
 	return MAXALIGN(len);
-}
-
-static inline Size
-logam_reserve(Relation rel)
-{
-	return RelationGetTargetPageFreeSpace(rel, HEAP_DEFAULT_FILLFACTOR);
 }
 
 static void
@@ -650,21 +956,29 @@ logam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 {
 	/* with a BulkInsertState (CTAS, matviews) heap manages its own pages */
 	BlockNumber requested = InvalidBlockNumber;
+	bool		fallback = false;
+	bool		wide = false;
+	logam_options o = logam_insert_options(options);
 
+	ST_INC(ST_INSERT_CALLS);
 	if (bistate == NULL && logam_placement_active())
 	{
-		Size		bytes = logam_tuple_bytes(slot);
+		Size		bytes = logam_tuple_bytes(slot, &wide);
 
-		logam_prepare_target(relation, bytes + logam_reserve(relation),
-							 bytes + sizeof(ItemIdData), &requested);
+		logam_prepare_target(relation, logam_need(relation, bytes),
+							 bytes + sizeof(ItemIdData), &requested, &fallback);
+		if (fallback)
+			o &= ~TABLE_INSERT_SKIP_FSM;
 	}
 
-	heap_methods->tuple_insert(relation, slot, cid,
-							   logam_insert_options(options), bistate);
+	heap_methods->tuple_insert(relation, slot, cid, o, bistate);
 
 	if (requested != InvalidBlockNumber)
-		logam_note_placement(logam_cursor(relation), requested,
-							 ItemPointerGetBlockNumber(&slot->tts_tid));
+	{
+		bool		hit = ItemPointerGetBlockNumber(&slot->tts_tid) == requested;
+
+		logam_note_rows(relation, requested, 1, hit ? 1 : 0, wide);
+	}
 }
 
 static void
@@ -673,27 +987,35 @@ logam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
 							   BulkInsertState bistate, uint32 specToken)
 {
 	BlockNumber requested = InvalidBlockNumber;
+	bool		fallback = false;
+	bool		wide = false;
+	logam_options o = logam_insert_options(options);
 
+	ST_INC(ST_INSERT_CALLS);
 	if (bistate == NULL && logam_placement_active())
 	{
-		Size		bytes = logam_tuple_bytes(slot);
+		Size		bytes = logam_tuple_bytes(slot, &wide);
 
-		logam_prepare_target(relation, bytes + logam_reserve(relation),
-							 bytes + sizeof(ItemIdData), &requested);
+		logam_prepare_target(relation, logam_need(relation, bytes),
+							 bytes + sizeof(ItemIdData), &requested, &fallback);
+		if (fallback)
+			o &= ~TABLE_INSERT_SKIP_FSM;
 	}
 
-	heap_methods->tuple_insert_speculative(relation, slot, cid,
-										   logam_insert_options(options),
-										   bistate, specToken);
+	heap_methods->tuple_insert_speculative(relation, slot, cid, o, bistate, specToken);
 
 	if (requested != InvalidBlockNumber)
-		logam_note_placement(logam_cursor(relation), requested,
-							 ItemPointerGetBlockNumber(&slot->tts_tid));
+	{
+		bool		hit = ItemPointerGetBlockNumber(&slot->tts_tid) == requested;
+
+		logam_note_rows(relation, requested, 1, hit ? 1 : 0, wide);
+	}
 }
 
 /*
- * Bulk insert: hand heap one page's worth of tuples at a time so that each
- * piece lands on the cursor's page (one WAL record per page, as before).
+ * Bulk insert.  logam.bulk_policy = range hands heap one page's worth of tuples at a time so that
+ * each piece lands on the cursor's page (one WAL record per page); native and heap delegate the
+ * whole batch to heap (native keeps SKIP_FSM, heap does not).
  */
 static void
 logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
@@ -702,19 +1024,28 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 	logam_options o = logam_insert_options(options);
 	int			done = 0;
 
-	if (!logam_placement_active() || ntuples <= 0)
+	ST_INC(ST_BULK_CALLS);
+
+	if (ntuples <= 0 || !logam_placement_active() || logam_bulk_policy != LOGAM_BULK_RANGE)
 	{
+		if (logam_bulk_policy == LOGAM_BULK_HEAP)
+			o = options;
 		heap_methods->multi_insert(relation, slots, ntuples, cid, o, bistate);
 		return;
 	}
 
 	while (done < ntuples)
 	{
-		Size		reserve = logam_reserve(relation);
-		Size		first = logam_tuple_bytes(slots[done]);
+		bool		wide;
+		Size		first = logam_tuple_bytes(slots[done], &wide);
+		Size		reserve = logam_reserve_for(relation, first);
 		BlockNumber requested;
-		Size		free = logam_prepare_target(relation, first + reserve, 0, &requested);
+		bool		fallback;
+		Size		free = logam_prepare_target(relation, logam_need(relation, first), 0,
+												&requested, &fallback);
+		logam_options po = o;
 		int			n = 1;
+		bool		any_wide = wide;
 
 		if (free > 0)
 		{
@@ -723,26 +1054,43 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 
 			while (done + n < ntuples)
 			{
-				Size		nd = logam_tuple_bytes(slots[done + n]) + sizeof(ItemIdData);
+				bool		w;
+				Size		nd = logam_tuple_bytes(slots[done + n], &w) + sizeof(ItemIdData);
 
 				if (used + nd > budget)
 					break;
 				used += nd;
+				any_wide |= w;
 				n++;
 			}
 			logam_consume(relation, used);
 		}
 		else
+		{
 			n = ntuples - done;	/* no hint: let heap bulk-extend the rest */
+			if (fallback)
+				po &= ~TABLE_INSERT_SKIP_FSM;
+		}
 
 		/* heap prefers the BulkInsertState's current page over our hint */
 		if (bistate != NULL)
 			ReleaseBulkInsertStatePin(bistate);
 
-		heap_methods->multi_insert(relation, slots + done, n, cid, o, bistate);
+		heap_methods->multi_insert(relation, slots + done, n, cid, po, bistate);
+
 		if (requested != InvalidBlockNumber)
-			logam_note_placement(logam_cursor(relation), requested,
-								 ItemPointerGetBlockNumber(&slots[done]->tts_tid));
+		{
+			int			matched = 0;
+			int			i;
+
+			for (i = 0; i < n; i++)
+				if (ItemPointerGetBlockNumber(&slots[done + i]->tts_tid) == requested)
+					matched++;
+			ST_INC(ST_BULK_PIECES);
+			if (matched < n)
+				ST_INC(ST_BULK_PIECES_SPLIT);
+			logam_note_rows(relation, requested, n, matched, any_wide);
+		}
 		done += n;
 	}
 }
@@ -858,36 +1206,35 @@ logam_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		cursors[i].lxid = InvalidLocalTransactionId;
 		cursors[i].est_blk = InvalidBlockNumber;
 	}
-	logam_st.cursor_invalidations++;
+	ST_INC(ST_CURSOR_SUBXACT_RESETS);
 }
 
-/* logam_stats(): this backend's placement counters. */
+/* logam_stats(): this backend's placement counters as (name, value) rows. */
 Datum
-logam_stats(PG_FUNCTION_ARGS)
+logam_stats_rows(PG_FUNCTION_ARGS)
 {
-	TupleDesc	tupdesc;
-	Datum		values[13];
-	bool		nulls[13] = {false};
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	int			i;
 
-	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		elog(ERROR, "return type must be a row type");
-	tupdesc = BlessTupleDesc(tupdesc);
+	InitMaterializedSRF(fcinfo, 0);
+	for (i = 0; i < ST_COUNT; i++)
+	{
+		Datum		values[2];
+		bool		nulls[2] = {false, false};
 
-	values[0] = Int64GetDatum((int64) logam_st.placements);
-	values[1] = Int64GetDatum((int64) logam_st.placement_hits);
-	values[2] = Int64GetDatum((int64) logam_st.placement_misses);
-	values[3] = Int64GetDatum((int64) logam_st.no_hint);
-	values[4] = Int64GetDatum((int64) logam_st.ranges_extended);
-	values[5] = Int64GetDatum((int64) logam_st.ranges_recycled);
-	values[6] = Int64GetDatum((int64) logam_st.ranges_sparse);
-	values[7] = Int64GetDatum((int64) logam_st.pages_extended);
-	values[8] = Int64GetDatum((int64) logam_st.max_range_pages);
-	values[9] = Int64GetDatum((int64) logam_st.sweeps);
-	values[10] = Int64GetDatum((int64) logam_st.sweeps_empty);
-	values[11] = Int64GetDatum((int64) logam_st.cursor_evictions);
-	values[12] = Int64GetDatum((int64) logam_st.cursor_invalidations);
+		values[0] = CStringGetTextDatum(logam_stat_names[i]);
+		values[1] = Int64GetDatum((int64) logam_st[i]);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	}
+	return (Datum) 0;
+}
 
-	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+/* logam_stats_reset(): zero this backend's counters (handy between benchmark runs). */
+Datum
+logam_stats_reset(PG_FUNCTION_ARGS)
+{
+	memset(logam_st, 0, sizeof(logam_st));
+	PG_RETURN_VOID();
 }
 
 void
@@ -897,37 +1244,73 @@ _PG_init(void)
 
 	DefineCustomBoolVariable("logam.reuse_free_space",
 							 "Use heap's free space map placement instead of logam's page ranges.",
-							 "Off (default): inserts follow per-backend sequential page ranges. "
+							 "Off (default): inserts follow backend-local page ranges. "
 							 "On: plain heap placement (fills holes anywhere).",
 							 &logam_reuse_free_space,
-							 false, PGC_USERSET, 0, NULL, NULL, NULL);
+							 false, PGC_USERSET, 0, NULL, logam_policy_assign_bool, NULL);
 
 	DefineCustomIntVariable("logam.extend_pages",
-							"Pages added per relation extension for a backend's private range.",
-							"1 disables ranges and extends one page at a time. Maximum 64.",
+							"Largest number of pages added per range by one relation extension.",
+							"A new cursor starts with 2 and doubles up to this value; 1 disables ranges "
+							"and extends one page at a time. Maximum 64. The extension takes the "
+							"posix_fallocate path (where available) only above 8 pages.",
 							&logam_extend_pages,
 							32, 1, LOGAM_MAX_EXTEND,
-							PGC_USERSET, 0, NULL, NULL, NULL);
+							PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
 
 	DefineCustomIntVariable("logam.recycle_run_pages",
 							"Minimum run of consecutive empty pages worth recycling.",
-							"0 disables recycling: space freed by VACUUM is then never reused. "
-							"Larger runs mean more sequential rewrites but fewer reusable runs.",
+							"0 disables the search for recycled runs: logam then never goes looking "
+							"for space VACUUM freed (inherited heap operations may still reuse it). "
+							"Larger runs mean longer sequential rewrites but fewer reusable runs.",
 							&logam_recycle_run_pages,
 							32, 0, 4096,
-							PGC_USERSET, 0, NULL, NULL, NULL);
+							PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
 
 	DefineCustomIntVariable("logam.reuse_min_free_pct",
 							"Also reuse scattered pages that are at least this percent empty (0 = never).",
-							"Reusing a page that is X% empty writes at most 100/X times more page bytes than "
-							"the data it adds. 0 keeps logam append/run-recycle only; 70 is a reasonable "
-							"starting point for tables with random deletes.",
+							"A page is admitted when the cursor first reaches it and its real free "
+							"space is at least this percent; it is then filled normally. This is an "
+							"admission threshold, not a bound on the number of times a page is written. "
+							"0 keeps logam to append and contiguous-run recycling; 70 is a starting "
+							"point for tables with random deletes.",
 							&logam_reuse_min_free_pct,
 							0, 0, 100,
-							PGC_USERSET, 0, NULL, NULL, NULL);
+							PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
+
+	DefineCustomBoolVariable("logam.fsm_fallback",
+							 "When no recycled run or sparse page is available, let heap use its free space map.",
+							 "Off (default): extend the relation instead. On: trade some sequentiality "
+							 "for space utilization; extension is then left to heap.",
+							 &logam_fsm_fallback,
+							 false, PGC_USERSET, 0, NULL, logam_policy_assign_bool, NULL);
+
+	DefineCustomEnumVariable("logam.bulk_policy",
+							 "How COPY and other bulk inserts are placed.",
+							 "range: split batches into page-sized pieces that follow the cursor. "
+							 "native: delegate to heap but still skip the free space map. "
+							 "heap: delegate to heap with its normal free space map placement.",
+							 &logam_bulk_policy,
+							 LOGAM_BULK_RANGE,
+							 logam_bulk_policy_options,
+							 PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
+
+	DefineCustomBoolVariable("logam.align_ranges",
+							 "End extended ranges, and start recycled runs, on power-of-two page boundaries.",
+							 "Off by default: no device benefit has been demonstrated, and alignment makes "
+							 "range sizes variable.",
+							 &logam_align_ranges,
+							 false, PGC_USERSET, 0, NULL, logam_policy_assign_bool, NULL);
+
+	DefineCustomIntVariable("logam.idle_reset_ms",
+							"Quiet time after which a cursor's range size starts over from the smallest.",
+							"Measured between range extensions of one cursor; 0 disables.",
+							&logam_idle_reset_ms,
+							30000, 0, 3600000,
+							PGC_USERSET, GUC_UNIT_MS, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("logam.cursor_slots",
-							"Number of logam tables a backend keeps a private page range for.",
+							"Number of logam tables a backend keeps a page range for.",
 							"Writing to more tables than this in one session makes ranges thrash. "
 							"Takes effect for new connections.",
 							&logam_cursor_slots,

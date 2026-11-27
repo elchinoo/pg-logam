@@ -17,6 +17,8 @@ DB=${1:-postgres}
 SECTIONS=${SECTIONS:-AB}
 RECLAIM=${RECLAIM:-delete}
 T=$(mktemp -d)
+FOLD=logam_counter_fold   # RECLAIM=truncate loads the benchmark-only TRUNCATE fold (bench/unsafe_fold.sql)
+if [ "$RECLAIM" = truncate ]; then FOLD=bench_counter_fold_truncate; psql -X -q -d "$DB" -f "$(dirname "$0")/unsafe_fold.sql" >/dev/null 2>&1; fi
 q() { psql -X -q -At -d "$DB" "$@"; }
 io() { # prints "<W> MB written + <E> MB extended = <S> MB"
   q -c "SELECT pg_stat_force_next_flush()" >/dev/null
@@ -70,7 +72,7 @@ for mode in update delta/heap delta/logam; do
   case $mode in update) f=$T/u.sql; c="";; delta/heap) f=$T/dh.sql; c=io_cdh;; delta/logam) f=$T/dl.sql; c=io_cdl;; esac
   q -c "CHECKPOINT" -c "SELECT pg_stat_reset_shared('io')" >/dev/null
   N=$(pgbench -n -c 8 -j 4 -T 15 -f $f "$DB" 2>&1 | sed -n 's/.*actually processed: //p')
-  [ -n "$c" ] && q -c "SELECT logam_counter_fold('$c', force => true, reclaim => '$RECLAIM')" >/dev/null 2>&1
+  [ -n "$c" ] && q -c "SELECT $FOLD('$c', force => true)" >/dev/null 2>&1
   q -c "CHECKPOINT" >/dev/null
   printf '%-12s txns=%-8s %s\n' $mode "$N" "$(io)"
 done
