@@ -1,0 +1,102 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  suite:
+    name: suites (PG ${{ matrix.pg }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['17', '18', '19']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # test/upgrade.sh builds historical extension scripts from git history
+      - name: Add apt.postgresql.org
+        run: |
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+          sudo apt-get update
+      - name: Install PostgreSQL ${{ matrix.pg }}
+        id: pkg
+        run: |
+          if apt-cache show postgresql-${{ matrix.pg }} >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+              postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-contrib-${{ matrix.pg }}
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "postgresql-${{ matrix.pg }} is not in apt.postgresql.org yet; this job is a no-op until it is"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and install logam
+        if: steps.pkg.outputs.available == 'true'
+        run: |
+          PGV=${{ matrix.pg }}
+          make PG_CONFIG=/usr/lib/postgresql/$PGV/bin/pg_config
+          sudo make install PG_CONFIG=/usr/lib/postgresql/$PGV/bin/pg_config
+          # test/upgrade.sh writes temporary historical extension scripts into the sharedir
+          sudo chown -R "$USER" /usr/share/postgresql/$PGV/extension /usr/lib/postgresql/$PGV/lib
+      - name: Start a throwaway cluster
+        if: steps.pkg.outputs.available == 'true'
+        run: |
+          PGBIN=/usr/lib/postgresql/${{ matrix.pg }}/bin
+          $PGBIN/initdb -D /tmp/qdata -A trust -U postgres --no-locale -E UTF8 -N
+          $PGBIN/pg_ctl -D /tmp/qdata -l /tmp/qdata.log -o "-k /tmp" -w start
+      - name: make installcheck
+        if: steps.pkg.outputs.available == 'true'
+        run: PGHOST=/tmp PGUSER=postgres make installcheck PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+      - name: test/stress.sh
+        if: steps.pkg.outputs.available == 'true'
+        run: PGHOST=/tmp PGUSER=postgres PATH=/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH test/stress.sh
+      - name: test/upgrade.sh
+        if: steps.pkg.outputs.available == 'true'
+        run: PGHOST=/tmp PGUSER=postgres PATH=/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config test/upgrade.sh
+      - name: test/compat.sh (all diagnostic extensions required)
+        if: steps.pkg.outputs.available == 'true'
+        run: PGHOST=/tmp PGUSER=postgres PATH=/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH REQUIRE_ALL=1 test/compat.sh
+      - name: test/review.py
+        if: steps.pkg.outputs.available == 'true'
+        run: |
+          export PGHOST=/tmp PGUSER=postgres PATH=/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH
+          createdb logam_review
+          python3 test/review.py logam_review
+          dropdb logam_review
+
+  qualify:
+    name: qualify.sh (all areas)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add apt.postgresql.org
+        run: |
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+          sudo apt-get update
+      - name: Install PostgreSQL 17 and 18 (19 when apt.postgresql.org carries it)
+        id: pkg
+        run: |
+          VERS="17 18"
+          if apt-cache show postgresql-19 >/dev/null 2>&1; then VERS="$VERS 19"; fi
+          for v in $VERS; do
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+              postgresql-$v postgresql-server-dev-$v postgresql-contrib-$v
+          done
+          echo "vers=$VERS" >> "$GITHUB_OUTPUT"
+      - name: Build and install logam for each version
+        run: |
+          for v in ${{ steps.pkg.outputs.vers }}; do
+            make clean >/dev/null
+            make PG_CONFIG=/usr/lib/postgresql/$v/bin/pg_config
+            sudo make install PG_CONFIG=/usr/lib/postgresql/$v/bin/pg_config
+          done
+      - name: Run test/qualify.sh
+        run: |
+          PGCS=""
+          for v in ${{ steps.pkg.outputs.vers }}; do PGCS="$PGCS /usr/lib/postgresql/$v/bin/pg_config"; done
+          # the enospc area uses passwordless sudo for loop mounts when udisks is absent (CI case)
+          sudo -n true
+          PG_CONFIGS="$PGCS" test/qualify.sh

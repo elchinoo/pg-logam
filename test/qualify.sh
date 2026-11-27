@@ -65,10 +65,15 @@ killcluster() { # datadir — kill -9 the postmaster and any orphaned backends (
 
 cleanup() {
   while IFS='|' read -r B D; do [ -n "$B" ] && "$B/pg_ctl" -D "$D" -m immediate -w -t 30 stop >/dev/null 2>&1; done < "$T/clusters"
-  while read -r DEV MP; do
+  while read -r DEV MP HOW; do
     [ -n "$DEV" ] || continue
-    udisksctl unmount -b "$DEV" >/dev/null 2>&1 || udisksctl unmount -f -b "$DEV" >/dev/null 2>&1
-    udisksctl loop-delete -b "$DEV" >/dev/null 2>&1 || { sleep 2; udisksctl loop-delete -b "$DEV" >/dev/null 2>&1; }
+    if [ "$HOW" = sudo ]; then
+      sudo -n umount "$MP" >/dev/null 2>&1
+      sudo -n losetup -d "$DEV" >/dev/null 2>&1
+    else
+      udisksctl unmount -b "$DEV" >/dev/null 2>&1 || udisksctl unmount -f -b "$DEV" >/dev/null 2>&1
+      udisksctl loop-delete -b "$DEV" >/dev/null 2>&1 || { sleep 2; udisksctl loop-delete -b "$DEV" >/dev/null 2>&1; }
+    fi
   done < "$T/loops"
   rm -rf "$T"
 }
@@ -302,29 +307,40 @@ make_image() { # imgfile label size_mb -> IMGDEV IMGMP (loop-mounted ext4 owned 
   mkfs.ext4 -q -F -L "$2" -m 0 -O ^has_journal "$1" >/dev/null 2>&1 || return 1
   debugfs -w -R "set_inode_field / uid $(id -u)" "$1" >/dev/null 2>&1 || return 1
   debugfs -w -R "set_inode_field / gid $(id -g)" "$1" >/dev/null 2>&1 || return 1
-  IMGDEV=$(udisksctl loop-setup -f "$1" 2>&1 | sed -n 's/.* as \([^ ]*\)\.$/\1/p')
-  [ -n "$IMGDEV" ] || return 1
-  echo "$IMGDEV pending" >> "$T/loops"
-  # a desktop session may auto-mount the fresh loop device before we get to it; either way is fine
-  IMGMP=""; W=0
-  while [ $W -lt 20 ]; do
-    IMGMP=$(findmnt -n -o TARGET "$IMGDEV" 2>/dev/null | head -1)
-    [ -n "$IMGMP" ] && break
-    sleep 0.5; W=$((W + 1))
-  done
-  if [ -z "$IMGMP" ]; then
-    OUT=$(udisksctl mount -b "$IMGDEV" 2>&1)
-    IMGMP=$(echo "$OUT" | sed -n 's/.* at \(.*\)$/\1/p' | sed 's/\.$//')
-    [ -d "${IMGMP:-/nonexistent}" ] || IMGMP=$(findmnt -n -o TARGET "$IMGDEV" 2>/dev/null | head -1)
+  if [ "$USE_UDISKS" = 1 ]; then
+    IMGDEV=$(udisksctl loop-setup -f "$1" 2>&1 | sed -n 's/.* as \([^ ]*\)\.$/\1/p')
+    [ -n "$IMGDEV" ] || return 1
+    echo "$IMGDEV pending udisks" >> "$T/loops"
+    # a desktop session may auto-mount the fresh loop device before we get to it; either way is fine
+    IMGMP=""; W=0
+    while [ $W -lt 20 ]; do
+      IMGMP=$(findmnt -n -o TARGET "$IMGDEV" 2>/dev/null | head -1)
+      [ -n "$IMGMP" ] && break
+      sleep 0.5; W=$((W + 1))
+    done
+    if [ -z "$IMGMP" ]; then
+      OUT=$(udisksctl mount -b "$IMGDEV" 2>&1)
+      IMGMP=$(echo "$OUT" | sed -n 's/.* at \(.*\)$/\1/p' | sed 's/\.$//')
+      [ -d "${IMGMP:-/nonexistent}" ] || IMGMP=$(findmnt -n -o TARGET "$IMGDEV" 2>/dev/null | head -1)
+    fi
+    [ -n "$IMGMP" ] && [ -d "$IMGMP" ] || return 1
+    sed -i "s|^$IMGDEV pending udisks\$|$IMGDEV $IMGMP udisks|" "$T/loops"
+    return 0
   fi
-  [ -n "$IMGMP" ] && [ -d "$IMGMP" ] || return 1
-  sed -i "s|^$IMGDEV pending\$|$IMGDEV $IMGMP|" "$T/loops"
+  # no udisks (e.g. a CI container): loop-mount via passwordless sudo instead
+  IMGMP="$T/mnt-$2"; mkdir -p "$IMGMP"
+  IMGDEV=$(sudo -n losetup -f --show "$1" 2>/dev/null) || return 1
+  echo "$IMGDEV $IMGMP sudo" >> "$T/loops"
+  sudo -n mount "$IMGDEV" "$IMGMP" 2>/dev/null || { sudo -n losetup -d "$IMGDEV" 2>/dev/null; return 1; }
   return 0
 }
 
 area_enospc() {
-  command -v udisksctl >/dev/null 2>&1 && command -v debugfs >/dev/null 2>&1 \
-    || { echo "SKIP  enospc (needs udisksctl and debugfs)"; SKIPS=$((SKIPS + 1)); return; }
+  USE_UDISKS=0
+  if command -v udisksctl >/dev/null 2>&1 && udisksctl status >/dev/null 2>&1; then USE_UDISKS=1; fi
+  command -v debugfs >/dev/null 2>&1 \
+    && { [ $USE_UDISKS = 1 ] || sudo -n true 2>/dev/null; } \
+    || { echo "SKIP  enospc (needs debugfs plus udisks or passwordless sudo)"; SKIPS=$((SKIPS + 1)); return; }
   echo "== enospc: full data volume, then full WAL volume ($("$NEWB"/postgres --version | awk '{print $NF}'))"
 
   # --- A: data volume full.  The failing statement errors, committed rows stay, the server
