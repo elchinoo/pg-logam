@@ -1,0 +1,520 @@
+--- postgresql-19.0/src/backend/access/heap/hio.c	2026-11-17 04:02:58.000000000 +0800
++++ pg19-oracle-src/src/backend/access/heap/hio.c	2026-11-30 23:11:22.134368729 +0800
+@@ -23,6 +23,13 @@
+ #include "storage/freespace.h"
+ #include "storage/lmgr.h"
+ 
++/* ideal research prototype GUCs (see guc_tables.c) */
++bool		ideal_enabled = false;
++int		ideal_hot_threshold = 0;
++int			ideal_hot_fillfactor = 75;
++int			ideal_cold_fillfactor = 100;
++int			ideal_batch_pages = 32;
++
+ 
+ /*
+  * RelationPutHeapTuple - place tuple at specified page
+@@ -885,3 +892,301 @@
+ 
+ 	return buffer;
+ }
++
++
++/* -------------------------------------------------------------------------
++ * Ideal-classifier research allocator (Path A prototype, NOT for production).
++ *
++ * Per-class sequential block runs with per-class fillfactor, steered by
++ * ideal_classify() in heapam.c.  ("Ideal classifier" = the perfect
++ * future-knowing reference classifier; renamed from "oracle" to avoid any
++ * confusion with Oracle Corp.)  The mechanics mirror
++ * RelationGetBufferForTuple: same buffer lock ordering with otherBuffer,
++ * same VM pin protocol, PageInit for new pages, extension via
++ * RelationAddBlocks (extra pages of a batch are recorded in the FSM so they
++ * are never stranded; the batch itself is only a soft hint tracked in
++ * backend-local state).  Classification can be wrong, contaminated, or
++ * unavailable: every destination here is still validated by the normal heap
++ * acceptance test (len <= PageGetHeapFreeSpace), so placement quality can
++ * degrade, never correctness.
++ *
++ * Batch tracking is backend-local and volatile.  A stale curblk beyond the
++ * current relation size (TRUNCATE) is reset conservatively.
++ * -------------------------------------------------------------------------
++ */
++typedef struct IdealRelState
++{
++	RelFileLocator rel;
++	bool		used;
++	BlockNumber curblk[2];		/* current target page per class */
++	BlockNumber batchend[2];	/* last page of the current batch */
++} IdealRelState;
++
++#define ORACLE_NUM_RELS 8
++static IdealRelState ideal_rel_states[ORACLE_NUM_RELS];
++static int	ideal_rel_next = 0;
++
++static IdealRelState *
++ideal_get_state(Relation relation)
++{
++	int			i;
++	IdealRelState *s;
++
++	for (i = 0; i < ORACLE_NUM_RELS; i++)
++	{
++		if (ideal_rel_states[i].used &&
++			RelFileLocatorEquals(ideal_rel_states[i].rel, relation->rd_locator))
++			return &ideal_rel_states[i];
++	}
++	ideal_rel_next = (ideal_rel_next + 1) % ORACLE_NUM_RELS;
++	s = &ideal_rel_states[ideal_rel_next];
++	s->rel = relation->rd_locator;
++	s->used = true;
++	s->curblk[0] = s->curblk[1] = InvalidBlockNumber;
++	s->batchend[0] = s->batchend[1] = InvalidBlockNumber;
++	return s;
++}
++
++static int
++ideal_class_fillfactor(int oclass)
++{
++	return oclass == 1 ? ideal_hot_fillfactor : ideal_cold_fillfactor;
++}
++
++/*
++ * RelationGetBufferForTupleClass
++ *
++ * Class-aware variant of RelationGetBufferForTuple for the ideal prototype.
++ * oclass: 1 = hot, 0 = cold (anything else treated as cold).  Only the
++ * caller's per-class target page and fillfactor differ; buffer lock ordering,
++ * VM pins and final acceptance are identical to the stock function.  The
++ * batch extension uses use_fsm = true so the remaining pages of a batch are
++ * recorded in the FSM and can never be stranded.
++ */
++Buffer
++RelationGetBufferForTupleClass(Relation relation, Size len,
++							   Buffer otherBuffer, uint32 options,
++							   Buffer *vmbuffer, Buffer *vmbuffer_other,
++							   int num_pages, int oclass)
++{
++	Buffer		buffer = InvalidBuffer;
++	Page		page;
++	Size		nearlyEmptyFreeSpace,
++				pageFreeSpace = 0,
++				saveFreeSpace = 0,
++				targetFreeSpace = 0;
++	BlockNumber targetBlock,
++				otherBlock;
++	bool		unlockedTargetBuffer;
++	bool		recheckVmPins;
++	IdealRelState *state;
++
++	if (oclass != 1)
++		oclass = 0;
++
++	len = MAXALIGN(len);		/* be conservative */
++
++	/* if the caller doesn't know by how many pages to extend, extend by 1 */
++	if (num_pages <= 0)
++		num_pages = ideal_batch_pages;
++
++	/*
++	 * If we're gonna fail for oversize tuple, do it right away
++	 */
++	if (len > MaxHeapTupleSize)
++		ereport(ERROR,
++				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
++				 errmsg("row is too big: size %zu, maximum size %zu",
++						len, MaxHeapTupleSize)));
++
++	/* desired extra freespace: per-class fillfactor instead of the rel's */
++	saveFreeSpace = BLCKSZ * (100 - ideal_class_fillfactor(oclass)) / 100;
++
++	/* "nearly empty" threshold identical to the stock function */
++	nearlyEmptyFreeSpace = MaxHeapTupleSize -
++		(MaxHeapTuplesPerPage / 8 * sizeof(ItemIdData));
++	if (len + saveFreeSpace > nearlyEmptyFreeSpace)
++		targetFreeSpace = Max(len, nearlyEmptyFreeSpace);
++	else
++		targetFreeSpace = len + saveFreeSpace;
++
++	if (otherBuffer != InvalidBuffer)
++		otherBlock = BufferGetBlockNumber(otherBuffer);
++	else
++		otherBlock = InvalidBlockNumber;	/* just to keep compiler quiet */
++
++	state = ideal_get_state(relation);
++
++	targetBlock = state->curblk[oclass];
++	/* truncate guard: a stale target beyond the current end is dropped */
++	if (targetBlock != InvalidBlockNumber &&
++		targetBlock >= RelationGetNumberOfBlocks(relation))
++		targetBlock = InvalidBlockNumber;
++
++	/* initial target of a fresh class: fall out to extension right away */
++	if (targetBlock == InvalidBlockNumber)
++		state->batchend[oclass] = InvalidBlockNumber;
++
++loop:
++	while (targetBlock != InvalidBlockNumber)
++	{
++		/*
++		 * Read and exclusive-lock the target block (and the other block, if
++		 * given), with the same lock ordering and VM pin protocol as the
++		 * stock function.
++		 */
++		if (otherBuffer == InvalidBuffer)
++		{
++			buffer = ReadBufferBI(relation, targetBlock, RBM_NORMAL, NULL);
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			if ((options & HEAP_INSERT_FROZEN) &&
++				(PageGetMaxOffsetNumber(BufferGetPage(buffer)) == 0))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		else if (otherBlock == targetBlock)
++		{
++			buffer = otherBuffer;
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		else if (otherBlock < targetBlock)
++		{
++			buffer = ReadBuffer(relation, targetBlock);
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		else
++		{
++			buffer = ReadBuffer(relation, targetBlock);
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++
++		GetVisibilityMapPins(relation, buffer, otherBuffer,
++							 targetBlock, otherBlock, vmbuffer,
++							 vmbuffer_other);
++
++		page = BufferGetPage(buffer);
++
++		if (PageIsNew(page))
++		{
++			PageInit(page, BufferGetPageSize(buffer), 0);
++			MarkBufferDirty(buffer);
++		}
++
++		pageFreeSpace = PageGetHeapFreeSpace(page);
++		if (targetFreeSpace <= pageFreeSpace)
++		{
++			state->curblk[oclass] = targetBlock;
++			return buffer;
++		}
++
++		/*
++		 * Not enough space: release locks (order does not matter here) and
++		 * advance within the class's batch; record the remaining space in
++		 * the FSM so it is never stranded.  At the batch end, extend.
++		 */
++		if (otherBuffer == InvalidBuffer)
++			UnlockReleaseBuffer(buffer);
++		else if (otherBlock != targetBlock)
++		{
++			UnlockReleaseBuffer(buffer);
++			LockBuffer(otherBuffer, BUFFER_LOCK_UNLOCK);
++		}
++		else
++			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
++
++		RecordPageWithFreeSpace(relation, targetBlock, pageFreeSpace);
++
++		if (state->batchend[oclass] != InvalidBlockNumber &&
++			targetBlock < state->batchend[oclass])
++			targetBlock++;
++		else
++			break;
++	}
++
++	/* Have to extend the relation: a new batch for this class */
++	buffer = RelationAddBlocks(relation, NULL, num_pages, true,
++							   &unlockedTargetBuffer);
++
++	targetBlock = BufferGetBlockNumber(buffer);
++	page = BufferGetPage(buffer);
++
++	state->curblk[oclass] = targetBlock;
++	state->batchend[oclass] = targetBlock + num_pages - 1;
++
++	/*
++	 * The page is empty, pin vmbuffer to set all_frozen bit later if the
++	 * caller wants frozen inserts; same protocol as the stock function.
++	 */
++	if (options & HEAP_INSERT_FROZEN)
++	{
++		Assert(PageGetMaxOffsetNumber(page) == 0);
++
++		if (!visibilitymap_pin_ok(targetBlock, *vmbuffer))
++		{
++			if (!unlockedTargetBuffer)
++				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
++			unlockedTargetBuffer = true;
++			visibilitymap_pin(relation, targetBlock, vmbuffer);
++		}
++	}
++
++	recheckVmPins = false;
++	if (unlockedTargetBuffer)
++	{
++		if (otherBuffer != InvalidBuffer)
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		recheckVmPins = true;
++	}
++	else if (otherBuffer != InvalidBuffer)
++	{
++		Assert(otherBuffer != buffer);
++		Assert(targetBlock > otherBlock);
++
++		if (unlikely(!ConditionalLockBuffer(otherBuffer)))
++		{
++			unlockedTargetBuffer = true;
++			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		recheckVmPins = true;
++	}
++
++	if (recheckVmPins)
++	{
++		if (GetVisibilityMapPins(relation, otherBuffer, buffer,
++								 otherBlock, targetBlock, vmbuffer_other,
++								 vmbuffer))
++			unlockedTargetBuffer = true;
++	}
++
++	/*
++	 * If the target buffer was temporarily unlocked since the relation
++	 * extension, another backend may have used the page meanwhile.
++	 */
++	pageFreeSpace = PageGetHeapFreeSpace(page);
++	if (len > pageFreeSpace)
++	{
++		if (unlockedTargetBuffer)
++		{
++			if (otherBuffer != InvalidBuffer)
++				LockBuffer(otherBuffer, BUFFER_LOCK_UNLOCK);
++			UnlockReleaseBuffer(buffer);
++
++			goto loop;
++		}
++		elog(PANIC, "tuple is too big: size %zu", len);
++	}
++
++	return buffer;
++}
+--- postgresql-19.0/src/backend/access/heap/heapam.c	2026-11-17 04:02:58.000000000 +0800
++++ pg19-oracle-src/src/backend/access/heap/heapam.c	2026-11-30 23:17:56.192730987 +0800
+@@ -51,6 +51,7 @@
+ #include "storage/proc.h"
+ #include "storage/procarray.h"
+ #include "utils/datum.h"
++#include "utils/fmgroids.h"
+ #include "utils/injection_point.h"
+ #include "utils/inval.h"
+ #include "utils/spccache.h"
+@@ -113,6 +114,27 @@
+ static HeapTuple ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
+ 										bool *copy);
+ 
++/*
++ * Ideal-classifier steering (research prototype, not a product feature).
++ * Classifies a tuple's lifetime class from its first attribute (the
++ * benchmark workloads' bigint id): id <= ideal_hot_threshold is "hot".
++ * Renamed from "oracle" to avoid any confusion with Oracle Corp.
++ */
++static int
++ideal_classify(Relation relation, HeapTuple tup)
++{
++	bool		isnull;
++	Datum		d;
++
++	if (relation->rd_att->natts < 1 ||
++		TupleDescAttr(relation->rd_att, 0)->atttypid != INT8OID)
++		return 0;				/* cold by default */
++	d = heap_getattr(tup, 1, relation->rd_att, &isnull);
++	if (isnull)
++		return 0;
++	return DatumGetInt64(d) <= ideal_hot_threshold ? 1 : 0;
++}
++
+ 
+ /*
+  * This table lists the heavyweight lock mode that corresponds to each tuple
+@@ -2033,10 +2055,19 @@
+ 	 * Find buffer to insert this tuple into.  If the page is all visible,
+ 	 * this will also pin the requisite visibility map page.
+ 	 */
+-	buffer = RelationGetBufferForTuple(relation, heaptup->t_len,
+-									   InvalidBuffer, options, bistate,
+-									   &vmbuffer, NULL,
+-									   0);
++	if (ideal_enabled)
++	{
++		int			oclass = ideal_classify(relation, heaptup);
++
++		buffer = RelationGetBufferForTupleClass(relation, heaptup->t_len,
++												InvalidBuffer, options,
++												&vmbuffer, NULL, 0, oclass);
++	}
++	else
++		buffer = RelationGetBufferForTuple(relation, heaptup->t_len,
++										   InvalidBuffer, options, bistate,
++										   &vmbuffer, NULL,
++										   0);
+ 
+ 	page = BufferGetPage(buffer);
+ 
+@@ -2411,10 +2442,22 @@
+ 		 * Also pin visibility map page if COPY FREEZE inserts tuples into an
+ 		 * empty page. See all_frozen_set below.
+ 		 */
+-		buffer = RelationGetBufferForTuple(relation, heaptuples[ndone]->t_len,
+-										   InvalidBuffer, options, bistate,
+-										   &vmbuffer, NULL,
+-										   npages - npages_used);
++		if (ideal_enabled)
++		{
++			int			oclass = ideal_classify(relation, heaptuples[ndone]);
++
++			buffer = RelationGetBufferForTupleClass(relation,
++													heaptuples[ndone]->t_len,
++													InvalidBuffer, options,
++													&vmbuffer, NULL,
++													npages - npages_used,
++													oclass);
++		}
++		else
++			buffer = RelationGetBufferForTuple(relation, heaptuples[ndone]->t_len,
++											   InvalidBuffer, options, bistate,
++											   &vmbuffer, NULL,
++											   npages - npages_used);
+ 		page = BufferGetPage(buffer);
+ 
+ 		starting_with_empty_page = PageGetMaxOffsetNumber(page) == 0;
+@@ -4017,10 +4060,22 @@
+ 			if (newtupsize > pagefree)
+ 			{
+ 				/* It doesn't fit, must use RelationGetBufferForTuple. */
+-				newbuf = RelationGetBufferForTuple(relation, heaptup->t_len,
+-												   buffer, 0, NULL,
+-												   &vmbuffer_new, &vmbuffer,
+-												   0);
++				if (ideal_enabled)
++				{
++					int			oclass = ideal_classify(relation, heaptup);
++
++					newbuf = RelationGetBufferForTupleClass(relation,
++															heaptup->t_len,
++															buffer, 0,
++															&vmbuffer_new,
++															&vmbuffer,
++															0, oclass);
++				}
++				else
++					newbuf = RelationGetBufferForTuple(relation, heaptup->t_len,
++													   buffer, 0, NULL,
++													   &vmbuffer_new, &vmbuffer,
++													   0);
+ 				/* We're all done. */
+ 				break;
+ 			}
+--- postgresql-19.0/src/include/access/hio.h	2026-11-17 04:02:58.000000000 +0800
++++ pg19-oracle-src/src/include/access/hio.h	2026-11-30 23:11:22.136479275 +0800
+@@ -58,5 +58,14 @@
+ 										BulkInsertStateData *bistate,
+ 										Buffer *vmbuffer, Buffer *vmbuffer_other,
+ 										int num_pages);
++extern Buffer RelationGetBufferForTupleClass(Relation relation, Size len,
++										   Buffer otherBuffer, uint32 options,
++										   Buffer *vmbuffer, Buffer *vmbuffer_other,
++										   int num_pages, int oclass);
++extern bool ideal_enabled;
++extern int ideal_hot_threshold;
++extern int ideal_hot_fillfactor;
++extern int ideal_cold_fillfactor;
++extern int ideal_batch_pages;
+ 
+ #endif							/* HIO_H */
+--- postgresql-19.0/src/backend/utils/misc/guc_parameters.dat	2026-11-17 04:02:58.000000000 +0800
++++ pg19-oracle-src/src/backend/utils/misc/guc_parameters.dat	2026-11-30 23:16:06.010908579 +0800
+@@ -1285,6 +1285,45 @@
+   options => 'icu_validation_level_options',
+ },
+ 
++{ name => 'ideal.batch_pages', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Pages per allocation batch per lifetime class (prototype allocator).',
++  variable => 'ideal_batch_pages',
++  boot_val => '32',
++  min => '1',
++  max => '64',
++},
++
++{ name => 'ideal.cold_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Fillfactor target (percent) for cold-class pages.',
++  variable => 'ideal_cold_fillfactor',
++  boot_val => '100',
++  min => '10',
++  max => '100',
++},
++
++{ name => 'ideal.enabled', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Enable the ideal-classifier research allocator (prototype only).',
++  variable => 'ideal_enabled',
++  boot_val => 'false',
++},
++
++{ name => 'ideal.hot_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Fillfactor target (percent) for hot-class pages.',
++  variable => 'ideal_hot_fillfactor',
++  boot_val => '75',
++  min => '10',
++  max => '100',
++},
++
++{ name => 'ideal.hot_threshold', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Rows whose first bigint attribute is <= this value are classified hot.',
++  variable => 'ideal_hot_threshold',
++  boot_val => '0',
++  min => '0',
++  max => '2147483647',
++},
++
++
+ { name => 'ident_file', type => 'string', context => 'PGC_POSTMASTER', group => 'FILE_LOCATIONS',
+   short_desc => 'Sets the server\'s "ident" configuration file.',
+   flags => 'GUC_SUPERUSER_ONLY',
+@@ -3673,3 +3712,4 @@
+ },
+ 
+ ]
++
+--- postgresql-19.0/src/backend/utils/misc/guc_tables.c	2026-11-17 04:02:58.000000000 +0800
++++ pg19-oracle-src/src/backend/utils/misc/guc_tables.c	2026-11-30 23:20:00.902638660 +0800
+@@ -107,6 +107,13 @@
+ #include "utils/rls.h"
+ #include "utils/xml.h"
+ 
++/* ideal-classifier research prototype variables (defined in hio.c) */
++extern bool ideal_enabled;
++extern int ideal_hot_threshold;
++extern int ideal_hot_fillfactor;
++extern int ideal_cold_fillfactor;
++extern int ideal_batch_pages;
++
+ #ifdef TRACE_SYNCSCAN
+ #include "access/syncscan.h"
+ #endif
