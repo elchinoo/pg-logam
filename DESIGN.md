@@ -1047,3 +1047,25 @@ Medians of 3 alternated reps, PG 19.0:
   the sysfs counter is the comparison basis. The TTL fixture vacuums every cycle (operator-paced
   reclaim); the footprint divergence of section 7 appears under autovacuum pacing, a regime not
   re-run here. Method and raw fields: `bench/device.sh` header and fixtures (`bench/device-*.sql`).
+
+## 16b. Benchmark foundation: staged protocol, WA capture, maintenance timeline (0B)
+
+New harness (bench/harness.sh, wa.sql, workload.sh, wl-*.sql, maint.sh, mt.sql) built for the
+hot/cold evaluation program: every fixture runs precondition -> ramp -> checkpoint ->
+steady-state -> defined drain checkpoint -> debt measurement, so deferred work (dirty buffers,
+writeback, vacuum debt) is measured at the boundaries instead of masquerading as a write
+reduction. bench/wa.sql snapshots WAL LSN, pg_stat_io, pg_stat_checkpointer and per-table
+tuple counters per phase and diffs them; workloads (insert, upd-uni, upd-idx, hotspot-1,
+hotspot-moving, bulk, queue) carry explicit logical-operation accounting so results normalize
+per committed operation. Detailed results: tmp/bench-02.md (not committed).
+
+The maintenance timeline (bench/maint.sh, PG 19.0, 100k rows ~25MB) reproduces section 12's
+three-write story in a controlled way and adds a PG 19 nuance: a sequential scan calls
+heap_page_prune_opt on every page (heapam.c:639), so the first read after an append WAL-logs
+an XLOG_HEAP2_PRUNE record per page (~21-25MB WAL for 3031 pages) that sets both
+PD_ALL_VISIBLE and the VM all-visible bit. The following VACUUM is then nearly free (~0.9kB
+WAL), and FREEZE is the remaining big maintenance write (~21-25MB WAL to freeze all pages).
+Total maintenance WAL after one append ~= 2.9x the table size before any application update;
+the insert WAL itself is stable within 0.001% across reps. Buffer residency, flush history
+and VM timelines are sampled per stage. These are baselines: no LogAM advantage is claimed
+from them; they exist so later phases can attribute effects.
