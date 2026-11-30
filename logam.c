@@ -115,6 +115,7 @@ static int	logam_bulk_policy = LOGAM_BULK_RANGE;
 static bool logam_align_ranges = false;
 static int	logam_idle_reset_ms = 30000;
 static int	logam_warmup_kb = 64;
+static int	logam_backlog_warn_rows = -1;
 
 /*
  * Generation of the placement policy.  Every cursor remembers the generation it
@@ -1405,6 +1406,16 @@ _PG_init(void)
 							&logam_cursor_slots,
 							64, 1, 256,
 							PGC_BACKEND, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("logam.counter_backlog_warn_rows",
+							  "Fold warns when more than this many delta rows remain pending.",
+							  "-1 disables (default). 0 or more: a counter fold that leaves more "
+							  "than this many pending delta rows raises WARNING. Read by the SQL "
+							  "counter functions via current_setting(); needs no restart and does "
+							  "not affect placement policy.",
+							  &logam_backlog_warn_rows,
+							  -1, -1, INT_MAX,
+							  PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("logam");
 }

@@ -466,6 +466,35 @@ table above was measured with `TRUNCATE` folds; the safe default adds ~14% WAL p
   and `logam_counter_migrate()`); generated-name length uses `max_identifier_length`. Still not handled: renaming a
   counter's view or tables (clear "not a logam counter" error; a stale registry row stays until deleted), and
   writing to `*_base`/`*_delta` other than `INSERT INTO *_delta (k, d)`.
+  Sixth-review additions (1.4): **partial-fold overflow** is now a distinct condition — when folding only the
+  retired partition would push a key past bigint but the full pending total (both partitions) fits, the fold
+  fails with a message that says so and advises `force => true` (it no longer claims the counter outgrew its
+  type); the overflow diagnostic `LEFT JOIN`s the base table, so a key that exists only in the delta tables is
+  named correctly (missing base row counts as 0). Exact aggregation is uniform: `sum(d::numeric)` in the view,
+  `logam_counter_get()`, the fold and the diagnostics, so a backlog of smallint/integer increments cannot
+  overflow the aggregate before the final value is checked (run `logam_counter_migrate()` once after upgrading
+  so existing counters' views pick this up, as with 1.2 -> 1.3). `logam_counter_parts()` also requires base.v
+  exactly bigint and base.k with its unique constraint, k/v/d/g still `NOT NULL`, delta.d an allowed integer
+  type, partition key `g` smallint, matching k collations, and view columns `(k, v)` with v bigint, and it
+  rejects triggers and row-level security — triggers checked in `pg_trigger` (exact; `pg_class.relhastriggers`
+  is a hint that stays true after `DROP TRIGGER`), RLS via `relrowsecurity`/`relforcerowsecurity` (exact). It
+  fails closed: an unsupported shape is refused, never folded (tested: trigger and RLS are rejected and the
+  counter works again once removed). Fold and drop resolve and validate the counter's identity **after** taking
+  the administrative advisory lock, serializing administrative operations; plain DDL by a privileged user
+  outside these functions remains outside the supported-DDL contract. **Fold statistics and status:**
+  `logam_counter_stats` records outcomes that RETURN (successful folds, busy, lock timeout — they persist on
+  commit); outcomes that RAISE (partial overflow, true overflow) can never persist to a SQL table because the
+  error necessarily aborts the surrounding (sub)transaction — the durable channel for those is the server log
+  (a limitation of a SQL-only extension, no autonomous transactions). `logam_counter_status()` reports cheap
+  catalog data (row counts are `pg_class.reltuples` estimates, marked; sizes exact; vacuum debt estimate from
+  `pg_stat_user_tables.n_dead_tup`) plus the fold statistics; `logam_counter_status_exact()` does exact
+  `count(*)` scans (potentially expensive) and reports which partition is retired (the two-partition schema has
+  no absolute generation, so there is no "oldest pending generation"). **Duration contract:** `lock_wait`
+  bounds each lock *acquisition*, not the total fold duration (a large backlog aggregates/spills unbounded),
+  and table locks are held until the caller commits, so writers may be blocked after the fold returns if the
+  caller keeps its transaction open — call the fold in a short transaction of its own. Backlog warning: the GUC
+  `logam.counter_backlog_warn_rows` (-1 = disabled, default; >= 0) makes a fold that leaves more than that many
+  pending delta rows raise `WARNING` (exact count of the delta parent after folding).
 - **Permissions.** Functions are `SECURITY INVOKER`. An ordinary user needs `USAGE`/`CREATE` on the schema and
   `SELECT, INSERT, DELETE` on `logam_counters` (create inserts, every function reads, drop deletes). They then
   own what they create; another user is refused (`permission denied`, `must be owner`). Tested with

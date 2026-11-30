@@ -234,6 +234,70 @@ SELECT logam_counter_add('small_c', 1, 5);
 SELECT logam_counter_fold('small_c', force => true);
 SELECT * FROM small_c;
 
+-- 1.4: fold statistics and status functions
+SELECT logam_counter_create('st', window_seconds => 86400);
+SELECT logam_counter_add('st', 1::bigint, 5);
+SELECT logam_counter_fold('st', force => true) AS keys_folded;
+SELECT folds_total, folds_failed_total, keys_folded_total,
+       last_fold_ts IS NOT NULL AS has_last_fold, last_fold_ms >= 0 AS has_duration
+  FROM logam_counter_status('st');
+SELECT logam_counter_add('st', 2::bigint, 3);
+SELECT base_rows, pending_rows,
+       pending_rows_partition0 + pending_rows_partition1 = pending_rows AS partitions_sum_ok,
+       retired_partition BETWEEN 0 AND 1 AS retired_ok
+  FROM logam_counter_status_exact('st');
+SELECT logam_counter_fold('st', force => true) AS keys_folded;
+SELECT folds_total, keys_folded_total FROM logam_counter_stats WHERE counter_name = 'st';
+SELECT base_rows, pending_rows FROM logam_counter_status_exact('st');
+
+-- 1.4: backlog warning: an unforced fold leaves the active partition pending (threshold 0)
+SET logam.counter_backlog_warn_rows = '0';
+SELECT logam_counter_add('st', 4::bigint, 1);
+SELECT logam_counter_fold('st');
+RESET logam.counter_backlog_warn_rows;
+SELECT logam_counter_add('st', 5::bigint, 1);
+SELECT logam_counter_fold('st', force => true) AS keys_folded;
+SELECT logam_counter_drop('st');
+
+-- 1.4: partial-fold overflow is a distinct condition, resolved by force => true
+SELECT logam_counter_create('po', window_seconds => 86400);
+INSERT INTO po_base VALUES (1, 9223372036854775807);
+-- retired partition +1, active partition -1: the full pending total fits bigint
+INSERT INTO po_delta (k, d, g)
+SELECT 1, 1, 1 - ((floor(date_part('epoch', clock_timestamp()) / 86400)::bigint % 2)::smallint);
+INSERT INTO po_delta (k, d, g)
+SELECT 1, -1, ((floor(date_part('epoch', clock_timestamp()) / 86400)::bigint % 2)::smallint);
+SELECT logam_counter_fold('po');          -- partial overflow: names the key, advises force
+-- a raised failure cannot be counted in the stats table (the error aborts the transaction)
+SELECT count(*) AS po_stats_rows FROM logam_counter_stats WHERE counter_name = 'po';
+SELECT logam_counter_fold('po', force => true) AS keys_folded;
+SELECT * FROM po;
+SELECT logam_counter_drop('po');
+
+-- 1.4: true overflow names a key that exists only in the delta tables (LEFT JOIN diagnostic)
+SELECT logam_counter_create('po2', window_seconds => 86400);
+INSERT INTO po2_base VALUES (1, 5);
+INSERT INTO po2_delta (k, d, g) VALUES (1, 10, 0),
+                                       (2, 9223372036854775807, 0), (2, 9223372036854775807, 0);
+SELECT logam_counter_fold('po2', force => true);   -- overflows naming key 2 (no base row)
+SELECT count(*) AS pending_after_failed_fold FROM po2_delta;
+DELETE FROM po2_delta;
+SELECT logam_counter_drop('po2');
+
+-- 1.4: the validator fails closed on triggers and row-level security, and recovers once removed
+SELECT logam_counter_create('trig', window_seconds => 86400);
+CREATE FUNCTION logam_trig_fn() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;';
+CREATE TRIGGER logam_trig_t BEFORE INSERT ON trig_base FOR EACH ROW EXECUTE FUNCTION logam_trig_fn();
+SELECT logam_counter_fold('trig', force => true);      -- refused: live trigger on the base
+DROP TRIGGER logam_trig_t ON trig_base;
+SELECT logam_counter_fold('trig', force => true) >= 0 AS works_after_trigger_drop;
+ALTER TABLE trig_delta ENABLE ROW LEVEL SECURITY;
+SELECT logam_counter_fold('trig', force => true);      -- refused: row-level security enabled
+ALTER TABLE trig_delta DISABLE ROW LEVEL SECURITY;
+SELECT logam_counter_fold('trig', force => true) >= 0 AS works_after_rls_disable;
+SELECT logam_counter_drop('trig');
+DROP FUNCTION logam_trig_fn();
+
 SELECT logam_counter_drop('hits');
 SELECT logam_counter_drop('"Bytes In"');
 SELECT logam_counter_drop('small_c');
