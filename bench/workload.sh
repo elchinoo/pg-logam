@@ -20,13 +20,19 @@ AUTOVAC=${AUTOVACUUM:-off}
 TREATMENTS=${TREATMENTS:-"heap:100 heap:90 logam:100"}
 WL=${*:-$(cd "$SD" && ls wl-*.sql | sed 's/\.sql$//')}
 HC_DIR=${HC_DIR:-$(mktemp -d /tmp/logam-0b.XXXXXX)}
-RAW=${RAW:-/dev/stdout}
-trap 'hc_teardown; rm -rf "$HC_DIR"' EXIT
+RAW_USERSET=1; [ -z "${RAW:-}" ] && { RAW=$(mktemp /tmp/logam-wl-raw.XXXXXX); RAW_USERSET=; }
+RAW=${RAW}
+trap 'hc_teardown; rm -rf "$HC_DIR"; [ -n "$RAW_USERSET" ] || rm -f "$RAW"' EXIT
 
 echo "# 0B staged runner: workloads=[$WL] treatments=[$TREATMENTS] reps=$REPS"
 echo "# rows=$ROWS steady_ops=$STEADY_OPS payload=$PAYLOAD sb=$SHARED_BUFFERS autovacuum=$AUTOVAC dir=$HC_DIR"
+[ -n "${IDEAL:-}" ] && echo "# ideal: enabled hot_threshold=${IDEAL_HOT:-0} hot_ff=${IDEAL_HOT_FF:-75} cold_ff=${IDEAL_COLD_FF:-100} batch=${IDEAL_BATCH:-32}"
 
-hc_setup "$HC_DIR" "$AUTOVAC"
+EXTRA=
+if [ "${IDEAL:-0}" = 1 ]; then
+  EXTRA="-c ideal.enabled=true -c ideal.hot_threshold=${IDEAL_HOT:-0} -c ideal.hot_fillfactor=${IDEAL_HOT_FF:-75} -c ideal.cold_fillfactor=${IDEAL_COLD_FF:-100} -c ideal.batch_pages=${IDEAL_BATCH:-32}"
+fi
+hc_setup "$HC_DIR" "$AUTOVAC" "$EXTRA"
 psql -X -q -h "$HC_SOCK" -p "$HC_PORT" -d postgres -c "CREATE DATABASE bench" >/dev/null
 hc -c "CREATE EXTENSION logam" >/dev/null
 hc -c "CREATE EXTENSION IF NOT EXISTS pg_visibility" >/dev/null 2>&1 || true
@@ -73,6 +79,12 @@ for w in $WL; do
       OPS=$STEADY_OPS; case $w in wl-bulk) OPS=$((ROWS * 4));; wl-queue) OPS=$((STEADY_OPS * 2));; esac
       LBYTES=$((OPS * PAYLOAD))
       echo "$w|$tr|$rep|$OPS|$LBYTES|$ARB|$WAL1|$WR1|$WB1|$SSEC|$WAL2|$WR2|$SSEC3|$INS|$UPD|$DEL|$HOT|$NP|$DED|$RELB|$VMAV|$VMAF" >> "$RAW"
+      if [ "${WL_MEASURE:-0}" = 1 ] && [ -n "$IDEAL" ]; then
+        hc -At -c "SELECT (id <= ${IDEAL_HOT:-0}) AS hot, count(DISTINCT substring(ctid::text from '^\((\d+),')::int) AS blocks, count(*) AS rows FROM wt GROUP BY 1 ORDER BY 1" \
+          | sed "s/^/# concentration $w $tr rep$rep /" >> /dev/stderr 2>/dev/null || true
+        echo "# concentration $w $tr rep$rep"
+        hc -At -c "SELECT (id <= ${IDEAL_HOT:-0}) AS hot, count(DISTINCT substring(ctid::text from '^\((\d+),')::int) AS blocks, count(*) AS rows FROM wt GROUP BY 1 ORDER BY 1" 2>/dev/null | sed 's/^/#   /'
+      fi
     done
   done
 done

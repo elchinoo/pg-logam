@@ -1,0 +1,202 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[letterpaper,margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,booktabs,graphicx,tabularx,tikz,url}
+\usepackage[hidelinks]{hyperref}
+\usetikzlibrary{positioning,arrows.meta}
+\title{Toward Lifetime-Aware Storage Management in Multi-Version Relational Databases: Foundations, Preliminary Evidence, and a Research Agenda}
+\author{Author(s) and affiliation to be confirmed}
+\date{Research position paper --- Draft 0.1, 30 November 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+Flash-based storage makes the total volume and lifetime distribution of physical writes consequential for database performance and endurance. Yet a page-oriented multi-version relational database must preserve snapshot visibility, index references, crash recovery, and maintenance invariants while optimizing storage behavior. We present LogAM, a research programme investigating incremental lifetime-aware storage management within PostgreSQL's heap architecture. Our central hypothesis is that eliminating avoidable database work and selectively placing new tuple versions by anticipated update activity can reduce host writes without requiring a replacement storage engine. We distinguish tuple-version, WAL, host, and device amplification and develop a constrained placement model, a future-activity oracle, and a proposed two-bit lineage classifier. Preliminary project measurements motivate the investigation but do not establish its central hypothesis: on ordinary NVMe storage, the existing placement wrapper exhibits little host-write advantage over heap; a PostgreSQL 19 append fixture generates approximately 70--76 MB of cumulative WAL for a roughly 25 MB relation across insertion, first read, and freezing; and tuned heap substantially increases same-page update opportunities. We propose an oracle-first experimental programme, bounded advisory allocation, and independent maintenance and device-placement studies. The proposed classifier and NAND benefits remain unvalidated. The contribution of this position paper is a falsifiable research agenda and a compatibility-conscious formulation of the problem, not a claim of a completed storage engine.
+\end{abstract}
+\noindent\textbf{Keywords:} PostgreSQL, MVCC, SSD, NAND flash, write amplification, lifetime-aware placement, heap-only tuples.
+
+\section{Introduction}
+Modern solid-state drives translate logical writes into physical flash operations. Although their logical block interface resembles that of conventional disks, flash pages cannot generally be overwritten without erase operations over larger units. Device controllers therefore relocate data, and garbage collection can copy still-valid pages before reclaiming space. At the same time, transactional databases create writes well beyond those requested by the application: tuple versions, indexes, recovery logs, metadata, and maintenance operations. Optimizing only one of these layers may move rather than remove costs. Cross-layer storage design has accordingly received increasing attention \cite{lerner2024,lee2026}.
+
+The research problem addressed here is not whether an entirely new log-structured engine can exploit flash. Rather, it is whether a mature multi-version database can obtain meaningful reductions in storage work under a constrained evolution of its existing heap architecture. PostgreSQL is our experimental platform because it exposes a table access method (TableAM) interface and provides established page, index, MVCC, and durability mechanisms. We wish to retain these mechanisms wherever feasible, limiting changes to tuple placement and associated advisory metadata.
+
+This constraint matters: a physical row version may remain visible to older snapshots long after a logical update; an index may refer to an item identifier that must remain meaningful; recovery must reconstruct the same committed state irrespective of classification decisions. A strategy that reduces write traffic by breaking these properties is not an admissible optimization.
+
+LogAM begins from a working placement wrapper and an independent delta-counter algorithm. The updated design reports that its most substantial savings came from changing the amount of database work, not merely its placement \cite{logamdesign}. The next phase evaluates whether separating future frequently updated and infrequently updated rows can reduce host traffic by improving HOT opportunities, page locality, and maintenance behavior. A separate hypothesis concerns device-level placement when an appropriate interface is available.
+
+\paragraph{Contributions and scope.} This paper (i) defines a cross-layer accounting model; (ii) formulates constrained lifetime-aware tuple placement and identifies a gap between row lifetime and device block lifetime; (iii) reports preliminary observations from the project baseline, including negative results; and (iv) specifies an oracle-first research agenda with measurable acceptance criteria. The classifier, production allocator, and hardware integration are proposed, not evaluated results. No priority claim is made for lifetime-aware placement itself.
+
+\section{Background and foundations}
+\subsection{Flash and device garbage collection}
+Let a reclamation unit have capacity $B$ bytes and live fraction $v$ at collection. In an idealized steady state, reclamation copies $vB$ bytes and creates $(1-v)B$ bytes of net space for new host writes. With equal accounting units, no additional metadata or internal traffic, and full use of reclaimed space, the corresponding local write-amplification model is
+\begin{equation}
+ A_{\mathrm{gc}}(v)=\frac{(1-v)B+vB}{(1-v)B}=\frac{1}{1-v}.
+\label{eq:gc}
+\end{equation}
+This illustration explains why victim selection and the distribution of invalidation times matter. It is not an SSD firmware model or a prediction of a particular drive's endurance. More detailed models depend on workload and overprovisioning assumptions \cite{xiang2011}. Compression, metadata, wear leveling, device occupancy, internal parallelism, and controller algorithms can alter measured behavior.
+
+When short-lived and long-lived data share reclamation units, short-lived data may be invalidated while long-lived data must be copied repeatedly. Separating by anticipated invalidation time is an established approach in log-structured storage \cite{rosenblum1992,wang2022}. Multi-streamed SSDs permit host hints to inform device placement \cite{kang2014}. However, consecutively numbered database pages are not guaranteed to be adjacent NAND pages: filesystem allocation, block translation, and firmware intervene.
+
+\subsection{Multi-version heap storage}
+A PostgreSQL heap consists of pages, normally 8 KiB, containing tuple versions and line pointers \cite{pgpage}. An update creates a new version; obsolete versions may remain visible to concurrent transactions. A heap-only tuple (HOT) update is possible when the new version fits on the same page and relevant indexed attributes have not changed (summarizing indexes are treated specially). HOT can avoid new entries in ordinary indexes \cite{pghot}. Non-HOT updates can also stay on the original page. Consequently, there are three distinct update classes: HOT, same-page non-HOT, and cross-page. A lifetime-aware allocator can directly steer only those occasions when the stock allocation protocol needs an alternative target.
+
+Fillfactor reserves space at insertion for future updates, but lowers initial packing density. Vacuum removes versions that are no longer needed, maintains visibility information, and freezes sufficiently old transaction IDs to preserve correctness across wraparound \cite{pgvac}. WAL and full-page images support recovery and can create substantial traffic independent of the eventual data-page flushes. A dirty page may be modified repeatedly before one flush or may be written many times between updates. Hence neither dirty events nor WAL records alone determine host or NAND bytes.
+
+\subsection{Four distinct notions of lifetime}
+We distinguish (1) logical row activity (future modifications of a key), (2) version retention (time until a physical version is reclaimable under MVCC), (3) page overwrite lifetime (time until a host logical block is replaced or discarded), and (4) physical flash lifetime (until its mapped NAND data is invalidated). These are related but not equivalent. An inactive row may share a heavily rewritten page; a recently obsolete version can be held by a long snapshot; a deleted row need not trigger device discard. LogAM's proposed two-bit signal measures recurrence of logical row updates, not device invalidation time. Establishing the correlation between these quantities is itself an experimental objective.
+
+\section{Accounting and analytical model}
+\subsection{Measurement boundaries}
+Let $L$ be a declared workload-specific measure of logical application bytes modified; $V$ the bytes of newly created heap tuple versions; $W$ the WAL bytes generated; $H$ host bytes submitted to the measured storage device boundary; and $N$ physical NAND bytes programmed. For a write workload with nonzero $L$ and $H$, define
+\begin{align}
+ A_v&=V/L, & A_w&=W/L,\\
+ A_h&=H/L, & A_d&=N/H.
+\end{align}
+With identical time windows and device scope, $N/L=A_hA_d$. These ratios are not additive: versions and WAL may already contribute to host writes, and generated WAL is not necessarily flushed within the same interval. For read-only work, $L=0$; we instead use absolute bytes per operation and per unit time. We report bytes per committed business operation for all treatments and separately account for attempted work that aborts or retries.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\small, node distance=4mm, box/.style={draw,rounded corners,minimum width=6.8cm,minimum height=7mm,align=center}, >=Stealth]
+\node[box] (app) {Logical operations ($L$)};
+\node[box,below=of app] (db) {Tuple versions ($V$), WAL ($W$), maintenance};
+\node[box,below=of db] (host) {Filesystem and host block writes ($H$)};
+\node[box,below=of host] (nand) {NAND programming ($N$)};
+\draw[->] (app)--(db); \draw[->] (db)--(host); \draw[->] (host)--(nand);
+\end{tikzpicture}
+\caption{Accounting boundaries. Database counters are explanatory measurements; only a matching device measurement establishes $A_d$.}
+\label{fig:layers}
+\end{figure}
+
+For analysis we partition measured host traffic, where attribution is available, into disjoint categories: heap, index, TOAST, WAL, filesystem and other traffic. We do not sum PostgreSQL counters and block-layer totals. Page extensions can involve zero-writing or allocation operations depending on platform; counting extension bytes as media writes without measurement is inappropriate. Global statistics require isolation from unrelated workloads. Checkpoint and vacuum work must be measured beyond the foreground interval or explicitly reported as residual debt.
+
+\subsection{Page-level concentration}
+Assume $m$ equally sized pages receive independent update draws with probabilities $p_j$, $\sum_j p_j=1$, and no eviction within an interval of $n$ draws. The expected number of pages touched is
+\begin{equation}
+ E[D_n]=\sum_{j=1}^{m}\left[1-(1-p_j)^n\right].
+\end{equation}
+For uniform draws over $k$ active pages this reduces to $k[1-(1-1/k)^n]$. Concentrating updates on fewer pages can therefore reduce the distinct dirty working set. Under the stylized assumption of one final write per touched page, page bytes equal page size times $D_n$. Real workloads violate the assumptions: cross-page updates may dirty two pages, WAL persists independently, and evictions and checkpoints can write pages multiple times. The model identifies a mechanism to test, not a guaranteed reduction.
+
+\subsection{Selective fillfactor}
+Let $f$ denote the fraction of live tuple bytes assigned hot, and $F_h,F_c$ the target packing fractions. Ignoring fixed page overhead, dead versions and packing losses, the relative space needed versus ideal fully packed storage is
+\begin{equation}
+ S_0=\frac{f}{F_h}+\frac{1-f}{F_c}.
+\end{equation}
+For $f=0.1$, $F_h=0.75$, $F_c=0.95$, effective density $1/S_0\approx0.9253$. An ordinary heap with approximately 92--93\% fillfactor is thus a useful initial space-matched control; observed packing, not this idealized formula, determines the final comparator. Lower hot fillfactor may increase HOT probability while increasing the hot buffer footprint. The optimum is empirical, and a high HOT ratio alone is not an objective function.
+
+\subsection{Constrained optimization problem}
+For a workload $\mathcal{W}$ and an admissible placement policy $\pi$, minimize $E[H(\pi,\mathcal{W})]/Q$, where $Q$ is committed business operations, subject to logical equivalence, recovery guarantees, bounded metadata and reservation slack, and predefined throughput, latency and space constraints. Device-aware experiments may instead minimize $E[N]/Q$ subject to the same constraints. The policy cannot force a cross-page update solely to improve placement, cannot initiate a migration independently, and cannot authorize reclamation. The counterfactual optimum is not known; the oracle described below is a reference policy, not a mathematical lower bound.
+
+\section{Related work and research gap}
+Log-structured file systems turn updates into sequential log appends and reclaim segments through cleaning \cite{rosenblum1992}. The log-structured merge-tree defers and batches index maintenance, with compaction-related tradeoffs \cite{oneil1996}. These approaches motivate reducing random updates but differ from preserving heap TIDs and existing MVCC reclamation. SepBIT uses future block invalidation time as a theoretical reference for log-structured storage and infers it from historical skew \cite{wang2022}. Our question concerns a different decision boundary: an already admissible heap tuple placement, constrained by same-page update preservation, with no segment-cleaning authority. A direct empirical comparison across identical interfaces may not be meaningful, but SepBIT is a methodological comparator for oracle evaluation.
+
+Multi-stream SSDs and ZNS expose varying degrees of lifetime or placement control \cite{kang2014,bjorling2021}. ZNS requires host software to manage sequential write and reset rules, a substantially different architecture from a heap relation. Recent work by Lee, Ziegler, and Leis develops out-of-place database storage optimizations in LeanStore and studies cross-layer amplification and modern SSD interfaces \cite{lee2026}. LogAM instead asks how much benefit can be obtained without replacing PostgreSQL's heap design. This narrower compatibility constraint is a research question, not a claim of superiority to out-of-place engines. A complete systematic literature review, including PostgreSQL-specific storage alternatives, hot/cold database layouts and FDP evaluations, remains required before submission.
+
+\section{Existing system and preliminary evidence}
+\subsection{Baseline implementation}
+LogAM's existing placement wrapper inherits heap semantics and overrides selected insert and index-build callbacks. Backend-local page-range hints suggest destinations to the ordinary allocator; extension batches amortize relation-extension contention. Recycling uses FSM hints and checks actual page space. These hints are not exclusive reservations. Updates are inherited from heap in the reviewed baseline. The updated design reports 1.4 counter hardening and support focus on PG19.x for the new research line \cite{logamdesign}; the amended plan names 1.3 as the historical placement baseline \cite{logamplan}. Exact version and source hashes must be recorded for every subsequent experiment. Counter aggregation is independent of the placement AM: appending deltas and folding them can eliminate repeated base-row rewrites, at the cost of read/fold work and backlog.
+
+\begin{table}[t]
+\centering\small
+\caption{Reported ordinary NVMe host writes (MB), DESIGN.md \S16a. Three alternated repetitions; medians.}
+\begin{tabular}{@{}lrr@{}}\toprule
+Workload & Heap & LogAM\\\midrule
+One-pass insert &140.5&140.7\\
+COPY &522.7&522.6\\
+TTL, cache-resident &151.5&152.0\\
+TTL, cache pressure &925.8&951.6\\\bottomrule
+\end{tabular}
+\label{tab:nvme}
+\end{table}
+
+\subsection{Placement alone has not established write savings}
+Table~\ref{tab:nvme} reproduces project-reported host measurements on an ext4 partition of a client ADATA NVMe SSD, with fsync enabled, autovacuum disabled and explicit checkpoints \cite{logamdesign}. The values show no established reduction in host bytes for the existing placement policy; the pressure case is approximately 2.8\% higher. The drive's NAND programming was not measured. These are historical baseline results, not evaluations of the proposed lifetime classifier. Prior churn results also illustrate accounting pitfalls: a measured 108 MB of heap writes compared with 54 MB of LogAM writes became a tie in reported writes plus extension (54+54 MB), although the physical cost of extension varies by platform.
+
+The same project reports 0.4 MB versus 24.0 MB device bytes for partition DROP versus DELETE plus VACUUM in one expiry fixture; the rounded values imply roughly 60-fold separation (reported as approximately 58-fold). This is an application/retention design result on heap partitions, not a LogAM-specific benefit. Similarly, delta rows on heap and LogAM consumed 365 and 366 MB of measured data writes plus extension versus 4,415 MB for repeated base-row updates in one historical counter experiment. The operations completed differed (614,468, 615,491, and 550,555); those totals must not be presented as an equal-operation host or NAND reduction. These observations motivate an elimination-first research strategy.
+
+\subsection{Phase 0B: measurement foundation}
+The new harness reports seven workload fixtures, three treatments (heap FF100, heap FF90, LogAM FF100) and three repetitions, for 63 observations. The configuration used PostgreSQL 19.0, a scratch cluster, fsync enabled, autovacuum off, bgwriter disabled and normally 128 MB shared buffers. Each fixture uses preparation/ramp, checkpoint, measured foreground work, a drain checkpoint, and debt measurement. The report documents a corrected summary normalization defect; raw rows were reportedly unaffected \cite{logambench}. Raw runs and harness code were not available for independent inspection in this draft.
+
+\begin{table}[t]
+\centering\small
+\caption{Selected Phase 0B medians: WAL bytes per steady operation and HOT fraction. These are foreground metrics, not drained device totals.}
+\begin{tabular}{@{}llrr@{}}\toprule
+Workload & Treatment & WAL B/op & HOT\\\midrule
+Uniform updates & Heap 100 &5106&0.15\\
+& Heap 90 &4669&0.94\\
+& LogAM 100 &5108&0.15\\
+Indexed updates & Heap 100 &5188&0.00\\
+& Heap 90 &4885&0.00\\
+& LogAM 100 &5152&0.00\\
+Moving hotspot & Heap 100 &5139&0.14\\
+& Heap 90 &4686&0.94\\
+& LogAM 100 &5116&0.15\\\bottomrule
+\end{tabular}
+\label{tab:hot}
+\end{table}
+
+Table~\ref{tab:hot} highlights the strength of tuned heap. For uniform updates, the HOT fraction is 0.94 at FF90, versus 0.15 at FF100. For indexed updates, HOT remains zero, yet the reported cross-page rate drops from 0.86 to 0.06 with FF90. This supports separating HOT from same-page non-HOT. The queue fixture reports average relation footprint per row of 1,356 bytes for LogAM versus 498 for heap FF100, consistent with stranded capacity from backend-local hints; the exact calculation should be verified against the harness. The steady-window sector counter is WAL dominated and is not a complete host-write comparison. These preliminary data establish neither a general performance advantage nor a precise estimate of variance.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.064cm,y=0.53cm,font=\small]
+\draw[->] (0,0)--(32,0) node[right]{MB};
+\foreach \x in {0,10,20,30}{\draw (\x,0.07)--(\x,-0.07) node[below]{\x};}
+\foreach \y/\lo/\hi/\lab in {4/27.29/27.29/Insert,3/21/25/First read,2/0.0009/0.0009/Vacuum,1/21/25/Freeze}{
+\node[anchor=east] at (-0.5,\y){\lab};
+\fill[black!65] (0,\y-.18) rectangle (\lo,\y+.18);
+\ifdim \hi pt>\lo pt\fill[black!20] (\lo,\y-.18) rectangle (\hi,\y+.18);\fi
+}
+\end{tikzpicture}
+\caption{Reported WAL by selected maintenance stage (not including intervening checkpoint WAL). Light segments denote reported ranges, not confidence intervals. Vacuum is approximately 0.9 KB.}
+\label{fig:maintenance}
+\end{figure}
+
+\subsection{Maintenance after append}
+The PostgreSQL 19 maintenance fixture loads 100,000 rows into approximately 3,031 pages, about 25 MB, and runs checkpoints between insertion, the first sequential read, VACUUM and FREEZE. The reported first read sets nearly all pages all-visible and generates 21--25 MB of WAL; FREEZE generates a further 21--25 MB. The report attributes the first-read behavior to opportunistic pruning and visibility-map publication in the PG19 heap scan path. Insertion generates 27.29 MB of WAL; subsequent ordinary VACUUM generates approximately 0.9 KB. Reported cumulative WAL including insertion and intervening checkpoints is about 70--76 MB, approximately 2.9 times the table footprint \cite{logambench}. This is not maintenance-only WAL, a direct host-write ratio, or a NAND measure. The source-level explanation and record breakdown should be independently verified with the exact build, WAL inspection, and trace data before publication as a definitive result.
+
+This observation motivates investigation of whether compatible maintenance work can be localized and coalesced under ordinary visibility horizons. COPY FREEZE is a useful positive control where legally applicable, not an option for arbitrary concurrent insertion. The deliberately checkpoint-separated fixture may amplify differences; production-paced maintenance and alternative checkpoint schedules are required to quantify generality.
+
+\section{Proposed lifetime-aware design}
+\subsection{A future-repeat-update oracle}
+For row $i$ at event $t$, let $U_i(t,t+T)$ count scheduled future updates over a declared horizon $T$; let $K$ be a repeat-update threshold. The oracle label is
+\begin{equation}
+ Y_i(t;T,K)=\mathbf{1}\{U_i(t,t+T)\ge K\}.
+\end{equation}
+We distinguish Oracle A (ideal initial placement), Oracle B (future activity at update-time allocation opportunities, starting from a common layout), and a randomized control with a comparable class-allocation budget. Oracle B is the primary comparator for the learned classifier. The label does not optimize device invalidation times or guarantee minimal host writes. Workload traces are generated in advance with stable logical identities, horizons, operation types, transaction groupings and payloads. Scheduled labels remain separate from committed outcomes; retries and aborts are reported. Multiple horizons and thresholds must be declared before outcome inspection.
+
+\subsection{Two-bit lineage confidence}
+The proposed classifier stores a saturating state $s\in\{0,1,2,3\}$ in two candidate unused bits of the tuple header on explicitly qualified PG19 builds. Inserted lineages start at zero; an update creates a new score
+\begin{equation}
+ s'=\min\{3,\max(0,s-\lfloor a/w\rfloor)+1\},
+\end{equation}
+where $a$ is validated XID age and $w>0$ the configured activity window. No-decay mode sets the decay term to zero. A threshold of two (supported thresholds two and three) determines hot preference. Frozen or special XID cases use a conservative policy. The clock observes cluster-level XID allocation, not wall time; batching, unrelated databases, old transaction IDs, and configuration changes distort interpretation. The scheme intentionally cannot distinguish frequent recurrences within one window, and its two bits encode confidence rather than a rate. It incurs no additional header bytes if the bits are qualified, but does create private format semantics. Explicit stamp clearing, WAL propagation, rewrite reset, conversion and version qualification are required. These are proposed mechanisms, not existing implementation features.
+
+\subsection{Class-aware allocation}
+The allocator preserves the stock same-page protocol, including rechecks after lock release. When an alternate target is needed, the prospective score supplies a preference. Preferred active pages, compatible reusable pages and bounded extension are attempted before ordinary fallback. Small class-specific batches (initially 32 pages, maximum 64) can coalesce only when adjacent. A single logical tail cannot grow two contiguous streams simultaneously; large extents are therefore an experimental alternative rather than a requirement. Class labels are advisory, unknown after eviction or restart, and never authorize destructive reuse. Per-class fillfactor is enforced through the allocation policy, not by mutating relation-wide options.
+
+A bounded shared directory is a later coordination mechanism. Candidate snapshots have stable identity tokens; validation under the heap buffer lock is nonblocking; no directory lock is held while waiting for heap buffers. Allocation coordination and page authority remain distinct. On exhaustion or loss of metadata, normal validated heap placement remains available. Real errors such as cancellation, corruption or disk failure are not suppressed. The intended F1 format is opt-in, preferably using a separate experimental TableAM, while F0 remains unchanged; final design and downgrade safety require qualification \cite{logamplan}.
+
+\section{Hypotheses and planned evaluation}
+\paragraph{H1 (placement potential).} At least one preregistered representative skewed workload exhibits a reproducible host-write reduction of 15\% or more under Oracle B compared with the best tuned, space-controlled heap baseline. A negative result stops this host-write research line unless another declared benefit is established.
+\paragraph{H2 (classification utility).} The two-bit classifier captures at least 80\% of substantial oracle benefit without violating resource and performance bounds. Define capture $C=(H_b-H_l)/(H_b-H_o)$ using host bytes per committed operation for baseline, learned and oracle treatments. This ratio is meaningful only when the oracle improvement is substantial and reproducible. No-decay and randomized controls isolate the contributions of history and intelligent classification.
+\paragraph{H3 (maintenance locality).} For stable append ranges and legal visibility horizons, a maintenance-locality policy reduces drained host traffic relative to normal scheduling without increasing residual maintenance debt or compromising anti-wraparound obligations. This is independent of H1 and H2.
+\paragraph{H4 (device placement).} With end-to-end placement support and independently measured media writes, lifetime hints reduce physical NAND bytes per operation versus the same database layout without hints. Unchanged host writes do not falsify H4; lower host writes alone do not establish it.
+
+\subsection{Experimental protocol}
+Treatments include heap FF100/90/75 and measured space-matched heap, stable LogAM default/tuned, one-class allocator, randomized placement, both oracle variants, no-decay and XID decay, and later directory/reuse and optional telemetry. Hot fillfactor is swept across 95/85/75/65/50, with cold initially 95. Workloads cover insertion, reads, uniform/skewed/moving updates, indexed and unindexed changes, variable-width and TOAST data, bulk operations, long snapshots, queue/TTL, transaction batching and independent XID consumption. Test both resident and storage-pressure configurations, multiple writer counts, and later representative OLTP workloads. Keep schema, logical workload, durability settings and initial logical state equivalent; Oracle A's deliberately different physical layout is explicitly labeled. Match actual space where possible.
+
+Randomize treatment order within hardware/session blocks, retain all raw runs, report variance and intervals across independent runs, and separate tuning from held-out confirmation. The Phase 0B three-run medians are pilot observations, not a sufficient sample for strong generalization. Determine confirmation repetitions by pilot variance and minimum detectable effect. Record exact PostgreSQL/extension commits, compiler options, OS/kernel/filesystem, drive firmware and capacity/occupancy, device conditioning, checkpoint and vacuum settings, transaction schedules and instrumentation overhead. Record actual host block counters without double-counting WAL. Use consistent foreground and drain boundaries and report residual dead tuples, dirty buffers and other debt. Run production-like autovacuum tests in addition to diagnostic disabled-autovacuum tests.
+
+Measure classifier precision/recall at decision points; placement matches, mismatches and unknowns; byte- and tuple-weighted purity; migration opportunities and subsequent same-page updates; distinct dirty working sets, WAL/FPI bytes, flushes, extension, latency, throughput and space. Observe each causal link separately. Correctness qualification includes differential logical tests, fault injection, physical and logical replication, PITR, conversion, structural verification, concurrency and metadata exhaustion. The provisional research targets are at most 5\% throughput regression for uniform/insert/read workloads, at most 10\% p99 regression, at most 10\% excess space over calibrated packing, and bounded moving-hotspot growth. All correctness failures block release.
+
+\section{Current stage and next steps}
+Phase 0B is reported complete as a harness milestone, not as completion of the full normative workload matrix; only seven workloads and three treatments have been reported. Phase 0A counter hardening is documented in 1.4; full independent release qualification requires confirming the exact artifact. Phase 1 will first evaluate the oracle with minimal class-aware allocation. A core-patched research instrument may establish the optimization's value; extension-local feasibility is an independent gate, requiring source provenance, private dependency inventory and ongoing maintenance cost. Only after positive evidence will the project qualify the persistent two-bit format (Phase 2), compare classifier policies (Phase 3), implement bounded coordination and placement (Phase 4), discover reusable ranges (Phase 5), and qualify the full mechanism (Phase 6). Maintenance implementation and FDP/device experiments are independent Phase 7 research; ZNS remains a separate architecture. No Phase 1 oracle result is yet supplied.
+
+\section{Threats to validity and reproducibility}
+Internal validity is threatened by background I/O, deferred maintenance, checkpoint timing, changing physical layout, workload retries, unequal operation counts, and instrumentation overhead. External validity is limited by preliminary small fixtures, single-device measurements and diagnostic settings. Construct validity is threatened by conflating recurrence, version lifetime, page invalidation and physical media activity; the four accounting ratios and separate oracle definitions address this distinction. A further threat is that a reference core patch may not be maintainable as an extension. The current paper has only internal summary reports rather than raw trials, so no confidence intervals or independently verified performance claims are made. We propose publishing exact code revisions, workload generators, per-run results, analysis scripts, device metadata and negative results in an archival artifact, with no destructive benchmarks against non-scratch databases. The supplied source reports are internal references and should be replaced by publicly accessible versioned artifacts when available.
+
+\section{Conclusion}
+The central research challenge is to reduce total storage work while preserving PostgreSQL's established correctness architecture. Preliminary evidence indicates that rearranging writes alone has not reduced host traffic on the tested ordinary NVMe device, that tuned heap is a strong comparator, and that maintenance can generate substantial additional WAL even for newly appended data. These observations justify, but do not prove, lifetime-aware placement and maintenance locality. An oracle-first programme allows a negative result to prevent unnecessary complexity, while a positive result establishes a disciplined basis for qualifying a lightweight classifier and device-aware integration. We treat the separation of database and NAND amplification as a prerequisite for credible claims about endurance.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
