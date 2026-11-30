@@ -3,7 +3,9 @@
 Status: placement AM (Phase 1), page-range recycling, and delta counters (Phase 2) are implemented
 and tested on PostgreSQL **17.5 and 19.0** (19.0 built with `--enable-cassert`) from one source file.
 Phase 3 is design only. PG 18: the suites pass on 18.7 (Linux x86-64, assert build), and the build still
-warns on 18.
+warns on 18. **Support focus: the current development line (the hot/cold lifetime-separation program)
+targets PG 19.x only; PG 17/18 are frozen at the 1.4 feature level and any backporting decision is deferred
+until after implementation and validation on 19.**
 
 Every number below was measured on one laptop SSD (macOS/APFS) unless it says otherwise; trust the ratios,
 not the megabytes. Where a number was measured against older code or a single run, it says so.
