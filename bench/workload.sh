@@ -86,9 +86,9 @@ for w in $WL; do
       { n++;
         lb += $5; arb += $6; wal += $7; wr += $8; wbb += $9; sec += $10;
         wal2 += $11; wr2 += $12; sec2 += $13; hot += $17; upd += $15; np += $18; ops += $4; }
-      END { if (n) printf "%-18s %-10s %10d %12d %12d %12d %12d %12d %10d %8.2f %10d\n",
-               w, t, lb/n/1024, wal/ops*n, wr/ops*n, sec/ops*n*512, wal2/n, sec2/n*512, arb/n,
-               (upd ? hot/upd : 0), np/ops*n; }'
+      END { if (n) printf "%-18s %-10s %10d %12d %12d %12d %12d %12d %10d %8.2f %10.2f\n",
+               w, t, lb/n/1024, wal/ops, wr/ops, sec/ops*512, wal2/n, sec2/n*512, arb/n,
+               (upd ? hot/upd : 0), np/ops; }'
   done
 done
 echo "# done"
