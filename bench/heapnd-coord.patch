@@ -1,0 +1,773 @@
+--- pg19-heapnd-p123/src/backend/access/heap/hio.c	2026-12-01 20:57:25.469246598 +0800
++++ pg19-heapnd-src/src/backend/access/heap/hio.c	2026-12-01 19:59:36.216154051 +0800
+@@ -18,6 +18,7 @@
+ #include "access/heapam.h"
+ #include "access/hio.h"
+ #include "access/htup_details.h"
++#include "access/heapnd_coord.h"
+ #include "access/heapnd_stamp.h"
+ #include "access/visibilitymap.h"
+ #include "storage/bufmgr.h"
+@@ -940,14 +941,23 @@
+  * acceptance test (len <= PageGetHeapFreeSpace), so placement quality can
+  * degrade, never correctness.
+  *
+- * Batch tracking is backend-local and volatile.  A stale curblk beyond the
+- * current relation size (TRUNCATE) is reset conservatively.
++ * Phase 4A coordination: batch extensions claim a lane in the shared fixed
++ * pool (heapnd_coord.c) so that concurrent backends never extend the same
++ * range twice and instance-wide reserved pages stay within the budget.
++ * When coordination is unavailable or exhausted, the backend extends an
++ * untracked batch exactly as the pre-4A prototype did (bounded fallback,
++ * plan-04 section 6.6).  The backend-local state below caches THIS
++ * backend's own reservations; because a lane is exclusive to its owner for
++ * the reservation's lifetime, the cached rsvid needs no per-insert
++ * validation.  Recycling a state slot with an active reservation releases
++ * the lane (no lane leak through cache eviction).
+  * -------------------------------------------------------------------------
+  */
+ typedef struct HeapndRelState
+ {
+ 	RelFileLocator rel;
+ 	bool		used;
++	uint64		rsvid[2];		/* my reservation serial per class, 0 = none */
+ 	BlockNumber curblk[2];		/* current target page per class */
+ 	BlockNumber batchend[2];	/* last page of the current batch */
+ } HeapndRelState;
+@@ -970,6 +980,15 @@
+ 	}
+ 	heapnd_rel_next = (heapnd_rel_next + 1) % HEAPND_NUM_RELS;
+ 	s = &heapnd_rel_states[heapnd_rel_next];
++	/* release lanes held by the state slot we are about to recycle */
++	for (i = 0; i < 2; i++)
++	{
++		if (s->rsvid[i] != 0)
++		{
++			heapnd_coord_release(s->rel, i, s->rsvid[i]);
++			s->rsvid[i] = 0;
++		}
++	}
+ 	s->rel = relation->rd_locator;
+ 	s->used = true;
+ 	s->curblk[0] = s->curblk[1] = InvalidBlockNumber;
+@@ -1158,8 +1177,42 @@
+ 	}
+ 
+ 	/* Have to extend the relation: a new batch for this class */
+-	buffer = RelationAddBlocks(relation, NULL, num_pages, true,
+-							   &unlockedTargetBuffer);
++	if (state->rsvid[oclass] != 0)
++	{
++		/* the exhausted batch was tracked: release the lane first */
++		heapnd_coord_release(state->rel, oclass, state->rsvid[oclass]);
++		state->rsvid[oclass] = 0;
++	}
++
++	if (heapnd_coord_claim(state->rel, oclass, num_pages,
++						   &state->rsvid[oclass]))
++	{
++		/*
++		 * Tracked batch: the lane is CLAIMING while we extend (outside the
++		 * directory lock, per the concurrency contract); on failure the
++		 * claim is refunded before the error propagates.
++		 */
++		PG_TRY();
++		{
++			buffer = RelationAddBlocks(relation, NULL, num_pages, true,
++									   &unlockedTargetBuffer);
++		}
++		PG_CATCH();
++		{
++			heapnd_coord_unclaim(state->rel, oclass, state->rsvid[oclass]);
++			state->rsvid[oclass] = 0;
++			PG_RE_THROW();
++		}
++		PG_END_TRY();
++		heapnd_coord_publish(state->rel, oclass, state->rsvid[oclass],
++							 BufferGetBlockNumber(buffer));
++	}
++	else
++	{
++		/* bounded fallback: untracked batch, as the pre-4A prototype */
++		buffer = RelationAddBlocks(relation, NULL, num_pages, true,
++								   &unlockedTargetBuffer);
++	}
+ 
+ 	targetBlock = BufferGetBlockNumber(buffer);
+ 	page = BufferGetPage(buffer);
+--- pg19-heapnd-p123/src/backend/access/heap/heapnd_coord.c	1970-01-01 08:00:00.000000000 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapnd_coord.c	2026-12-01 20:07:06.442404812 +0800
+@@ -0,0 +1,469 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapnd_coord.c
++ *	  Shared-memory batch-reservation coordination (HeapND research
++ *	  prototype, plan-04 section 6, Phase 4A).
++ *
++ * See heapnd_coord.h for the identity, cleanup and concurrency contracts.
++ * This module only manages advisory lane state; it never touches buffer
++ * content locks, never extends the relation itself, and never runs inside
++ * a PostgreSQL critical section.
++ *
++ * src/backend/access/heap/heapnd_coord.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "access/heapnd_coord.h"
++#include "miscadmin.h"
++#include "storage/ipc.h"
++#include "storage/procnumber.h"
++#include "utils/guc.h"
++
++bool		heapnd_coord = true;
++int			heapnd_coord_lanes = 4;
++int			heapnd_coord_max_relations = 256;
++int			heapnd_max_reserved_pages = 8192;
++bool		heapnd_coord_trace = false;
++
++static HeapndCoordHeader *heapnd_hdr = NULL;
++static HTAB *heapnd_rels = NULL;
++static bool heapnd_exit_registered = false;
++
++/* forward declarations */
++static void heapnd_shmem_request(void *arg);
++static void heapnd_shmem_init(void *arg);
++static void heapnd_exit_cb(int code, Datum arg);
++static HeapndRelEntry *heapnd_entry_lookup(RelFileLocator locator,
++										   bool create, bool *evicted);
++
++const ShmemCallbacks HeapndShmemCallbacks = {
++	.request_fn = heapnd_shmem_request,
++	.init_fn = heapnd_shmem_init,
++};
++
++static void
++heapnd_trace(const char *event, RelFileLocator locator, int oclass,
++			 const char *detail)
++{
++	if (heapnd_coord_trace)
++		ereport(LOG,
++				(errmsg("heapnd coord: %s rel %u/%u/%u class %d %s",
++						event, locator.spcOid, locator.dbOid,
++						locator.relNumber, oclass, detail)));
++}
++
++/*
++ * Register the fixed-size pool.  Entry sizing is bounded by the GUCs at
++ * postmaster start (PGC_POSTMASTER), which is why the pool can be plain
++ * fixed memory: an entry never grows for the segment's lifetime.
++ */
++static void
++heapnd_shmem_request(void *arg)
++{
++	ShmemRequestStruct(.name = "heapnd coord header",
++					   .size = CACHELINEALIGN(sizeof(HeapndCoordHeader)),
++					   .ptr = (void **) &heapnd_hdr);
++
++	ShmemRequestHash(.name = "heapnd coord rels",
++					 .nelems = heapnd_coord_max_relations,
++					 .ptr = &heapnd_rels,
++					 .hash_info.keysize = sizeof(RelFileLocator),
++					 .hash_info.entrysize = sizeof(HeapndRelEntry),
++					 .hash_flags = HASH_ELEM | HASH_BLOBS | HASH_FIXED_SIZE);
++}
++
++static void
++heapnd_shmem_init(void *arg)
++{
++	LWLockInitialize(&heapnd_hdr->lock,
++					 LWLockNewTrancheId("heapnd coord"));
++	heapnd_hdr->rsvid_seq = 1;
++	heapnd_hdr->epoch_seq = 1;
++	heapnd_hdr->budget_used = 0;
++	heapnd_hdr->ctr_rel_miss = 0;
++	heapnd_hdr->ctr_lane_miss = 0;
++	heapnd_hdr->ctr_budget_miss = 0;
++	heapnd_hdr->ctr_evict = 0;
++}
++
++/*
++ * hash-search wrapper: optionally create the entry, evicting one inactive
++ * entry (all lanes FREE) when the fixed pool is exhausted.  Caller holds the
++ * directory lock.  *evicted (when given) records that an eviction happened.
++ */
++static HeapndRelEntry *
++heapnd_entry_lookup(RelFileLocator locator, bool create, bool *evicted)
++{
++	HeapndRelEntry *entry;
++	bool		found;
++
++	entry = hash_search(heapnd_rels, &locator,
++						create ? HASH_ENTER_NULL : HASH_FIND, &found);
++	if (!create)
++		return entry;
++	if (entry)
++	{
++		if (!found)
++		{
++			/* fresh entry: make lane state explicit (freelist reuse) */
++			int			c;
++			int			l;
++
++			entry->epoch = ++heapnd_hdr->epoch_seq;
++			for (c = 0; c < 2; c++)
++				for (l = 0; l < HEAPND_COORD_MAX_LANES; l++)
++				{
++					HeapndLane *lane = &entry->lanes[c][l];
++
++					lane->state = HEAPND_LANE_FREE;
++					lane->procslot = -1;
++					lane->rsvid = 0;
++					lane->first = InvalidBlockNumber;
++					lane->npages = 0;
++				}
++		}
++		return entry;
++	}
++
++	/* pool exhausted: evict one entry with no outstanding reservations */
++	{
++		HASH_SEQ_STATUS seq;
++		HeapndRelEntry *cand;
++
++		hash_seq_init(&seq, heapnd_rels);
++		while ((cand = hash_seq_search(&seq)) != NULL)
++		{
++			bool		inactive = true;
++			int			c;
++			int			l;
++
++			for (c = 0; c < 2 && inactive; c++)
++				for (l = 0; l < heapnd_coord_lanes; l++)
++					if (cand->lanes[c][l].state != HEAPND_LANE_FREE)
++						inactive = false;
++			if (!inactive)
++				continue;
++
++			hash_seq_term(&seq);
++			hash_search(heapnd_rels, &cand->locator, HASH_REMOVE, NULL);
++			heapnd_hdr->ctr_evict++;
++			if (evicted)
++				*evicted = true;
++			entry = hash_search(heapnd_rels, &locator,
++								HASH_ENTER_NULL, NULL);
++			return entry;
++		}
++	}
++
++	heapnd_hdr->ctr_rel_miss++;
++	return NULL;
++}
++
++/*
++ * heapnd_coord_claim
++ *
++ * Claim a free lane for (locator, oclass), charging npages against the
++ * instance-wide reservation budget.  The lane is left in CLAIMING state
++ * with no published range; the caller extends the relation outside the
++ * directory lock and then calls heapnd_coord_publish() (or
++ * heapnd_coord_unclaim() on failure).
++ */
++bool
++heapnd_coord_claim(RelFileLocator locator, int oclass, BlockNumber npages,
++				   uint64 *rsvid)
++{
++	HeapndRelEntry *entry;
++	HeapndLane *lane = NULL;
++	int			l;
++	bool		evicted = false;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return false;
++
++	if (oclass != 1)
++		oclass = 0;
++
++	if (!heapnd_exit_registered)
++	{
++		on_shmem_exit(heapnd_exit_cb, (Datum) 0);
++		heapnd_exit_registered = true;
++	}
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++
++	entry = heapnd_entry_lookup(locator, true, &evicted);
++	if (!entry)
++	{
++		LWLockRelease(&heapnd_hdr->lock);
++		heapnd_trace("miss", locator, oclass, "no relation entry");
++		return false;
++	}
++
++	for (l = 0; l < heapnd_coord_lanes; l++)
++	{
++		if (entry->lanes[oclass][l].state == HEAPND_LANE_FREE)
++		{
++			lane = &entry->lanes[oclass][l];
++			break;
++		}
++	}
++	if (!lane)
++	{
++		heapnd_hdr->ctr_lane_miss++;
++		LWLockRelease(&heapnd_hdr->lock);
++		heapnd_trace("miss", locator, oclass, "no free lane");
++		return false;
++	}
++
++	if (heapnd_hdr->budget_used + npages > (uint64) heapnd_max_reserved_pages)
++	{
++		heapnd_hdr->ctr_budget_miss++;
++		LWLockRelease(&heapnd_hdr->lock);
++		heapnd_trace("miss", locator, oclass, "reservation budget exhausted");
++		return false;
++	}
++
++	lane->state = HEAPND_LANE_CLAIMING;
++	lane->procslot = MyProcNumber;
++	lane->rsvid = heapnd_hdr->rsvid_seq++;
++	lane->first = InvalidBlockNumber;
++	lane->npages = npages;
++	pg_atomic_write_u64(&lane->token,
++						pg_atomic_read_u64(&lane->token) + 1);
++	heapnd_hdr->budget_used += npages;
++
++	*rsvid = lane->rsvid;
++
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "claim rsvid=%llu lane=%d npages=%u",
++				 (unsigned long long) *rsvid, l, npages);
++		heapnd_trace("reserve", locator, oclass, detail);
++	}
++	return true;
++}
++
++/*
++ * heapnd_coord_publish
++ *
++ * Publish the extended range for a claimed lane: CLAIMING -> HELD.
++ * Called after the (successful) relation extension, outside the directory
++ * lock's critical span.
++ */
++void
++heapnd_coord_publish(RelFileLocator locator, int oclass, uint64 rsvid,
++					 BlockNumber first)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		found = false;
++
++	if (oclass != 1)
++		oclass = 0;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == HEAPND_LANE_CLAIMING && lane->rsvid == rsvid &&
++				lane->procslot == MyProcNumber)
++			{
++				lane->first = first;
++				lane->state = HEAPND_LANE_HELD;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				found = true;
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "publish rsvid=%llu first=%u%s",
++				 (unsigned long long) rsvid, first, found ? "" : " (LOST)");
++		heapnd_trace("reserve", locator, oclass, detail);
++	}
++	if (!found)
++		heapnd_trace("lost", locator, oclass,
++					 "claimed lane vanished before publish");
++}
++
++/* shared helper: drop a lane owned by this backend; refunds the budget */
++static bool
++heapnd_lane_drop(RelFileLocator locator, int oclass, uint64 rsvid,
++				 uint8 expected_state, const char *event)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		found = false;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == expected_state && lane->rsvid == rsvid &&
++				lane->procslot == MyProcNumber)
++			{
++				heapnd_hdr->budget_used -= lane->npages;
++				lane->state = HEAPND_LANE_FREE;
++				lane->procslot = -1;
++				lane->rsvid = 0;
++				lane->first = InvalidBlockNumber;
++				lane->npages = 0;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				found = true;
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "rsvid=%llu%s",
++				 (unsigned long long) rsvid, found ? "" : " (LOST)");
++		heapnd_trace(event, locator, oclass, detail);
++	}
++	return found;
++}
++
++/*
++ * heapnd_coord_unclaim: the relation extension failed; drop the CLAIMING
++ * lane and refund the budget charge.
++ */
++void
++heapnd_coord_unclaim(RelFileLocator locator, int oclass, uint64 rsvid)
++{
++	if (oclass != 1)
++		oclass = 0;
++	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_CLAIMING, "unclaim");
++}
++
++/*
++ * heapnd_coord_release: batch exhausted or the owner's backend-local cache
++ * slot is being recycled; free the HELD lane and refund the budget charge.
++ */
++void
++heapnd_coord_release(RelFileLocator locator, int oclass, uint64 rsvid)
++{
++	if (oclass != 1)
++		oclass = 0;
++	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_HELD, "release");
++}
++
++/*
++ * heapnd_coord_validate
++ *
++ * Non-owner-facing read: confirm that the reservation identified by
++ * (locator, oclass, rsvid) is still published and report its publication
++ * token.  Bounded and advisory by design (plan-04 F07).
++ */
++bool
++heapnd_coord_validate(RelFileLocator locator, int oclass, uint64 rsvid,
++					  uint64 token)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		valid = false;
++
++	if (oclass != 1)
++		oclass = 0;
++	if (!heapnd_coord || !heapnd_hdr)
++		return false;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_SHARED);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == HEAPND_LANE_HELD && lane->rsvid == rsvid &&
++				pg_atomic_read_u64(&lane->token) == token)
++			{
++				valid = true;
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++	return valid;
++}
++
++/*
++ * heapnd_exit_cb
++ *
++ * Owner cleanup (plan-04 F05): release every lane owned by this backend's
++ * PGPROC slot.  Runs on normal exit, ERROR-induced abort, cancel and
++ * disconnect - anywhere on_shmem_exit callbacks run.  Scans the whole
++ * fixed pool; cost is a bounded O(relations * 2 * lanes) walk at backend
++ * exit, never on the tuple hot path.
++ */
++static void
++heapnd_exit_cb(int code, Datum arg)
++{
++	HASH_SEQ_STATUS seq;
++	HeapndRelEntry *entry;
++	int			nreleased = 0;
++
++	if (!heapnd_hdr)
++		return;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	hash_seq_init(&seq, heapnd_rels);
++	while ((entry = hash_seq_search(&seq)) != NULL)
++	{
++		int			c;
++		int			l;
++
++		for (c = 0; c < 2; c++)
++		{
++			for (l = 0; l < heapnd_coord_lanes; l++)
++			{
++				HeapndLane *lane = &entry->lanes[c][l];
++
++				if (lane->state != HEAPND_LANE_FREE &&
++					lane->procslot == MyProcNumber)
++				{
++					heapnd_hdr->budget_used -= lane->npages;
++					lane->state = HEAPND_LANE_FREE;
++					lane->procslot = -1;
++					lane->rsvid = 0;
++					lane->first = InvalidBlockNumber;
++					lane->npages = 0;
++					pg_atomic_write_u64(&lane->token,
++										pg_atomic_read_u64(&lane->token) + 1);
++					nreleased++;
++				}
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace && nreleased > 0)
++		ereport(LOG,
++				(errmsg("heapnd coord: exit cleanup released %d lane(s) for procslot %d",
++						nreleased, MyProcNumber)));
++}
+--- pg19-heapnd-p123/src/backend/access/heap/Makefile	2026-11-17 04:02:58.000000000 +0800
++++ pg19-heapnd-src/src/backend/access/heap/Makefile	2026-12-01 20:00:06.519657730 +0800
+@@ -18,6 +18,7 @@
+ 	heapam_indexscan.o \
+ 	heapam_visibility.o \
+ 	heapam_xlog.o \
++	heapnd_coord.o \
+ 	heaptoast.o \
+ 	hio.o \
+ 	pruneheap.o \
+--- pg19-heapnd-p123/src/include/access/heapnd_coord.h	1970-01-01 08:00:00.000000000 +0800
++++ pg19-heapnd-src/src/include/access/heapnd_coord.h	2026-12-01 20:02:02.083553722 +0800
+@@ -0,0 +1,115 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapnd_coord.h
++ *	  Shared-memory batch-reservation coordination (HeapND research
++ *	  prototype, plan-04 section 6, Phase 4A).
++ *
++ * Fixed, bounded pool of per-relation reservation state allocated at
++ * postmaster start via the builtin ShmemCallbacks mechanism (no preload
++ * required).  Coordination is advisory: reservations only steer which
++ * pages a backend targets for a lifetime class; every destination is
++ * still validated by the normal heap acceptance test, so placement
++ * quality can degrade, never correctness.
++ *
++ * Identities (plan-04 F06):
++ *   - relation generation  = RelFileLocator (a TRUNCATE/rewrite creates a
++ *     new relfilenode, so stale entries can never match a live Relation;
++ *     worst case is advisory contamination, never unsafe page use)
++ *   - batch reservation ID = 64-bit serial, never reused for the
++ *     segment's lifetime
++ *   - logical range        = the [first, first+npages) block run itself
++ *
++ * Owner cleanup (plan-04 F05): owners are PGPROC slot numbers
++ * (MyProcNumber), never OS PIDs; a slot is only reused after the previous
++ * owner's on_shmem_exit cleanup has run, which releases its lanes.  ERROR
++ * and subtransaction abort do NOT release a lane: reservations are
++ * backend-local placement state, not transaction-owned changes, and the
++ * backend keeps using its batch in subsequent statements.  SIGKILL cannot
++ * run the callback; a kill -9 leak is bounded by the lane count and stays
++ * correct because batch pages are recorded in the FSM at reservation time
++ * (physical space rediscovery is Phase 5).
++ *
++ * Concurrency contract (plan-04 section 6.2): the directory lock is only
++ * ever held for short in-memory operations - never while extending the
++ * relation or waiting for a heap buffer, and never during candidate use.
++ * A lane is exclusive to its owner for the reservation's lifetime, so the
++ * owner re-uses its cached reservation without per-insert lock traffic;
++ * the publication token exists for non-owner readers (Phase 5) and the
++ * test suite.
++ *
++ * src/include/access/heapnd_coord.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef HEAPND_COORD_H
++#define HEAPND_COORD_H
++
++#include "port/atomics.h"
++#include "storage/block.h"
++#include "storage/lwlock.h"
++#include "storage/relfilelocator.h"
++#include "storage/shmem.h"
++
++/* bounds (lane count is a GUC up to this hard maximum) */
++#define HEAPND_COORD_MAX_LANES	8
++
++/* lane states (every transition bumps the lane's publication token) */
++#define HEAPND_LANE_FREE		0	/* available for reservation */
++#define HEAPND_LANE_CLAIMING	1	/* claimed, relation extension in flight */
++#define HEAPND_LANE_HELD		2	/* published batch range */
++
++typedef struct HeapndLane
++{
++	pg_atomic_uint64 token;		/* publication token (plan-04 F07) */
++	uint64		rsvid;			/* reservation serial */
++	int			procslot;		/* owner (MyProcNumber), -1 when free */
++	BlockNumber first;			/* published range start (when HELD) */
++	BlockNumber npages;			/* intended/published range length */
++	uint8		state;
++	uint8		pad;
++} HeapndLane;
++
++typedef struct HeapndRelEntry
++{
++	RelFileLocator locator;		/* hash key = generation identity */
++	uint64		epoch;			/* create/evict epoch (ABA guard) */
++	HeapndLane	lanes[2][HEAPND_COORD_MAX_LANES];
++} HeapndRelEntry;
++
++typedef struct HeapndCoordHeader
++{
++	LWLock		lock;			/* directory lock: short in-memory ops only */
++	uint64		rsvid_seq;		/* next reservation serial (under lock) */
++	uint64		epoch_seq;		/* next entry epoch (under lock) */
++	uint64		budget_used;	/* reserved pages, instance-wide (under lock) */
++	uint64		ctr_rel_miss;	/* relation-entry exhaustion events */
++	uint64		ctr_lane_miss;	/* no free lane events */
++	uint64		ctr_budget_miss;	/* reservation-budget exhaustion events */
++	uint64		ctr_evict;		/* inactive-entry evictions */
++} HeapndCoordHeader;
++
++extern const ShmemCallbacks HeapndShmemCallbacks;
++
++extern bool heapnd_coord;
++extern int	heapnd_coord_lanes;
++extern int	heapnd_coord_max_relations;
++extern int	heapnd_max_reserved_pages;
++extern bool heapnd_coord_trace;
++
++/* claim a free lane for (locator, oclass); false -> caller falls back */
++extern bool heapnd_coord_claim(RelFileLocator locator, int oclass,
++							   BlockNumber npages, uint64 *rsvid);
++/* publish the extended range: CLAIMING -> HELD */
++extern void heapnd_coord_publish(RelFileLocator locator, int oclass,
++								 uint64 rsvid, BlockNumber first);
++/* undo a claim (extension failed); refunds the budget charge */
++extern void heapnd_coord_unclaim(RelFileLocator locator, int oclass,
++								 uint64 rsvid);
++/* release a held lane (batch exhausted or owner cache evicted) */
++extern void heapnd_coord_release(RelFileLocator locator, int oclass,
++								 uint64 rsvid);
++/* validate that a reservation snapshot is still published (tests/Phase 5) */
++extern bool heapnd_coord_validate(RelFileLocator locator, int oclass,
++								  uint64 rsvid, uint64 token);
++
++#endif							/* HEAPND_COORD_H */
+--- pg19-heapnd-p123/src/include/storage/subsystemlist.h	2026-11-17 04:02:58.000000000 +0800
++++ pg19-heapnd-src/src/include/storage/subsystemlist.h	2026-12-01 20:00:06.496657349 +0800
+@@ -87,3 +87,6 @@
+ 
+ /* AIO subsystem. This delegates to the method-specific callbacks */
+ PG_SHMEM_SUBSYSTEM(AioShmemCallbacks)
++
++/* HeapND research prototype coordination pool */
++PG_SHMEM_SUBSYSTEM(HeapndShmemCallbacks)
+--- pg19-heapnd-p123/src/backend/utils/misc/guc_parameters.dat	2026-12-01 20:57:25.469816762 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_parameters.dat	2026-12-01 20:01:22.684911449 +0800
+@@ -1256,6 +1256,34 @@
+   max => '100',
+ },
+ 
++{ name => 'heapnd.coord', type => 'bool', context => 'PGC_POSTMASTER', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Enable shared-memory batch-reservation coordination (restart required).',
++  variable => 'heapnd_coord',
++  boot_val => 'true',
++},
++
++{ name => 'heapnd.coord_lanes', type => 'int', context => 'PGC_POSTMASTER', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Reservation lanes per lifetime class per relation (restart required).',
++  variable => 'heapnd_coord_lanes',
++  boot_val => '4',
++  min => '1',
++  max => '8',
++},
++
++{ name => 'heapnd.coord_max_relations', type => 'int', context => 'PGC_POSTMASTER', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Maximum relation entries in the coordination pool (restart required).',
++  variable => 'heapnd_coord_max_relations',
++  boot_val => '256',
++  min => '8',
++  max => '4096',
++},
++
++{ name => 'heapnd.coord_trace', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Emit structured coordination trace lines to the postmaster log.',
++  variable => 'heapnd_coord_trace',
++  boot_val => 'false',
++},
++
+ { name => 'heapnd.decay_mode', type => 'enum', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Lineage-stamp decay mode: none or xid-age based.',
+   variable => 'heapnd_decay_mode',
+@@ -1300,6 +1328,14 @@
+   min => '0',
+   max => '2147483647',
+ },
++
++{ name => 'heapnd.max_reserved_pages', type => 'int', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Instance-wide budget of reserved batch pages (HeapND coordination).',
++  variable => 'heapnd_max_reserved_pages',
++  boot_val => '8192',
++  min => '0',
++  max => '2147483647',
++},
+ 
+ { name => 'heapnd.random_rows', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Randomized-control population size: hot iff hash(id) mod this < heapnd.hot_threshold.',
+--- pg19-heapnd-p123/src/backend/utils/misc/guc_tables.c	2026-12-01 20:57:25.470217457 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_tables.c	2026-12-01 20:01:22.682911416 +0800
+@@ -124,6 +124,12 @@
+ extern const struct config_enum_entry heapnd_stamp_mode_options[];
+ extern const struct config_enum_entry heapnd_decay_mode_options[];
+ extern const struct config_enum_entry heapnd_classifier_options[];
++/* coordination prototype variables (defined in heapnd_coord.c) */
++extern bool heapnd_coord;
++extern int heapnd_coord_lanes;
++extern int heapnd_coord_max_relations;
++extern int heapnd_max_reserved_pages;
++extern bool heapnd_coord_trace;
+ 
+ #ifdef TRACE_SYNCSCAN
+ #include "access/syncscan.h"
