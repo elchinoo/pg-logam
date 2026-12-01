@@ -39,7 +39,7 @@ BEGIN
         END LOOP;
     ELSIF kind = '"'"'ins'"'"' THEN
         FOR i IN 1..ops LOOP
-            INSERT INTO wt VALUES (1000000 + i, repeat('"'"'z'"'"', 200)::bytea);
+            INSERT INTO wt VALUES (nextval('"'"'iseq'"'"'), repeat('"'"'z'"'"', 200)::bytea);
         END LOOP;
     ELSE
         FOR i IN 1..ops LOOP
@@ -71,6 +71,7 @@ run_one() { # build-tag bindir extra-gucs outfile
   "$BIN/pg_ctl" -D "$D/pgdata" -l "$D/postmaster.log" -o "-p $5 -k /tmp -c listen_addresses='' -c autovacuum=off -c shared_buffers=128MB -c fsync=on -c bgwriter_lru_maxpages=0 $GUC" -w -t 60 start >/dev/null 2>&1 || { echo "start failed for $tag"; exit 2; }
   PSQL="$BIN/psql -h /tmp -p $5 -U postgres -d postgres -At -q"
   $PSQL -c "CREATE TABLE wt (id bigint PRIMARY KEY, payload bytea)" >/dev/null
+  $PSQL -c "CREATE SEQUENCE iseq START 2000000" >/dev/null
   $PSQL -c "INSERT INTO wt SELECT g, repeat('x',200)::bytea FROM generate_series(1,$ROWS) g" >/dev/null
   $PSQL -c "CHECKPOINT" >/dev/null
   $PSQL -c "$SQL_FN" >/dev/null 2>&1
