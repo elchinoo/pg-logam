@@ -1,0 +1,298 @@
+--- pg19-heapnd-p1234567/src/include/access/heapnd_coord.h	2026-12-02 02:10:37.574354492 +0800
++++ pg19-heapnd-src/src/include/access/heapnd_coord.h	2026-12-02 01:44:50.280618237 +0800
+@@ -56,6 +56,14 @@
+ /* bounds (lane count is a GUC up to this hard maximum) */
+ #define HEAPND_COORD_MAX_LANES	8
+ 
++/*
++ * allocation classes: 0 = cold, 1 = hot, 2..HEAPND_NUM_CLASSES-1 = expiry
++ * buckets (TTL prototype, Phase 7.2).  The hot/cold machinery uses only
++ * classes 0/1; expiry buckets share the cold fillfactor and otherwise follow
++ * identical lane semantics.
++ */
++#define HEAPND_NUM_CLASSES		6
++
+ /* lane states (every transition bumps the lane's publication token) */
+ #define HEAPND_LANE_FREE		0	/* available for reservation */
+ #define HEAPND_LANE_CLAIMING	1	/* claimed, relation extension in flight */
+@@ -80,7 +88,7 @@
+ {
+ 	RelFileLocator locator;		/* hash key = generation identity */
+ 	uint64		epoch;			/* create/evict epoch (ABA guard) */
+-	HeapndLane	lanes[2][HEAPND_COORD_MAX_LANES];
++	HeapndLane	lanes[HEAPND_NUM_CLASSES][HEAPND_COORD_MAX_LANES];
+ } HeapndRelEntry;
+ 
+ typedef struct HeapndCoordHeader
+--- pg19-heapnd-p1234567/src/include/access/hio.h	2026-12-02 02:10:37.566140875 +0800
++++ pg19-heapnd-src/src/include/access/hio.h	2026-12-02 01:46:12.651214754 +0800
+@@ -71,6 +71,7 @@
+ extern int heapnd_hot_fillfactor;
+ extern int heapnd_cold_fillfactor;
+ extern int heapnd_batch_pages;
++extern int heapnd_ttl_buckets;
+ extern int	heapnd_stamp_mode;
+ extern int	heapnd_stamp_hot_threshold;
+ extern int	heapnd_decay_mode;
+--- pg19-heapnd-p1234567/src/backend/access/heap/heapnd_coord.c	2026-12-02 02:10:37.574157323 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapnd_coord.c	2026-12-02 02:01:13.450041069 +0800
+@@ -112,7 +112,7 @@
+ 			int			l;
+ 
+ 			entry->epoch = ++heapnd_hdr->epoch_seq;
+-			for (c = 0; c < 2; c++)
++			for (c = 0; c < HEAPND_NUM_CLASSES; c++)
+ 				for (l = 0; l < HEAPND_COORD_MAX_LANES; l++)
+ 				{
+ 					HeapndLane *lane = &entry->lanes[c][l];
+@@ -139,7 +139,7 @@
+ 			int			c;
+ 			int			l;
+ 
+-			for (c = 0; c < 2 && inactive; c++)
++			for (c = 0; c < HEAPND_NUM_CLASSES && inactive; c++)
+ 				for (l = 0; l < heapnd_coord_lanes; l++)
+ 					if (cand->lanes[c][l].state != HEAPND_LANE_FREE)
+ 						inactive = false;
+@@ -182,7 +182,7 @@
+ 	if (!heapnd_coord || !heapnd_hdr)
+ 		return false;
+ 
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 
+ 	if (!heapnd_exit_registered)
+@@ -264,7 +264,7 @@
+ 	int			l;
+ 	bool		found = false;
+ 
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 
+ 	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
+@@ -355,7 +355,7 @@
+ void
+ heapnd_coord_unclaim(RelFileLocator locator, int oclass, uint64 rsvid)
+ {
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_CLAIMING, "unclaim");
+ }
+@@ -429,7 +429,7 @@
+ 	int			l;
+ 	bool		found = false;
+ 
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 
+ 	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
+@@ -487,7 +487,7 @@
+ 	if (!heapnd_coord || !heapnd_hdr)
+ 		return false;
+ 
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 
+ 	if (!heapnd_exit_registered)
+@@ -549,7 +549,7 @@
+ void
+ heapnd_coord_drop(RelFileLocator locator, int oclass, uint64 rsvid)
+ {
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_HELD, "drop");
+ }
+@@ -569,7 +569,7 @@
+ 	int			l;
+ 	bool		valid = false;
+ 
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 	if (!heapnd_coord || !heapnd_hdr)
+ 		return false;
+@@ -603,8 +603,8 @@
+  * batches, plan-04 section 6.5); CLAIMING lanes are freed (their extended
+  * pages stay FSM-visible).  Runs on normal exit, ERROR-induced abort,
+  * cancel and disconnect - anywhere on_shmem_exit callbacks run.  Cost is
+- * a bounded O(relations * 2 * lanes) walk at backend exit, never on the
+- * tuple hot path.
++ * a bounded O(relations * classes * lanes) walk at backend exit, never on
++ * the tuple hot path.
+  */
+ static void
+ heapnd_exit_cb(int code, Datum arg)
+@@ -622,9 +622,9 @@
+ 	{
+ 		int			c;
+ 		int			l;
+-		bool		inactive_transition[2] = {false, false};
++		bool		inactive_transition[HEAPND_NUM_CLASSES] = {false};
+ 
+-		for (c = 0; c < 2; c++)
++		for (c = 0; c < HEAPND_NUM_CLASSES; c++)
+ 		{
+ 			for (l = 0; l < heapnd_coord_lanes; l++)
+ 			{
+@@ -654,7 +654,7 @@
+ 			}
+ 		}
+ 		/* merge adjacent abandoned candidates of each class (plan-04 F06) */
+-		for (c = 0; c < 2; c++)
++		for (c = 0; c < HEAPND_NUM_CLASSES; c++)
+ 			if (inactive_transition[c])
+ 				heapnd_range_coalesce(entry, c);
+ 	}
+--- pg19-heapnd-p1234567/src/backend/access/heap/hio.c	2026-12-02 02:10:37.573857653 +0800
++++ pg19-heapnd-src/src/backend/access/heap/hio.c	2026-12-02 01:45:08.701979020 +0800
+@@ -36,6 +36,7 @@
+ int			heapnd_cold_fillfactor = 100;
+ int			heapnd_batch_pages = 32;
+ int			heapnd_stamp_mode = HEAPND_STAMP_MODE_OFF;
++int			heapnd_ttl_buckets = 0;
+ int			heapnd_stamp_hot_threshold = 2;
+ int			heapnd_decay_mode = HEAPND_DECAY_XID;
+ int			heapnd_decay_window = 100000;
+@@ -957,9 +958,9 @@
+ {
+ 	RelFileLocator rel;
+ 	bool		used;
+-	uint64		rsvid[2];		/* my reservation serial per class, 0 = none */
+-	BlockNumber curblk[2];		/* current target page per class */
+-	BlockNumber batchend[2];	/* last page of the current batch */
++	uint64		rsvid[HEAPND_NUM_CLASSES];	/* my reservation serial per class, 0 = none */
++	BlockNumber curblk[HEAPND_NUM_CLASSES];		/* current target page per class */
++	BlockNumber batchend[HEAPND_NUM_CLASSES];	/* last page of the current batch */
+ } HeapndRelState;
+ 
+ #define HEAPND_NUM_RELS 8
+@@ -985,7 +986,7 @@
+ 	 * the owner's partial batch becomes a reusable candidate for other
+ 	 * backends (rediscovery, plan-04 section 6.5) instead of leaking.
+ 	 */
+-	for (i = 0; i < 2; i++)
++	for (i = 0; i < HEAPND_NUM_CLASSES; i++)
+ 	{
+ 		if (s->rsvid[i] != 0)
+ 		{
+@@ -995,8 +996,11 @@
+ 	}
+ 	s->rel = relation->rd_locator;
+ 	s->used = true;
+-	s->curblk[0] = s->curblk[1] = InvalidBlockNumber;
+-	s->batchend[0] = s->batchend[1] = InvalidBlockNumber;
++	for (i = 0; i < HEAPND_NUM_CLASSES; i++)
++	{
++		s->curblk[i] = InvalidBlockNumber;
++		s->batchend[i] = InvalidBlockNumber;
++	}
+ 	return s;
+ }
+ 
+@@ -1044,7 +1048,7 @@
+ 	bool		recheckVmPins;
+ 	HeapndRelState *state;
+ 
+-	if (oclass != 1)
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
+ 		oclass = 0;
+ 
+ 	len = MAXALIGN(len);		/* be conservative */
+--- pg19-heapnd-p1234567/src/backend/access/heap/heapam.c	2026-12-02 02:10:37.564948855 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapam.c	2026-12-02 01:45:26.422323980 +0800
+@@ -165,6 +165,35 @@
+ }
+ 
+ /*
++ * Insert-time routing override for the TTL/expiry-class prototype
++ * (Phase 7.2).  When heapnd.ttl_buckets > 0, INSERTs bypass the update-side
++ * classifier and route to expiry bucket 2 + (id % buckets), keyed off the
++ * same first bigint attribute as heapnd_classify.  The bucket assignment
++ * stands in for an application-declared expiration lifetime; it is a
++ * benchmark aid, not a product feature.
++ */
++static int
++heapnd_insert_class(Relation relation, HeapTuple tup)
++{
++	bool		isnull;
++	Datum		d;
++	int64		id;
++
++	if (heapnd_ttl_buckets <= 0)
++		return heapnd_classify(relation, tup);
++
++	if (relation->rd_att->natts < 1 ||
++		TupleDescAttr(relation->rd_att, 0)->atttypid != INT8OID)
++		return 0;
++	d = heap_getattr(tup, 1, relation->rd_att, &isnull);
++	if (isnull)
++		return 0;
++	id = DatumGetInt64(d);
++
++	return 2 + (int) (id % (int64) heapnd_ttl_buckets);
++}
++
++/*
+  * Two-bit lineage stamps (HeapND research prototype, plan-04 section 4).
+  *
+  * heapnd_stamp_compute_next() applies the single transition performed on
+@@ -2185,7 +2214,7 @@
+ 	}
+ 	else if (heapnd_enabled)
+ 	{
+-		int			oclass = heapnd_classify(relation, heaptup);
++		int			oclass = heapnd_insert_class(relation, heaptup);
+ 
+ 		buffer = RelationGetBufferForTupleClass(relation, heaptup->t_len,
+ 												InvalidBuffer, options,
+@@ -2590,7 +2619,7 @@
+ 		}
+ 		else if (heapnd_enabled)
+ 		{
+-			pageclass = heapnd_classify(relation, heaptuples[ndone]);
++			pageclass = heapnd_insert_class(relation, heaptuples[ndone]);
+ 			buffer = RelationGetBufferForTupleClass(relation,
+ 													heaptuples[ndone]->t_len,
+ 													InvalidBuffer, options,
+@@ -2651,7 +2680,7 @@
+ 			 * reserve, not the relation's.  Stock path unchanged.
+ 			 */
+ 			if (steering_classify &&
+-				heapnd_classify(relation, heaptup) != pageclass)
++				heapnd_insert_class(relation, heaptup) != pageclass)
+ 				break;
+ 
+ 			packsave = pageclass >= 0 ?
+--- pg19-heapnd-p1234567/src/backend/utils/misc/guc_tables.c	2026-12-02 02:10:37.572457543 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_tables.c	2026-12-02 01:46:22.307399223 +0800
+@@ -118,6 +118,7 @@
+ extern int heapnd_hot_fillfactor;
+ extern int heapnd_cold_fillfactor;
+ extern int heapnd_batch_pages;
++extern int heapnd_ttl_buckets;
+ extern int	heapnd_stamp_mode;
+ extern int	heapnd_stamp_hot_threshold;
+ extern int	heapnd_decay_mode;
+--- pg19-heapnd-p1234567/src/backend/utils/misc/guc_parameters.dat	2026-12-02 02:10:37.571853273 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_parameters.dat	2026-12-02 01:46:22.309399261 +0800
+@@ -1400,6 +1400,14 @@
+   options => 'heapnd_stamp_mode_options',
+ },
+ 
++{ name => 'heapnd.ttl_buckets', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Expiry buckets for the TTL prototype insert routing: 0 disables; N>0 routes INSERTs to class 2 + (id mod N).',
++  variable => 'heapnd_ttl_buckets',
++  boot_val => '0',
++  min => '0',
++  max => '4',
++},
++
+ { name => 'hosts_file', type => 'string', context => 'PGC_POSTMASTER', group => 'FILE_LOCATIONS',
+   short_desc => 'Sets the server\'s "hosts" configuration file.',
+   flags => 'GUC_SUPERUSER_ONLY',
