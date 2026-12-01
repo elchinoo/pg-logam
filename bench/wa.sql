@@ -24,12 +24,13 @@ CREATE TABLE wa.snap (
     tup            jsonb
 );
 
--- per-(object, backend_type) pg_stat_io snapshot rows, for the FDP-1
--- file-level write characterization (who writes which file category).
+-- per-(object, backend_type, context) pg_stat_io snapshot rows, for the
+-- FDP-1 file-level write characterization (who writes which file category).
 CREATE TABLE wa.iosnap (
     seq          int,
     object       text,
     backend_type text,
+    context      text,
     writes       bigint,
     write_bytes  bigint,
     extends      bigint,
@@ -52,7 +53,7 @@ LANGUAGE sql AS $$
               FROM pg_stat_user_tables s WHERE s.relname = ANY (tbls))
     FROM pg_stat_io io;
     INSERT INTO wa.iosnap
-    SELECT seq, io.object::text, io.backend_type::text,
+    SELECT seq, io.object::text, io.backend_type::text, io.context::text,
            io.writes, io.write_bytes, io.extends, io.extend_bytes, io.fsyncs
       FROM pg_stat_io io;
 $$;
@@ -62,7 +63,6 @@ CREATE FUNCTION wa.globals(a int, b int,
     OUT wal_bytes numeric, OUT reads bigint, OUT read_bytes bigint,
     OUT writes bigint, OUT write_bytes bigint, OUT fsyncs bigint,
     OUT chk_writes bigint, OUT temp_bytes bigint)
-RETURNS SETOF record
 LANGUAGE plpgsql STABLE AS $$
 DECLARE r1 wa.snap%ROWTYPE; r2 wa.snap%ROWTYPE;
 BEGIN
@@ -118,20 +118,21 @@ BEGIN
     END IF;
 END $$;
 
--- per-(object, backend_type) deltas between two snapshots (FDP-1).
+-- per-(object, backend_type, context) deltas between two snapshots (FDP-1).
 CREATE FUNCTION wa.iosplit(a int, b int,
-    OUT object text, OUT backend_type text,
+    OUT object text, OUT backend_type text, OUT context text,
     OUT writes bigint, OUT write_bytes bigint,
     OUT extends bigint, OUT extend_bytes bigint, OUT fsyncs bigint)
 RETURNS SETOF record
 LANGUAGE sql STABLE AS $$
-    SELECT bj.object, bj.backend_type,
+    SELECT bj.object, bj.backend_type, bj.context,
            bj.writes - aj.writes, bj.write_bytes - aj.write_bytes,
            bj.extends - aj.extends, bj.extend_bytes - aj.extend_bytes,
            bj.fsyncs - aj.fsyncs
       FROM wa.iosnap aj
       JOIN wa.iosnap bj ON bj.seq = b
         AND bj.object = aj.object AND bj.backend_type = aj.backend_type
+        AND bj.context = aj.context
      WHERE aj.seq = a
-     ORDER BY 2 DESC;
+     ORDER BY 5 DESC;
 $$;

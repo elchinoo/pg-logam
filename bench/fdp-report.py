@@ -22,20 +22,24 @@ def load_rows(path, kind):
                 continue
             if kind == "all" and len(parts) >= 10:
                 out.append(parts)
-            elif kind == "split" and len(parts) >= 9:
+            elif kind == "split" and len(parts) >= 10:
                 out.append(parts)
     return out
+
+
+def _i(x):
+    return int(x) if x else 0
 
 
 def main(all_path, split_path, outdir):
     allrows = load_rows(all_path, "all")
     split = defaultdict(lambda: defaultdict(int))
     for p in load_rows(split_path, "split"):
-        w, phase, obj, backend, writes, wbytes, ext, extb, fsyncs = p[:9]
-        split[(w, phase, obj, backend)]["writes"] += int(writes)
-        split[(w, phase, obj, backend)]["write_bytes"] += int(wbytes)
-        split[(w, phase, obj, backend)]["extend_bytes"] += int(extb)
-        split[(w, phase, obj, backend)]["fsyncs"] += int(fsyncs)
+        w, phase, obj, backend, _context, writes, wbytes, ext, extb, fsyncs = p[:10]
+        split[(w, phase, obj, backend)]["writes"] += _i(writes)
+        split[(w, phase, obj, backend)]["write_bytes"] += _i(wbytes)
+        split[(w, phase, obj, backend)]["extend_bytes"] += _i(extb)
+        split[(w, phase, obj, backend)]["fsyncs"] += _i(fsyncs)
 
     lines = []
     hdr = (f"{'workload':<19}{'WAL_MB':>8}{'temp_MB':>8}{'rel_MB':>8}"

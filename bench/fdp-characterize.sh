@@ -60,9 +60,9 @@ for w in $WL; do
   SECDR=$([ "$S2" -ge 0 ] && [ "$S3" -ge 0 ] && echo $((S3 - S2)) || echo -1)
   echo "$w|steady|$WALS|$TB||||||$SECD" >> "$RAW"
   echo "$w|drain|$WALD||||||||$SECDR" >> "$RAW"
-  hc -At -c "SELECT 'steady', object, backend_type, writes, write_bytes, extends, extend_bytes, fsyncs FROM wa.iosplit(1, 2)" \
+  hc -At -c "SELECT 'steady', object, backend_type, context, writes, write_bytes, extends, extend_bytes, fsyncs FROM wa.iosplit(1, 2)" \
     | sed "s/^/$w|/" >> "$OUT/split.csv"
-  hc -At -c "SELECT 'drain', object, backend_type, writes, write_bytes, extends, extend_bytes, fsyncs FROM wa.iosplit(2, 3)" \
+  hc -At -c "SELECT 'drain', object, backend_type, context, writes, write_bytes, extends, extend_bytes, fsyncs FROM wa.iosplit(2, 3)" \
     | sed "s/^/$w|/" >> "$OUT/split.csv"
   echo "# done $w ($(date +%T))"
 done
