@@ -1,0 +1,142 @@
+--- pg19-heapnd-p1234/src/backend/access/heap/heapam.c	2026-12-01 21:33:16.128189924 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapam.c	2026-12-01 21:12:28.542919904 +0800
+@@ -2483,6 +2483,8 @@
+ 	bool		need_tuple_data = RelationIsLogicallyLogged(relation);
+ 	bool		need_cids = RelationIsAccessibleInLogicalDecoding(relation);
+ 	bool		starting_with_empty_page = false;
++	bool		steering_classify = false;
++	int			pageclass = -1;
+ 	int			npages = 0;
+ 	int			npages_used = 0;
+ 
+@@ -2494,6 +2496,9 @@
+ 	needwal = RelationNeedsWAL(relation);
+ 	saveFreeSpace = RelationGetTargetPageFreeSpace(relation,
+ 												   HEAP_DEFAULT_FILLFACTOR);
++	/* bulk packing honors class fillfactors and class separation (plan-04 5.4) */
++	steering_classify = heapnd_stamp_mode != HEAPND_STAMP_MODE_FULL &&
++		heapnd_enabled;
+ 
+ 	/* Toast and set header data in all the slots */
+ 	heaptuples = palloc(ntuples * sizeof(HeapTuple));
+@@ -2575,6 +2580,7 @@
+ 		if (heapnd_stamp_mode == HEAPND_STAMP_MODE_FULL)
+ 		{
+ 			/* new lineages are stamp 0: cold placement (plan-04 5.4) */
++			pageclass = 0;
+ 			buffer = RelationGetBufferForTupleClass(relation,
+ 													heaptuples[ndone]->t_len,
+ 													InvalidBuffer, options,
+@@ -2584,20 +2590,22 @@
+ 		}
+ 		else if (heapnd_enabled)
+ 		{
+-			int			oclass = heapnd_classify(relation, heaptuples[ndone]);
+-
++			pageclass = heapnd_classify(relation, heaptuples[ndone]);
+ 			buffer = RelationGetBufferForTupleClass(relation,
+ 													heaptuples[ndone]->t_len,
+ 													InvalidBuffer, options,
+ 													&vmbuffer, NULL,
+ 													npages - npages_used,
+-													oclass);
++													pageclass);
+ 		}
+ 		else
++		{
++			pageclass = -1;
+ 			buffer = RelationGetBufferForTuple(relation, heaptuples[ndone]->t_len,
+ 											   InvalidBuffer, options, bistate,
+ 											   &vmbuffer, NULL,
+ 											   npages - npages_used);
++		}
+ 		page = BufferGetPage(buffer);
+ 
+ 		starting_with_empty_page = PageGetMaxOffsetNumber(page) == 0;
+@@ -2634,8 +2642,21 @@
+ 		for (nthispage = 1; ndone + nthispage < ntuples; nthispage++)
+ 		{
+ 			HeapTuple	heaptup = heaptuples[ndone + nthispage];
++			Size		packsave;
++
++			/*
++			 * Class-aware packing (plan-04 section 5.4): a tuple of a
++			 * different lifetime class never joins this page merely because
++			 * it fits, and the pack target is the class's fillfactor
++			 * reserve, not the relation's.  Stock path unchanged.
++			 */
++			if (steering_classify &&
++				heapnd_classify(relation, heaptup) != pageclass)
++				break;
+ 
+-			if (PageGetHeapFreeSpace(page) < MAXALIGN(heaptup->t_len) + saveFreeSpace)
++			packsave = pageclass >= 0 ?
++				heapnd_class_savefreespace(pageclass) : saveFreeSpace;
++			if (PageGetHeapFreeSpace(page) < MAXALIGN(heaptup->t_len) + packsave)
+ 				break;
+ 
+ 			RelationPutHeapTuple(relation, buffer, heaptup, false);
+--- pg19-heapnd-p1234/src/backend/access/heap/hio.c	2026-12-01 21:33:16.132273158 +0800
++++ pg19-heapnd-src/src/backend/access/heap/hio.c	2026-12-01 21:10:21.137296849 +0800
+@@ -32,7 +32,7 @@
+ int		heapnd_hot_lo = 0;
+ int		heapnd_hot_threshold = 0;
+ int		heapnd_random_rows = 0;
+-int			heapnd_hot_fillfactor = 75;
++int			heapnd_hot_fillfactor = 65;
+ int			heapnd_cold_fillfactor = 100;
+ int			heapnd_batch_pages = 32;
+ int			heapnd_stamp_mode = HEAPND_STAMP_MODE_OFF;
+@@ -1003,6 +1003,16 @@
+ }
+ 
+ /*
++ * Export for heap_multi_insert's packing loop: the page-free-space target
++ * of a class, in bytes reserved below the page's full capacity.
++ */
++int
++heapnd_class_savefreespace(int oclass)
++{
++	return BLCKSZ * (100 - heapnd_class_fillfactor(oclass)) / 100;
++}
++
++/*
+  * RelationGetBufferForTupleClass
+  *
+  * Class-aware variant of RelationGetBufferForTuple for the HeapND prototype.
+@@ -1035,8 +1045,12 @@
+ 
+ 	len = MAXALIGN(len);		/* be conservative */
+ 
+-	/* if the caller doesn't know by how many pages to extend, extend by 1 */
+-	if (num_pages <= 0)
++	/*
++	 * Extension sizes are capped at the configured batch size: a large
++	 * caller estimate (e.g. COPY's remaining-pages estimate) must not turn
++	 * into a private multi-batch extent (plan-04 section 6.6 bounds).
++	 */
++	if (num_pages <= 0 || num_pages > heapnd_batch_pages)
+ 		num_pages = heapnd_batch_pages;
+ 
+ 	/*
+--- pg19-heapnd-p1234/src/include/access/hio.h	2026-12-01 21:33:16.130099932 +0800
++++ pg19-heapnd-src/src/include/access/hio.h	2026-12-01 21:11:28.420153236 +0800
+@@ -62,6 +62,7 @@
+ 										   Buffer otherBuffer, uint32 options,
+ 										   Buffer *vmbuffer, Buffer *vmbuffer_other,
+ 										   int num_pages, int oclass);
++extern int heapnd_class_savefreespace(int oclass);
+ extern bool heapnd_enabled;
+ extern int heapnd_classifier;
+ extern int heapnd_hot_lo;
+--- pg19-heapnd-p1234/src/backend/utils/misc/guc_parameters.dat	2026-12-01 21:33:16.133390984 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_parameters.dat	2026-12-01 21:10:21.138296862 +0800
+@@ -1308,7 +1308,7 @@
+ { name => 'heapnd.hot_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Fillfactor target (percent) for hot-class pages.',
+   variable => 'heapnd_hot_fillfactor',
+-  boot_val => '75',
++  boot_val => '65',
+   min => '10',
+   max => '100',
+ },
