@@ -1,0 +1,472 @@
+--- pg19-heapnd-p12345/src/backend/access/transam/xlog.c	2026-11-17 04:02:58.000000000 +0800
++++ pg19-heapnd-src/src/backend/access/transam/xlog.c	2026-12-01 22:04:20.490436838 +0800
+@@ -87,6 +87,7 @@
+ #include "storage/bufmgr.h"
+ #include "storage/fd.h"
+ #include "storage/ipc.h"
++#include "storage/write_placement.h"
+ #include "storage/large_object.h"
+ #include "storage/latch.h"
+ #include "storage/predicate.h"
+@@ -3277,7 +3278,11 @@
+ 					 errmsg("could not open file \"%s\": %m", path)));
+ 	}
+ 	else
++	{
++		/* advisory write-lifetime hint (HeapND-FDP) on reused WAL segment */
++		pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, path);
+ 		return fd;
++	}
+ 
+ 	/*
+ 	 * Initialize an empty (all zeroes) segment.  NOTE: it is possible that
+@@ -3301,6 +3306,9 @@
+ 				(errcode_for_file_access(),
+ 				 errmsg("could not create file \"%s\": %m", tmppath)));
+ 
++	/* advisory write-lifetime hint (HeapND-FDP) on new WAL segment */
++	pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, tmppath);
++
+ 	/* Measure I/O timing when initializing segment */
+ 	io_start = pgstat_prepare_io_time(track_wal_io_timing);
+ 
+@@ -3688,6 +3696,9 @@
+ 				(errcode_for_file_access(),
+ 				 errmsg("could not open file \"%s\": %m", path)));
+ 
++	/* advisory write-lifetime hint (HeapND-FDP) on WAL segment */
++	pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, path);
++
+ 	return fd;
+ }
+ 
+--- pg19-heapnd-p12345/src/backend/storage/file/fd.c	2026-11-17 04:02:58.000000000 +0800
++++ pg19-heapnd-src/src/backend/storage/file/fd.c	2026-12-01 22:02:56.527906021 +0800
+@@ -97,6 +97,7 @@
+ #include "storage/aio.h"
+ #include "storage/fd.h"
+ #include "storage/ipc.h"
++#include "storage/write_placement.h"
+ #include "utils/guc.h"
+ #include "utils/guc_hooks.h"
+ #include "utils/resowner.h"
+@@ -1559,6 +1560,21 @@
+ #endif
+ 
+ /*
++ * FileGetOSFd - return the operating-system descriptor underlying a VFD.
++ *
++ * For advisory per-file operations that must go to the OS level (e.g.
++ * Linux write-lifetime hints).  The caller must hold the VFD open; if
++ * the descriptor pool reclaimed the physical descriptor, this returns
++ * VFD_CLOSED and the caller should skip the operation.
++ */
++int
++FileGetOSFd(File file)
++{
++	Assert(FileIsValid(file));
++	return VfdCache[file].fd;
++}
++
++/*
+  * Open a file with PathNameOpenFilePerm() and pass default file mode for the
+  * fileMode parameter.
+  */
+@@ -1832,6 +1848,11 @@
+ 				 tempfilepath);
+ 	}
+ 
++	/* advisory write-lifetime hint (HeapND-FDP): temp files are transient */
++	if (file > 0)
++		pg_apply_write_lifetime(FileGetOSFd(file), PG_WRITECAT_TEMP,
++								tempfilepath);
++
+ 	return file;
+ }
+ 
+--- pg19-heapnd-p12345/src/backend/storage/file/write_placement.c	1970-01-01 08:00:00.000000000 +0800
++++ pg19-heapnd-src/src/backend/storage/file/write_placement.c	2026-12-01 22:09:08.625770713 +0800
+@@ -0,0 +1,185 @@
++/*-------------------------------------------------------------------------
++ *
++ * write_placement.c
++ *	  Storage write-lifetime hints (HeapND-FDP research prototype).
++ *
++ * See write_placement.h for the design contract.  Implementation notes:
++ *
++ * - F_SET_RW_HINT takes a userspace POINTER to the u64 hint value, not
++ *   the value itself (verified empirically on kernel 7.0.0-44: a by-value
++ *   call fails with EFAULT, matching the kernel's copy_from_user path).
++ * - A successful fcntl() is not evidence of FDP placement (kernel/device
++ *   qualification lives in tmp/fdp-00.md); it only proves the hint was
++ *   accepted.  Placement propagation is a separate qualification gate.
++ * - Failure is never propagated: hinting is advisory.  The first failure
++ *   per category per process is logged (trace), subsequent ones silent.
++ *
++ * src/backend/storage/file/write_placement.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "storage/write_placement.h"
++
++#include <fcntl.h>
++
++/*
++ * Linux write-lifetime hint ABI (uapi linux/fcntl.h).  glibc's fcntl.h may
++ * lag the kernel, and linux/fcntl.h conflicts with it (struct
++ * redefinitions), so define the constants locally when absent.  The values
++ * are part of the stable kernel uapi.
++ */
++#ifdef __linux__
++#ifndef F_SET_RW_HINT
++#ifndef F_LINUX_SPECIFIC_BASE
++#define F_LINUX_SPECIFIC_BASE	1024
++#endif
++#define F_SET_RW_HINT		(F_LINUX_SPECIFIC_BASE + 12)
++#define RWH_WRITE_LIFE_NOT_SET	0
++#define RWH_WRITE_LIFE_NONE	1
++#define RWH_WRITE_LIFE_SHORT	2
++#define RWH_WRITE_LIFE_MEDIUM	3
++#define RWH_WRITE_LIFE_LONG		4
++#define RWH_WRITE_LIFE_EXTREME	5
++#endif							/* !F_SET_RW_HINT */
++#endif							/* __linux__ */
++
++bool		heapnd_fdp_enabled = false;
++int			heapnd_fdp_wal_lifetime = PG_WRITE_LIFE_SHORT;
++int			heapnd_fdp_temp_lifetime = PG_WRITE_LIFE_SHORT;
++int			heapnd_fdp_main_lifetime = PG_WRITE_LIFE_LONG;
++int			heapnd_fdp_meta_lifetime = PG_WRITE_LIFE_DEFAULT;
++bool		heapnd_fdp_trace = false;
++
++const struct config_enum_entry heapnd_fdp_lifetime_options[] = {
++	{"default", PG_WRITE_LIFE_DEFAULT, false},
++	{"short", PG_WRITE_LIFE_SHORT, false},
++	{"medium", PG_WRITE_LIFE_MEDIUM, false},
++	{"long", PG_WRITE_LIFE_LONG, false},
++	{"extreme", PG_WRITE_LIFE_EXTREME, false},
++	{NULL, 0, false}
++};
++
++/* first-failure flags per category (process-local; trace only) */
++static bool heapnd_fdp_failed[PG_WRITECAT_OTHER + 1];
++
++static const char *
++heapnd_fdp_category_name(PgWriteCategory cat)
++{
++	switch (cat)
++	{
++		case PG_WRITECAT_WAL:
++			return "wal";
++		case PG_WRITECAT_TEMP:
++			return "temp";
++		case PG_WRITECAT_MAIN:
++			return "main";
++		case PG_WRITECAT_META:
++			return "meta";
++		default:
++			return "other";
++	}
++}
++
++static const char *
++heapnd_fdp_lifetime_name(int life)
++{
++	switch (life)
++	{
++		case PG_WRITE_LIFE_SHORT:
++			return "short";
++		case PG_WRITE_LIFE_MEDIUM:
++			return "medium";
++		case PG_WRITE_LIFE_LONG:
++			return "long";
++		case PG_WRITE_LIFE_EXTREME:
++			return "extreme";
++		default:
++			return "default";
++	}
++}
++
++static int
++heapnd_fdp_category_lifetime(PgWriteCategory cat)
++{
++	switch (cat)
++	{
++		case PG_WRITECAT_WAL:
++			return heapnd_fdp_wal_lifetime;
++		case PG_WRITECAT_TEMP:
++			return heapnd_fdp_temp_lifetime;
++		case PG_WRITECAT_MAIN:
++			return heapnd_fdp_main_lifetime;
++		case PG_WRITECAT_META:
++			return heapnd_fdp_meta_lifetime;
++		default:
++			return PG_WRITE_LIFE_DEFAULT;
++	}
++}
++
++void
++pg_apply_write_lifetime(int fd, PgWriteCategory cat, const char *what)
++{
++	int			life;
++#ifdef F_SET_RW_HINT
++	uint64		hint;
++#endif
++
++	if (!heapnd_fdp_enabled)
++		return;
++	life = heapnd_fdp_category_lifetime(cat);
++	if (life == PG_WRITE_LIFE_DEFAULT)
++		return;
++
++#ifdef F_SET_RW_HINT
++	switch (life)
++	{
++		case PG_WRITE_LIFE_SHORT:
++			hint = RWH_WRITE_LIFE_SHORT;
++			break;
++		case PG_WRITE_LIFE_MEDIUM:
++			hint = RWH_WRITE_LIFE_MEDIUM;
++			break;
++		case PG_WRITE_LIFE_LONG:
++			hint = RWH_WRITE_LIFE_LONG;
++			break;
++		case PG_WRITE_LIFE_EXTREME:
++			hint = RWH_WRITE_LIFE_EXTREME;
++			break;
++		default:
++			hint = RWH_WRITE_LIFE_NOT_SET;
++			break;
++	}
++
++	if (fcntl(fd, F_SET_RW_HINT, &hint) == 0)
++	{
++		if (heapnd_fdp_trace)
++			ereport(LOG,
++					(errmsg("heapnd fdp: hint %s applied to %s file (%s)",
++							heapnd_fdp_lifetime_name(life),
++							heapnd_fdp_category_name(cat), what)));
++		return;
++	}
++
++	/* advisory: report once per category per process, never fail the I/O */
++	if (!heapnd_fdp_failed[cat])
++	{
++		int			save_errno = errno;
++
++		heapnd_fdp_failed[cat] = true;
++		ereport(LOG,
++				(errmsg("heapnd fdp: write-lifetime hint not applied to %s file (%s): %m",
++						heapnd_fdp_category_name(cat), what)));
++		errno = save_errno;
++	}
++#else							/* !F_SET_RW_HINT */
++	if (!heapnd_fdp_failed[cat])
++	{
++		heapnd_fdp_failed[cat] = true;
++		ereport(LOG,
++				(errmsg("heapnd fdp: write-lifetime hints unsupported by this build (%s file, %s)",
++						heapnd_fdp_category_name(cat), what)));
++	}
++#endif
++}
+--- pg19-heapnd-p12345/src/backend/storage/file/Makefile	2026-11-17 04:02:58.000000000 +0800
++++ pg19-heapnd-src/src/backend/storage/file/Makefile	2026-12-01 22:05:05.185238723 +0800
+@@ -18,6 +18,7 @@
+ 	fd.o \
+ 	fileset.o \
+ 	reinit.o \
+-	sharedfileset.o
++	sharedfileset.o \
++	write_placement.o
+ 
+ include $(top_srcdir)/src/backend/common.mk
+--- pg19-heapnd-p12345/src/backend/storage/smgr/md.c	2026-11-17 04:02:58.000000000 +0800
++++ pg19-heapnd-src/src/backend/storage/smgr/md.c	2026-12-01 22:04:00.217538035 +0800
+@@ -36,6 +36,7 @@
+ #include "storage/bufmgr.h"
+ #include "storage/fd.h"
+ #include "storage/md.h"
++#include "storage/write_placement.h"
+ #include "storage/relfilelocator.h"
+ #include "storage/smgr.h"
+ #include "storage/sync.h"
+@@ -269,6 +270,13 @@
+ 	mdfd->mdfd_vfd = fd;
+ 	mdfd->mdfd_segno = 0;
+ 
++	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
++	if (FileGetOSFd(fd) >= 0)
++		pg_apply_write_lifetime(FileGetOSFd(fd),
++								forknum == MAIN_FORKNUM ?
++								PG_WRITECAT_MAIN : PG_WRITECAT_META,
++								path.str);
++
+ 	if (!SmgrIsTemp(reln))
+ 		register_dirty_segment(reln, forknum, mdfd);
+ }
+@@ -702,6 +710,13 @@
+ 	mdfd->mdfd_vfd = fd;
+ 	mdfd->mdfd_segno = 0;
+ 
++	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
++	if (FileGetOSFd(fd) >= 0)
++		pg_apply_write_lifetime(FileGetOSFd(fd),
++								forknum == MAIN_FORKNUM ?
++								PG_WRITECAT_MAIN : PG_WRITECAT_META,
++								path.str);
++
+ 	Assert(_mdnblocks(reln, forknum, mdfd) <= ((BlockNumber) RELSEG_SIZE));
+ 
+ 	return mdfd;
+--- pg19-heapnd-p12345/src/include/storage/fd.h	2026-11-17 04:02:58.000000000 +0800
++++ pg19-heapnd-src/src/include/storage/fd.h	2026-12-01 22:02:56.529906008 +0800
+@@ -132,6 +132,7 @@
+ /* Operations on virtual Files --- equivalent to Unix kernel file ops */
+ extern File PathNameOpenFile(const char *fileName, int fileFlags);
+ extern File PathNameOpenFilePerm(const char *fileName, int fileFlags, mode_t fileMode);
++extern int	FileGetOSFd(File file);
+ extern File OpenTemporaryFile(bool interXact);
+ extern void FileClose(File file);
+ extern int	FilePrefetch(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info);
+--- pg19-heapnd-p12345/src/include/storage/write_placement.h	1970-01-01 08:00:00.000000000 +0800
++++ pg19-heapnd-src/src/include/storage/write_placement.h	2026-12-01 22:05:38.562111816 +0800
+@@ -0,0 +1,62 @@
++/*-------------------------------------------------------------------------
++ *
++ * write_placement.h
++ *	  Storage write-lifetime hints (HeapND-FDP research prototype).
++ *
++ * Storage-independent abstraction over Linux F_SET_RW_HINT /
++ * RWH_WRITE_LIFE_* (and, when verified, block-layer write streams / NVMe
++ * FDP).  PostgreSQL assigns each of its file categories a lifetime class
++ * from a server-wide GUC policy; the hint is applied to the inode at file
++ * creation/open.  Hinting is strictly advisory: on unsupported platforms
++ * it degrades to ordinary PostgreSQL I/O and never suppresses or alters a
++ * failed write, and it never changes durability semantics.
++ *
++ * The inode hint is deterministic per category and identical in every
++ * backend, so no two sessions can fight over the same inode's value
++ * (plan: "an inode-level policy must remain consistent across backends").
++ * Heap/index/toast are NOT distinguishable at the md layer (SMgrLocator
++ * carries no relkind); that distinction belongs to FDP-4's higher-level
++ * plumbing.
++ *
++ * src/include/storage/write_placement.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef WRITE_PLACEMENT_H
++#define WRITE_PLACEMENT_H
++
++#include "utils/guc.h"
++
++/* PostgreSQL file categories eligible for a lifetime-hint policy */
++typedef enum PgWriteCategory
++{
++	PG_WRITECAT_WAL = 0,		/* pg_wal segments */
++	PG_WRITECAT_TEMP,			/* executor temporary files */
++	PG_WRITECAT_MAIN,			/* relation main fork (heap/index/toast) */
++	PG_WRITECAT_META,			/* FSM/VM forks */
++	PG_WRITECAT_OTHER			/* everything else (never hinted) */
++} PgWriteCategory;
++
++/* storage-independent lifetime classes (map to RWH_WRITE_LIFE_* on Linux) */
++typedef enum PgWriteLifetime
++{
++	PG_WRITE_LIFE_DEFAULT = 0,	/* leave the inode untouched */
++	PG_WRITE_LIFE_SHORT,
++	PG_WRITE_LIFE_MEDIUM,
++	PG_WRITE_LIFE_LONG,
++	PG_WRITE_LIFE_EXTREME
++} PgWriteLifetime;
++
++extern bool heapnd_fdp_enabled;
++extern int	heapnd_fdp_wal_lifetime;
++extern int	heapnd_fdp_temp_lifetime;
++extern int	heapnd_fdp_main_lifetime;
++extern int	heapnd_fdp_meta_lifetime;
++extern bool heapnd_fdp_trace;
++extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
++
++/* apply the category's configured hint to an open descriptor (advisory) */
++extern void pg_apply_write_lifetime(int fd, PgWriteCategory cat,
++									const char *what);
++
++#endif							/* WRITE_PLACEMENT_H */
+--- pg19-heapnd-p12345/src/backend/utils/misc/guc_parameters.dat	2026-12-01 22:20:40.921904848 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_parameters.dat	2026-12-01 22:05:05.187238715 +0800
+@@ -1305,6 +1305,46 @@
+   boot_val => 'false',
+ },
+ 
++{ name => 'heapnd.fdp_enabled', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Enable advisory storage write-lifetime hints (HeapND-FDP prototype).',
++  variable => 'heapnd_fdp_enabled',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.fdp_main_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for relation main-fork files.',
++  variable => 'heapnd_fdp_main_lifetime',
++  boot_val => 'PG_WRITE_LIFE_LONG',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.fdp_meta_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for FSM/VM metadata fork files.',
++  variable => 'heapnd_fdp_meta_lifetime',
++  boot_val => 'PG_WRITE_LIFE_DEFAULT',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.fdp_temp_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for executor temporary files.',
++  variable => 'heapnd_fdp_temp_lifetime',
++  boot_val => 'PG_WRITE_LIFE_SHORT',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.fdp_trace', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Emit write-lifetime hint application lines to the server log.',
++  variable => 'heapnd_fdp_trace',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.fdp_wal_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for WAL segment files.',
++  variable => 'heapnd_fdp_wal_lifetime',
++  boot_val => 'PG_WRITE_LIFE_SHORT',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
+ { name => 'heapnd.hot_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Fillfactor target (percent) for hot-class pages.',
+   variable => 'heapnd_hot_fillfactor',
+--- pg19-heapnd-p12345/src/backend/utils/misc/guc_tables.c	2026-12-01 22:20:40.918228568 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_tables.c	2026-12-01 22:06:33.555938694 +0800
+@@ -33,6 +33,7 @@
+ #include "access/gin.h"
+ #include "access/htup_details.h"
+ #include "access/heapnd_stamp.h"
++#include "storage/write_placement.h"
+ #include "access/slru.h"
+ #include "access/toast_compression.h"
+ #include "access/twophase.h"
+@@ -130,6 +131,14 @@
+ extern int heapnd_coord_max_relations;
+ extern int heapnd_max_reserved_pages;
+ extern bool heapnd_coord_trace;
++/* write-lifetime prototype variables (defined in write_placement.c) */
++extern bool heapnd_fdp_enabled;
++extern int heapnd_fdp_wal_lifetime;
++extern int heapnd_fdp_temp_lifetime;
++extern int heapnd_fdp_main_lifetime;
++extern int heapnd_fdp_meta_lifetime;
++extern bool heapnd_fdp_trace;
++extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
+ 
+ #ifdef TRACE_SYNCSCAN
+ #include "access/syncscan.h"

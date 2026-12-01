@@ -20,7 +20,21 @@ CREATE TABLE wa.snap (
     io_write_bytes bigint,
     io_fsyncs      bigint,
     chk_writes     bigint,
+    temp_bytes     bigint,
     tup            jsonb
+);
+
+-- per-(object, backend_type) pg_stat_io snapshot rows, for the FDP-1
+-- file-level write characterization (who writes which file category).
+CREATE TABLE wa.iosnap (
+    seq          int,
+    object       text,
+    backend_type text,
+    writes       bigint,
+    write_bytes  bigint,
+    extends      bigint,
+    extend_bytes bigint,
+    fsyncs       bigint
 );
 
 CREATE FUNCTION wa.take(seq int, tbls text[]) RETURNS void
@@ -29,6 +43,7 @@ LANGUAGE sql AS $$
     SELECT seq, clock_timestamp(), pg_current_wal_lsn(),
            sum(io.reads), sum(io.read_bytes), sum(io.writes), sum(io.write_bytes), sum(io.fsyncs),
            (SELECT buffers_written FROM pg_stat_checkpointer),
+           (SELECT temp_bytes FROM pg_stat_database WHERE datname = current_database()),
            (SELECT jsonb_agg(jsonb_build_object(
                 'relname', s.relname, 'ins', s.n_tup_ins, 'upd', s.n_tup_upd, 'del', s.n_tup_del,
                 'hot', s.n_tup_hot_upd, 'newpage', s.n_tup_newpage_upd,
@@ -36,12 +51,18 @@ LANGUAGE sql AS $$
                 'vac', s.vacuum_count, 'avac', s.autovacuum_count))
               FROM pg_stat_user_tables s WHERE s.relname = ANY (tbls))
     FROM pg_stat_io io;
+    INSERT INTO wa.iosnap
+    SELECT seq, io.object::text, io.backend_type::text,
+           io.writes, io.write_bytes, io.extends, io.extend_bytes, io.fsyncs
+      FROM pg_stat_io io;
 $$;
 
--- global deltas between two snapshots (WAL, buffer I/O, checkpointer)
+-- global deltas between two snapshots (WAL, buffer I/O, checkpointer, temp files)
 CREATE FUNCTION wa.globals(a int, b int,
     OUT wal_bytes numeric, OUT reads bigint, OUT read_bytes bigint,
-    OUT writes bigint, OUT write_bytes bigint, OUT fsyncs bigint, OUT chk_writes bigint)
+    OUT writes bigint, OUT write_bytes bigint, OUT fsyncs bigint,
+    OUT chk_writes bigint, OUT temp_bytes bigint)
+RETURNS SETOF record
 LANGUAGE plpgsql STABLE AS $$
 DECLARE r1 wa.snap%ROWTYPE; r2 wa.snap%ROWTYPE;
 BEGIN
@@ -54,6 +75,7 @@ BEGIN
     write_bytes := r2.io_write_bytes - r1.io_write_bytes;
     fsyncs      := r2.io_fsyncs      - r1.io_fsyncs;
     chk_writes  := r2.chk_writes     - r1.chk_writes;
+    temp_bytes  := r2.temp_bytes     - r1.temp_bytes;
 END $$;
 
 -- per-table tuple-counter deltas between two snapshots
@@ -95,3 +117,21 @@ BEGIN
                             (SELECT count(*) FROM pg_visibility('wt'::regclass) WHERE all_frozen)::numeric;
     END IF;
 END $$;
+
+-- per-(object, backend_type) deltas between two snapshots (FDP-1).
+CREATE FUNCTION wa.iosplit(a int, b int,
+    OUT object text, OUT backend_type text,
+    OUT writes bigint, OUT write_bytes bigint,
+    OUT extends bigint, OUT extend_bytes bigint, OUT fsyncs bigint)
+RETURNS SETOF record
+LANGUAGE sql STABLE AS $$
+    SELECT bj.object, bj.backend_type,
+           bj.writes - aj.writes, bj.write_bytes - aj.write_bytes,
+           bj.extends - aj.extends, bj.extend_bytes - aj.extend_bytes,
+           bj.fsyncs - aj.fsyncs
+      FROM wa.iosnap aj
+      JOIN wa.iosnap bj ON bj.seq = b
+        AND bj.object = aj.object AND bj.backend_type = aj.backend_type
+     WHERE aj.seq = a
+     ORDER BY 2 DESC;
+$$;
