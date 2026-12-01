@@ -3,7 +3,7 @@
 #
 # Self-managed cluster on the research build; asserts the coordination
 # contract from structured trace lines (heapnd.coord_trace=on):
-#   T1 single-backend lifecycle: claim -> publish -> release -> re-claim
+#   T1 single-backend lifecycle: claim -> publish -> drop -> re-claim
 #   T2 concurrent lanes: <= coord_lanes lanes ever used concurrently, all
 #      published ranges pairwise disjoint, lane_miss for overflow backends
 #   T3 exit cleanup: lane released by on_shmem_exit when the owner exits
@@ -42,9 +42,9 @@ note "T1 single-backend lifecycle"
 setup
 q "SET heapnd.enabled=true; SET heapnd.hot_threshold=10; CREATE TABLE t1 (id bigint PRIMARY KEY, payload bytea); INSERT INTO t1 SELECT g, repeat('x',200)::bytea FROM generate_series(1,2000) g" >/dev/null
 C=$(claims); P=$(publishes | grep -c 'first' || true)
-R=$(grep -c 'heapnd coord: release' "$LOG" || true)
+R=$(grep -c 'heapnd coord: drop' "$LOG" || true)
 [ "$C" -ge 2 ] && [ "$P" -ge 2 ] && pass "T1 claim/publish traces present ($C claims, $P publishes)" || fail "T1 claim/publish traces missing (claims=$C publishes=$P)"
-[ "$R" -ge 1 ] && pass "T1 release on batch exhaustion ($R releases)" || fail "T1 no release traces"
+[ "$R" -ge 1 ] && pass "T1 drop on batch exhaustion ($R drops)" || fail "T1 no drop traces"
 teardown
 
 note "T2 concurrent lanes (6 backends, 4 lanes)"

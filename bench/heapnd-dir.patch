@@ -1,0 +1,423 @@
+--- pg19-heapnd-p123456/src/backend/access/heap/hio.c	2026-12-01 23:35:34.424657556 +0800
++++ pg19-heapnd-src/src/backend/access/heap/hio.c	2026-12-01 23:30:20.793685226 +0800
+@@ -980,12 +980,16 @@
+ 	}
+ 	heapnd_rel_next = (heapnd_rel_next + 1) % HEAPND_NUM_RELS;
+ 	s = &heapnd_rel_states[heapnd_rel_next];
+-	/* release lanes held by the state slot we are about to recycle */
++	/*
++	 * Deactivate lanes held by the state slot we are about to recycle:
++	 * the owner's partial batch becomes a reusable candidate for other
++	 * backends (rediscovery, plan-04 section 6.5) instead of leaking.
++	 */
+ 	for (i = 0; i < 2; i++)
+ 	{
+ 		if (s->rsvid[i] != 0)
+ 		{
+-			heapnd_coord_release(s->rel, i, s->rsvid[i]);
++			heapnd_coord_deactivate(s->rel, i, s->rsvid[i]);
+ 			s->rsvid[i] = 0;
+ 		}
+ 	}
+@@ -1193,11 +1197,50 @@
+ 	/* Have to extend the relation: a new batch for this class */
+ 	if (state->rsvid[oclass] != 0)
+ 	{
+-		/* the exhausted batch was tracked: release the lane first */
+-		heapnd_coord_release(state->rel, oclass, state->rsvid[oclass]);
++		/* the exhausted batch has no usable space for this class: drop it */
++		heapnd_coord_drop(state->rel, oclass, state->rsvid[oclass]);
+ 		state->rsvid[oclass] = 0;
+ 	}
+ 
++	/*
++	 * Reusable-range discovery (plan-04 section 6.5): try to activate a
++	 * candidate range of this class before extending.  Candidates are
++	 * validated spans: bounds are rechecked against the current relation
++	 * size (truncate), and every page still has to pass the normal heap
++	 * acceptance test in the walk above.  A rejected candidate is dropped
++	 * from the pool, so retries always make progress; bounded by
++	 * HEAPND_COORD_MAX_ATTEMPTS.
++	 */
++	{
++		BlockNumber cand_first = InvalidBlockNumber;
++		BlockNumber cand_npages = 0;
++		uint64		cand_rsvid = 0;
++		int			attempt;
++
++		for (attempt = 0; attempt < HEAPND_COORD_MAX_ATTEMPTS; attempt++)
++		{
++			if (!heapnd_coord_activate(state->rel, oclass, &cand_rsvid,
++									   &cand_first, &cand_npages))
++				break;			/* no candidates: fall through to extension */
++
++			if (cand_first >= RelationGetNumberOfBlocks(relation) ||
++				cand_first + cand_npages >
++				RelationGetNumberOfBlocks(relation))
++			{
++				/* stale candidate after truncate: reject and retry */
++				heapnd_coord_drop(state->rel, oclass, cand_rsvid);
++				continue;
++			}
++
++			/* validated span: walk it with the normal protocol */
++			targetBlock = cand_first;
++			state->rsvid[oclass] = cand_rsvid;
++			state->curblk[oclass] = targetBlock;
++			state->batchend[oclass] = cand_first + cand_npages - 1;
++			goto loop;
++		}
++	}
++
+ 	if (heapnd_coord_claim(state->rel, oclass, num_pages,
+ 						   &state->rsvid[oclass]))
+ 	{
+--- pg19-heapnd-p123456/src/backend/access/heap/heapnd_coord.c	2026-12-01 23:35:34.419854421 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapnd_coord.c	2026-12-01 23:31:59.513128202 +0800
+@@ -361,15 +361,197 @@
+ }
+ 
+ /*
+- * heapnd_coord_release: batch exhausted or the owner's backend-local cache
+- * slot is being recycled; free the HELD lane and refund the budget charge.
++ * heapnd_range_coalesce
++ *
++ * Merge adjacent INACTIVE ranges of one class into union spans (plan-04
++ * F06: only after release - active reservations are never coalesced).
++ * Merged lanes become FREE slots again.  INACTIVE ranges carry no budget
++ * charge, so merging does not touch budget_used.  Caller holds the
++ * directory lock; the scan is bounded (lanes^2).
++ */
++static void
++heapnd_range_coalesce(HeapndRelEntry *entry, int oclass)
++{
++	int			l1;
++	int			l2;
++	bool		merged;
++
++	do
++	{
++		merged = false;
++		for (l1 = 0; l1 < heapnd_coord_lanes; l1++)
++		{
++			HeapndLane *a = &entry->lanes[oclass][l1];
++
++			if (a->state != HEAPND_LANE_INACTIVE)
++				continue;
++			for (l2 = l1 + 1; l2 < heapnd_coord_lanes; l2++)
++			{
++				HeapndLane *b = &entry->lanes[oclass][l2];
++
++				if (b->state != HEAPND_LANE_INACTIVE)
++					continue;
++				if (a->first + a->npages == b->first)
++					a->npages += b->npages;
++				else if (b->first + b->npages == a->first)
++				{
++					a->npages += b->npages;
++					a->first = b->first;
++				}
++				else
++					continue;
++				b->state = HEAPND_LANE_FREE;
++				b->procslot = -1;
++				b->rsvid = 0;
++				b->first = InvalidBlockNumber;
++				b->npages = 0;
++				pg_atomic_write_u64(&a->token,
++									pg_atomic_read_u64(&a->token) + 1);
++				pg_atomic_write_u64(&b->token,
++									pg_atomic_read_u64(&b->token) + 1);
++				merged = true;
++			}
++		}
++	} while (merged);
++}
++
++/*
++ * heapnd_coord_deactivate: batch exhausted or the owner's backend-local
++ * cache slot is being recycled.  HELD -> INACTIVE: the published range
++ * stays in the directory as a reusable candidate for its class (physical
++ * space rediscovery, plan-04 section 6.5), and adjacent INACTIVE ranges
++ * are coalesced.
+  */
+ void
+-heapnd_coord_release(RelFileLocator locator, int oclass, uint64 rsvid)
++heapnd_coord_deactivate(RelFileLocator locator, int oclass, uint64 rsvid)
+ {
++	HeapndRelEntry *entry;
++	int			l;
++	bool		found = false;
++
+ 	if (oclass != 1)
+ 		oclass = 0;
+-	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_HELD, "release");
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == HEAPND_LANE_HELD && lane->rsvid == rsvid &&
++				lane->procslot == MyProcNumber)
++			{
++				heapnd_hdr->budget_used -= lane->npages;
++				lane->state = HEAPND_LANE_INACTIVE;
++				lane->procslot = -1;
++				lane->rsvid = 0;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				found = true;
++				heapnd_range_coalesce(entry, oclass);
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "rsvid=%llu%s",
++				 (unsigned long long) rsvid, found ? "" : " (LOST)");
++		heapnd_trace("deactivate", locator, oclass, detail);
++	}
++}
++
++/*
++ * heapnd_coord_activate
++ *
++ * Activate a reusable candidate: INACTIVE -> HELD with a fresh
++ * reservation serial and owner, budget charged.  The range's published
++ * span is returned for the caller to walk with the normal heap
++ * acceptance test - reuse is ordinary validated heap insertion into
++ * verified free space, never inferred free (plan-04 section 6.3).
++ */
++bool
++heapnd_coord_activate(RelFileLocator locator, int oclass,
++					  uint64 *rsvid, BlockNumber *first, BlockNumber *npages)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		ok = false;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return false;
++
++	if (oclass != 1)
++		oclass = 0;
++
++	if (!heapnd_exit_registered)
++	{
++		on_shmem_exit(heapnd_exit_cb, (Datum) 0);
++		heapnd_exit_registered = true;
++	}
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state != HEAPND_LANE_INACTIVE)
++				continue;
++			if (heapnd_hdr->budget_used + lane->npages >
++				(uint64) heapnd_max_reserved_pages)
++			{
++				heapnd_hdr->ctr_budget_miss++;
++				break;
++			}
++			lane->state = HEAPND_LANE_HELD;
++			lane->procslot = MyProcNumber;
++			lane->rsvid = heapnd_hdr->rsvid_seq++;
++			pg_atomic_write_u64(&lane->token,
++								pg_atomic_read_u64(&lane->token) + 1);
++			heapnd_hdr->budget_used += lane->npages;
++			*rsvid = lane->rsvid;
++			*first = lane->first;
++			*npages = lane->npages;
++			ok = true;
++			break;
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (ok && heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail),
++				 "activate rsvid=%llu range [%u,%u)",
++				 (unsigned long long) *rsvid, *first, *first + *npages);
++		heapnd_trace("candidate", locator, oclass, detail);
++	}
++	return ok;
++}
++
++/*
++ * heapnd_coord_drop: HELD -> FREE with budget refund.  Used to reject a
++ * candidate that failed validation (stale after truncate) or acceptance
++ * (no usable space), and to retire a batch fully exhausted by its owner.
++ * Unlike deactivate, it keeps no history: the lane returns to the free
++ * pool and the range disappears from the directory.
++ */
++void
++heapnd_coord_drop(RelFileLocator locator, int oclass, uint64 rsvid)
++{
++	if (oclass != 1)
++		oclass = 0;
++	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_HELD, "drop");
+ }
+ 
+ /*
+@@ -415,11 +597,14 @@
+ /*
+  * heapnd_exit_cb
+  *
+- * Owner cleanup (plan-04 F05): release every lane owned by this backend's
+- * PGPROC slot.  Runs on normal exit, ERROR-induced abort, cancel and
+- * disconnect - anywhere on_shmem_exit callbacks run.  Scans the whole
+- * fixed pool; cost is a bounded O(relations * 2 * lanes) walk at backend
+- * exit, never on the tuple hot path.
++ * Owner cleanup (plan-04 F05): HELD lanes owned by the exiting backend's
++ * PGPROC slot are deactivated to INACTIVE - their published ranges become
++ * reusable candidates (the physical-space rediscovery of abandoned
++ * batches, plan-04 section 6.5); CLAIMING lanes are freed (their extended
++ * pages stay FSM-visible).  Runs on normal exit, ERROR-induced abort,
++ * cancel and disconnect - anywhere on_shmem_exit callbacks run.  Cost is
++ * a bounded O(relations * 2 * lanes) walk at backend exit, never on the
++ * tuple hot path.
+  */
+ static void
+ heapnd_exit_cb(int code, Datum arg)
+@@ -437,6 +622,7 @@
+ 	{
+ 		int			c;
+ 		int			l;
++		bool		inactive_transition[2] = {false, false};
+ 
+ 		for (c = 0; c < 2; c++)
+ 		{
+@@ -444,21 +630,33 @@
+ 			{
+ 				HeapndLane *lane = &entry->lanes[c][l];
+ 
+-				if (lane->state != HEAPND_LANE_FREE &&
+-					lane->procslot == MyProcNumber)
++				if (lane->state == HEAPND_LANE_FREE ||
++					lane->procslot != MyProcNumber)
++					continue;
++
++				heapnd_hdr->budget_used -= lane->npages;
++				if (lane->state == HEAPND_LANE_HELD)
++				{
++					lane->state = HEAPND_LANE_INACTIVE;	/* rediscovery */
++					inactive_transition[c] = true;
++				}
++				else
+ 				{
+-					heapnd_hdr->budget_used -= lane->npages;
+ 					lane->state = HEAPND_LANE_FREE;
+-					lane->procslot = -1;
+-					lane->rsvid = 0;
+ 					lane->first = InvalidBlockNumber;
+ 					lane->npages = 0;
+-					pg_atomic_write_u64(&lane->token,
+-										pg_atomic_read_u64(&lane->token) + 1);
+-					nreleased++;
+ 				}
++				lane->procslot = -1;
++				lane->rsvid = 0;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				nreleased++;
+ 			}
+ 		}
++		/* merge adjacent abandoned candidates of each class (plan-04 F06) */
++		for (c = 0; c < 2; c++)
++			if (inactive_transition[c])
++				heapnd_range_coalesce(entry, c);
+ 	}
+ 	LWLockRelease(&heapnd_hdr->lock);
+ 
+--- pg19-heapnd-p123456/src/include/access/heapnd_coord.h	2026-12-01 23:35:34.420113665 +0800
++++ pg19-heapnd-src/src/include/access/heapnd_coord.h	2026-12-01 23:29:45.190403138 +0800
+@@ -21,13 +21,16 @@
+  *
+  * Owner cleanup (plan-04 F05): owners are PGPROC slot numbers
+  * (MyProcNumber), never OS PIDs; a slot is only reused after the previous
+- * owner's on_shmem_exit cleanup has run, which releases its lanes.  ERROR
+- * and subtransaction abort do NOT release a lane: reservations are
+- * backend-local placement state, not transaction-owned changes, and the
+- * backend keeps using its batch in subsequent statements.  SIGKILL cannot
+- * run the callback; a kill -9 leak is bounded by the lane count and stays
+- * correct because batch pages are recorded in the FSM at reservation time
+- * (physical space rediscovery is Phase 5).
++ * owner's on_shmem_exit cleanup has run.  ERROR and subtransaction
++ * abort do NOT release a lane: reservations are backend-local placement
++ * state, not transaction-owned changes.  At backend exit, HELD lanes are
++ * deactivated to INACTIVE (their published ranges become reusable
++ * candidates for their class - the physical-space rediscovery of
++ * abandoned batches, plan-04 section 6.5) and CLAIMING lanes are freed
++ * (their extended pages stay FSM-visible).  SIGKILL cannot run the
++ * callback; a kill -9 leak is bounded by the lane count and stays
++ * correct because batch pages are recorded in the FSM at reservation
++ * time.
+  *
+  * Concurrency contract (plan-04 section 6.2): the directory lock is only
+  * ever held for short in-memory operations - never while extending the
+@@ -56,7 +59,11 @@
+ /* lane states (every transition bumps the lane's publication token) */
+ #define HEAPND_LANE_FREE		0	/* available for reservation */
+ #define HEAPND_LANE_CLAIMING	1	/* claimed, relation extension in flight */
+-#define HEAPND_LANE_HELD		2	/* published batch range */
++#define HEAPND_LANE_HELD		2	/* published batch range (ACTIVE) */
++#define HEAPND_LANE_INACTIVE	3	/* reusable candidate range (plan-04 6.5) */
++
++/* bounded attempts for candidate activation before extension (plan-04) */
++#define HEAPND_COORD_MAX_ATTEMPTS	8
+ 
+ typedef struct HeapndLane
+ {
+@@ -105,9 +112,32 @@
+ /* undo a claim (extension failed); refunds the budget charge */
+ extern void heapnd_coord_unclaim(RelFileLocator locator, int oclass,
+ 								 uint64 rsvid);
+-/* release a held lane (batch exhausted or owner cache evicted) */
+-extern void heapnd_coord_release(RelFileLocator locator, int oclass,
+-								 uint64 rsvid);
++/*
++ * deactivate a held lane (batch exhausted or owner cache evicted):
++ * HELD -> INACTIVE.  The range stays in the directory as a reusable
++ * candidate for its class (physical space rediscovery, plan-04 section
++ * 6.5), and adjacent INACTIVE ranges of the same class are coalesced
++ * (only after release - active reservations are never coalesced, F06).
++ */
++extern void heapnd_coord_deactivate(RelFileLocator locator, int oclass,
++									uint64 rsvid);
++/*
++ * activate a reusable candidate: INACTIVE -> HELD with a fresh
++ * reservation serial, owner = caller, budget charged.  Returns the
++ * candidate's published range.  false -> caller proceeds to claim+extend.
++ * Bounded by the relation's lane count; the caller retries up to
++ * HEAPND_COORD_MAX_ATTEMPTS times.
++ */
++extern bool heapnd_coord_activate(RelFileLocator locator, int oclass,
++								  uint64 *rsvid, BlockNumber *first,
++								  BlockNumber *npages);
++/*
++ * drop a held lane entirely (HELD -> FREE, budget refunded): reject a
++ * candidate that failed validation/acceptance, or retire a batch fully
++ * exhausted by its owner.  Unlike deactivate, no history is kept.
++ */
++extern void heapnd_coord_drop(RelFileLocator locator, int oclass,
++							  uint64 rsvid);
+ /* validate that a reservation snapshot is still published (tests/Phase 5) */
+ extern bool heapnd_coord_validate(RelFileLocator locator, int oclass,
+ 								  uint64 rsvid, uint64 token);
