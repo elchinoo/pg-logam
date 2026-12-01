@@ -9,6 +9,13 @@
 #                                        wl-hotspot-moving|wl-bulk|wl-queue]...
 # Env: REPS (3), ROWS (200000), STEADY_OPS (20000), PAYLOAD (200), TREATMENTS,
 #      SHARED_BUFFERS (128MB), HC_DIR (mktemp dir), AUTOVACUUM (off), RAW (/dev/stdout).
+#      HEAPND=1        reference/random classifier: HEAPND_HOT, HEAPND_HOT_FF,
+#                      HEAPND_COLD_FF, HEAPND_BATCH, HEAPND_GUC (extra -c args)
+#      HEAPND_STAMP=full|observation   learned stamp classifier: HEAPND_STAMP_HOT,
+#                      HEAPND_DECAY, HEAPND_DECAY_WINDOW, plus the fillfactor/batch vars
+#      WL_MEASURE=1    print per-rep placement stats: HEAPND_HOTPRED (SQL hot
+#                      predicate) for classifier runs, live-tuple stamp purity
+#                      (pageinspect) for stamp runs.
 set -u
 SD=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$SD/harness.sh"
@@ -26,17 +33,24 @@ trap 'hc_teardown; rm -rf "$HC_DIR"; [ -n "$RAW_USERSET" ] || rm -f "$RAW"' EXIT
 
 echo "# 0B staged runner: workloads=[$WL] treatments=[$TREATMENTS] reps=$REPS"
 echo "# rows=$ROWS steady_ops=$STEADY_OPS payload=$PAYLOAD sb=$SHARED_BUFFERS autovacuum=$AUTOVAC dir=$HC_DIR"
-[ -n "${HEAPND:-}" ] && echo "# reference: enabled hot_threshold=${HEAPND_HOT:-0} hot_ff=${HEAPND_HOT_FF:-75} cold_ff=${HEAPND_COLD_FF:-100} batch=${HEAPND_BATCH:-32}"
+[ -n "${HEAPND:-}" ] && echo "# reference: enabled hot_threshold=${HEAPND_HOT:-0} hot_ff=${HEAPND_HOT_FF:-75} cold_ff=${HEAPND_COLD_FF:-100} batch=${HEAPND_BATCH:-32} guc=${HEAPND_GUC:-}"
+[ -n "${HEAPND_STAMP:-}" ] && echo "# stamp: mode=${HEAPND_STAMP} stamp_hot=${HEAPND_STAMP_HOT:-2} decay=${HEAPND_DECAY:-xid}/${HEAPND_DECAY_WINDOW:-100000} hot_ff=${HEAPND_HOT_FF:-75} cold_ff=${HEAPND_COLD_FF:-100} batch=${HEAPND_BATCH:-32}"
 
 EXTRA=
 if [ "${HEAPND:-0}" = 1 ]; then
   EXTRA="-c heapnd.enabled=true -c heapnd.hot_threshold=${HEAPND_HOT:-0} -c heapnd.hot_fillfactor=${HEAPND_HOT_FF:-75} -c heapnd.cold_fillfactor=${HEAPND_COLD_FF:-100} -c heapnd.batch_pages=${HEAPND_BATCH:-32}"
 fi
+if [ "${HEAPND_STAMP:-off}" != off ]; then
+  EXTRA="$EXTRA -c heapnd.stamp_mode=${HEAPND_STAMP} -c heapnd.stamp_hot_threshold=${HEAPND_STAMP_HOT:-2} -c heapnd.decay_mode=${HEAPND_DECAY:-xid} -c heapnd.decay_window=${HEAPND_DECAY_WINDOW:-100000} -c heapnd.hot_fillfactor=${HEAPND_HOT_FF:-75} -c heapnd.cold_fillfactor=${HEAPND_COLD_FF:-100} -c heapnd.batch_pages=${HEAPND_BATCH:-32}"
+fi
+EXTRA="$EXTRA ${HEAPND_GUC:-}"
 hc_setup "$HC_DIR" "$AUTOVAC" "$EXTRA"
 psql -X -q -h "$HC_SOCK" -p "$HC_PORT" -d postgres -c "CREATE DATABASE bench" >/dev/null
-hc -c "CREATE EXTENSION heapnd" >/dev/null
+hc -c "CREATE EXTENSION heapnd" >/dev/null 2>&1 || true
 hc -c "CREATE EXTENSION IF NOT EXISTS pg_visibility" >/dev/null 2>&1 || true
 HAVE_PGV=$(hc -At -c "SELECT to_regproc('pg_visibility') IS NOT NULL" 2>/dev/null || echo f)
+hc -c "CREATE EXTENSION IF NOT EXISTS pageinspect" >/dev/null 2>&1 || true
+HAVE_PGI=$(hc -At -c "SELECT to_regproc('heap_page_items') IS NOT NULL" 2>/dev/null || echo f)
 
 hdr="workload|treatment|rep|ops|logical_bytes|avg_row_bytes|wal_steady|writes_steady|wb_bytes_steady|sectors_steady|wal_drain|writes_drain|sectors_drain|ins|upd|del|hot|newpage|dead_delta|rel_bytes|vm_av|vm_af"
 echo "$hdr" > "$RAW"
@@ -79,11 +93,15 @@ for w in $WL; do
       OPS=$STEADY_OPS; case $w in wl-bulk) OPS=$((ROWS * 4));; wl-queue) OPS=$((STEADY_OPS * 2));; esac
       LBYTES=$((OPS * PAYLOAD))
       echo "$w|$tr|$rep|$OPS|$LBYTES|$ARB|$WAL1|$WR1|$WB1|$SSEC|$WAL2|$WR2|$SSEC3|$INS|$UPD|$DEL|$HOT|$NP|$DED|$RELB|$VMAV|$VMAF" >> "$RAW"
-      if [ "${WL_MEASURE:-0}" = 1 ] && [ -n "$HEAPND" ]; then
-        hc -At -c "SELECT (id <= ${HEAPND_HOT:-0}) AS hot, count(DISTINCT substring(ctid::text from '^\((\d+),')::int) AS blocks, count(*) AS rows FROM wt GROUP BY 1 ORDER BY 1" \
-          | sed "s/^/# concentration $w $tr rep$rep /" >> /dev/stderr 2>/dev/null || true
-        echo "# concentration $w $tr rep$rep"
-        hc -At -c "SELECT (id <= ${HEAPND_HOT:-0}) AS hot, count(DISTINCT substring(ctid::text from '^\((\d+),')::int) AS blocks, count(*) AS rows FROM wt GROUP BY 1 ORDER BY 1" 2>/dev/null | sed 's/^/#   /'
+      if [ "${WL_MEASURE:-0}" = 1 ]; then
+        if [ -n "${HEAPND_HOTPRED:-}" ]; then
+          echo "# concentration $w $tr rep$rep"
+          hc -At -c "SELECT (${HEAPND_HOTPRED}) AS hot, count(DISTINCT substring(ctid::text from '^\((\d+),')::int) AS blocks, count(*) AS rows FROM wt GROUP BY 1 ORDER BY 1" 2>/dev/null | sed 's/^/#   /'
+        fi
+        if [ "${HEAPND_STAMP:-off}" != off ] && [ "${HAVE_PGI:-f}" = t ]; then
+          echo "# stamp-purity $w $tr rep$rep"
+          hc -At -c "WITH items AS (SELECT g AS blk, (row_number() OVER (PARTITION BY g))::int AS off, ((h.t_infomask2 & 6144) >> 11) AS stamp FROM generate_series(0, pg_relation_size('wt')/8192 - 1) g, LATERAL heap_page_items(get_raw_page('wt', g::int)) h), live AS (SELECT substring(ctid::text from '^\((\d+),')::int AS blk, substring(ctid::text from ',(\d+)\)\$')::int AS off FROM wt), j AS (SELECT live.blk, items.stamp >= ${HEAPND_STAMP_HOT:-2} AS hot FROM live JOIN items ON items.blk = live.blk AND items.off = live.off) SELECT count(DISTINCT blk) AS live_blocks, count(DISTINCT blk) FILTER (WHERE hot) AS blocks_with_hot, count(DISTINCT blk) FILTER (WHERE NOT hot) AS blocks_with_cold, count(*) FILTER (WHERE hot) AS hot_rows, count(*) AS live_rows FROM j" 2>/dev/null | sed 's/^/#   /'
+        fi
       fi
     done
   done

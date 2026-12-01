@@ -1,0 +1,220 @@
+--- pg19-heapnd-p12/src/backend/access/heap/heapam.c	2026-12-01 12:41:54.714863750 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapam.c	2026-12-01 12:21:48.514118250 +0800
+@@ -116,16 +116,30 @@
+ 										bool *copy);
+ 
+ /*
+- * Reference-classifier steering (research prototype, not a product feature).
+- * Classifies a tuple's lifetime class from its first attribute (the
+- * benchmark workloads' bigint id): id <= heapnd_hot_threshold is "hot".
+- * Renamed from "oracle" to avoid any confusion with Oracle Corp.
++ * Classifier steering (research prototype, not a product feature).
++ *
++ * heapnd_classify() derives a tuple's lifetime class from its first
++ * attribute (the benchmark workloads' bigint id), under the classifier
++ * selected by heapnd.classifier:
++ *
++ *   reference - future-knowing reference: id in [heapnd.hot_lo,
++ *               heapnd.hot_threshold] is hot.  Renamed from "oracle" to
++ *               avoid any confusion with Oracle Corp.
++ *   random    - randomized control (plan-04 section 10.4, "Reference C"):
++ *               a deterministic hash subset of approximately
++ *               heapnd.hot_threshold rows out of every heapnd.random_rows
++ *               is hot, independent of the row's actual future update
++ *               activity.  Same row-level hot budget as the reference
++ *               classifier, so any performance difference between the two
++ *               is attributable to classification accuracy, not to the
++ *               mere act of class-separated allocation.
+  */
+ static int
+-heapnd_reference_classify(Relation relation, HeapTuple tup)
++heapnd_classify(Relation relation, HeapTuple tup)
+ {
+ 	bool		isnull;
+ 	Datum		d;
++	int64		id;
+ 
+ 	if (relation->rd_att->natts < 1 ||
+ 		TupleDescAttr(relation->rd_att, 0)->atttypid != INT8OID)
+@@ -133,7 +147,21 @@
+ 	d = heap_getattr(tup, 1, relation->rd_att, &isnull);
+ 	if (isnull)
+ 		return 0;
+-	return DatumGetInt64(d) <= heapnd_hot_threshold ? 1 : 0;
++	id = DatumGetInt64(d);
++
++	if (heapnd_classifier == HEAPND_CLASSIFIER_RANDOM)
++	{
++		uint64		h;
++
++		if (heapnd_random_rows <= 0)
++			return 0;
++		/* Knuth multiplicative hash: cheap deterministic spread of ids */
++		h = (uint64) id * UINT64CONST(2654435761);
++		return h % (uint64) heapnd_random_rows < (uint64) heapnd_hot_threshold ? 1 : 0;
++	}
++
++	return (id >= (int64) heapnd_hot_lo &&
++			id <= (int64) heapnd_hot_threshold) ? 1 : 0;
+ }
+ 
+ /*
+@@ -2157,7 +2185,7 @@
+ 	}
+ 	else if (heapnd_enabled)
+ 	{
+-		int			oclass = heapnd_reference_classify(relation, heaptup);
++		int			oclass = heapnd_classify(relation, heaptup);
+ 
+ 		buffer = RelationGetBufferForTupleClass(relation, heaptup->t_len,
+ 												InvalidBuffer, options,
+@@ -2556,7 +2584,7 @@
+ 		}
+ 		else if (heapnd_enabled)
+ 		{
+-			int			oclass = heapnd_reference_classify(relation, heaptuples[ndone]);
++			int			oclass = heapnd_classify(relation, heaptuples[ndone]);
+ 
+ 			buffer = RelationGetBufferForTupleClass(relation,
+ 													heaptuples[ndone]->t_len,
+@@ -4202,7 +4230,7 @@
+ 				}
+ 				else if (heapnd_enabled)
+ 				{
+-					int			oclass = heapnd_reference_classify(relation, heaptup);
++					int			oclass = heapnd_classify(relation, heaptup);
+ 
+ 					newbuf = RelationGetBufferForTupleClass(relation,
+ 															heaptup->t_len,
+--- pg19-heapnd-p12/src/backend/access/heap/hio.c	2026-12-01 12:41:54.715745128 +0800
++++ pg19-heapnd-src/src/backend/access/heap/hio.c	2026-12-01 12:20:58.239562508 +0800
+@@ -27,7 +27,10 @@
+ 
+ /* HeapND research prototype GUCs (see guc_tables.c) */
+ bool		heapnd_enabled = false;
++int		heapnd_classifier = HEAPND_CLASSIFIER_REFERENCE;
++int		heapnd_hot_lo = 0;
+ int		heapnd_hot_threshold = 0;
++int		heapnd_random_rows = 0;
+ int			heapnd_hot_fillfactor = 75;
+ int			heapnd_cold_fillfactor = 100;
+ int			heapnd_batch_pages = 32;
+@@ -44,6 +47,12 @@
+ 	{NULL, 0, false}
+ };
+ 
++const struct config_enum_entry heapnd_classifier_options[] = {
++	{"reference", HEAPND_CLASSIFIER_REFERENCE, false},
++	{"random", HEAPND_CLASSIFIER_RANDOM, false},
++	{NULL, 0, false}
++};
++
+ const struct config_enum_entry heapnd_decay_mode_options[] = {
+ 	{"none", HEAPND_DECAY_NONE, false},
+ 	{"xid", HEAPND_DECAY_XID, false},
+@@ -918,7 +927,8 @@
+  * Reference-classifier research allocator (Path A prototype, NOT for production).
+  *
+  * Per-class sequential block runs with per-class fillfactor, steered by
+- * heapnd_reference_classify() in heapam.c.  ("Reference classifier" = the perfect
++ * heapnd_classify() in heapam.c (the reference classifier or the
++ * randomized control).  ("Reference classifier" = the perfect
+  * future-knowing reference classifier; renamed from "oracle" to avoid any
+  * confusion with Oracle Corp.)  The mechanics mirror
+  * RelationGetBufferForTuple: same buffer lock ordering with otherBuffer,
+--- pg19-heapnd-p12/src/include/access/hio.h	2026-12-01 12:41:54.716365490 +0800
++++ pg19-heapnd-src/src/include/access/hio.h	2026-12-01 12:22:44.828703587 +0800
+@@ -63,7 +63,10 @@
+ 										   Buffer *vmbuffer, Buffer *vmbuffer_other,
+ 										   int num_pages, int oclass);
+ extern bool heapnd_enabled;
++extern int heapnd_classifier;
++extern int heapnd_hot_lo;
+ extern int heapnd_hot_threshold;
++extern int heapnd_random_rows;
+ extern int heapnd_hot_fillfactor;
+ extern int heapnd_cold_fillfactor;
+ extern int heapnd_batch_pages;
+--- pg19-heapnd-p12/src/include/access/heapnd_stamp.h	2026-12-01 12:41:54.716486721 +0800
++++ pg19-heapnd-src/src/include/access/heapnd_stamp.h	2026-12-01 12:20:46.473677374 +0800
+@@ -50,6 +50,14 @@
+ #define HEAPND_DECAY_NONE	0
+ #define HEAPND_DECAY_XID		1
+ 
++/*
++ * heapnd.classifier values (plan-04 section 10.4): the reference classifier
++ * is the future-knowing benchmark aid; "random" is the randomized control
++ * (Reference C) with the same row-level hot budget and no future knowledge.
++ */
++#define HEAPND_CLASSIFIER_REFERENCE	0
++#define HEAPND_CLASSIFIER_RANDOM	1
++
+ static inline uint8
+ heapnd_stamp_get(const HeapTupleHeaderData *hdr)
+ {
+--- pg19-heapnd-p12/src/backend/utils/misc/guc_parameters.dat	2026-12-01 12:41:54.716724814 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_parameters.dat	2026-12-01 12:22:20.724870908 +0800
+@@ -1241,6 +1241,13 @@
+   max => '64',
+ },
+ 
++{ name => 'heapnd.classifier', type => 'enum', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Steering classifier: reference (future-knowing) or random (randomized control).',
++  variable => 'heapnd_classifier',
++  boot_val => 'HEAPND_CLASSIFIER_REFERENCE',
++  options => 'heapnd_classifier_options',
++},
++
+ { name => 'heapnd.cold_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Fillfactor target (percent) for cold-class pages.',
+   variable => 'heapnd_cold_fillfactor',
+@@ -1278,12 +1285,28 @@
+   max => '100',
+ },
+ 
++{ name => 'heapnd.hot_lo', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Lower bound of the reference classifier\'s hot id range (0 = no lower bound).',
++  variable => 'heapnd_hot_lo',
++  boot_val => '0',
++  min => '0',
++  max => '2147483647',
++},
++
+ { name => 'heapnd.hot_threshold', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Rows whose first bigint attribute is <= this value are classified hot.',
+   variable => 'heapnd_hot_threshold',
+   boot_val => '0',
+   min => '0',
+   max => '2147483647',
++},
++
++{ name => 'heapnd.random_rows', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Randomized-control population size: hot iff hash(id) mod this < heapnd.hot_threshold.',
++  variable => 'heapnd_random_rows',
++  boot_val => '0',
++  min => '0',
++  max => '2147483647',
+ },
+ 
+ { name => 'heapnd.stamp_hot_threshold', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+--- pg19-heapnd-p12/src/backend/utils/misc/guc_tables.c	2026-12-01 12:41:54.717145936 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_tables.c	2026-12-01 12:22:20.728870879 +0800
+@@ -110,7 +110,10 @@
+ 
+ /* reference-classifier research prototype variables (defined in hio.c) */
+ extern bool heapnd_enabled;
++extern int heapnd_classifier;
++extern int heapnd_hot_lo;
+ extern int heapnd_hot_threshold;
++extern int heapnd_random_rows;
+ extern int heapnd_hot_fillfactor;
+ extern int heapnd_cold_fillfactor;
+ extern int heapnd_batch_pages;
+@@ -120,6 +123,7 @@
+ extern int	heapnd_decay_window;
+ extern const struct config_enum_entry heapnd_stamp_mode_options[];
+ extern const struct config_enum_entry heapnd_decay_mode_options[];
++extern const struct config_enum_entry heapnd_classifier_options[];
+ 
+ #ifdef TRACE_SYNCSCAN
+ #include "access/syncscan.h"
