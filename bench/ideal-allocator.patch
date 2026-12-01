@@ -1,5 +1,5 @@
 --- postgresql-19.0/src/backend/access/heap/hio.c	2026-11-17 04:02:58.000000000 +0800
-+++ pg19-oracle-src/src/backend/access/heap/hio.c	2026-11-30 23:11:22.134368729 +0800
++++ pg19-ideal-src/src/backend/access/heap/hio.c	2026-11-30 23:11:22.134368729 +0800
 @@ -23,6 +23,13 @@
  #include "storage/freespace.h"
  #include "storage/lmgr.h"
@@ -317,7 +317,7 @@
 +	return buffer;
 +}
 --- postgresql-19.0/src/backend/access/heap/heapam.c	2026-11-17 04:02:58.000000000 +0800
-+++ pg19-oracle-src/src/backend/access/heap/heapam.c	2026-11-30 23:17:56.192730987 +0800
++++ pg19-ideal-src/src/backend/access/heap/heapam.c	2026-11-30 23:17:56.192730987 +0800
 @@ -51,6 +51,7 @@
  #include "storage/proc.h"
  #include "storage/procarray.h"
@@ -433,7 +433,7 @@
  				break;
  			}
 --- postgresql-19.0/src/include/access/hio.h	2026-11-17 04:02:58.000000000 +0800
-+++ pg19-oracle-src/src/include/access/hio.h	2026-11-30 23:11:22.136479275 +0800
++++ pg19-ideal-src/src/include/access/hio.h	2026-11-30 23:11:22.136479275 +0800
 @@ -58,5 +58,14 @@
  										BulkInsertStateData *bistate,
  										Buffer *vmbuffer, Buffer *vmbuffer_other,
@@ -450,7 +450,7 @@
  
  #endif							/* HIO_H */
 --- postgresql-19.0/src/backend/utils/misc/guc_parameters.dat	2026-11-17 04:02:58.000000000 +0800
-+++ pg19-oracle-src/src/backend/utils/misc/guc_parameters.dat	2026-11-30 23:16:06.010908579 +0800
++++ pg19-ideal-src/src/backend/utils/misc/guc_parameters.dat	2026-11-30 23:16:06.010908579 +0800
 @@ -1285,6 +1285,45 @@
    options => 'icu_validation_level_options',
  },
@@ -503,7 +503,7 @@
  ]
 +
 --- postgresql-19.0/src/backend/utils/misc/guc_tables.c	2026-11-17 04:02:58.000000000 +0800
-+++ pg19-oracle-src/src/backend/utils/misc/guc_tables.c	2026-11-30 23:20:00.902638660 +0800
++++ pg19-ideal-src/src/backend/utils/misc/guc_tables.c	2026-11-30 23:20:00.902638660 +0800
 @@ -107,6 +107,13 @@
  #include "utils/rls.h"
  #include "utils/xml.h"

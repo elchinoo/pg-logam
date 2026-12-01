@@ -11,7 +11,7 @@
 set -u
 SD=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 STOCK_CONFIG=${STOCK_CONFIG:-/proj/pgsql/install/19.0/bin/pg_config}
-IDEAL_CONFIG=${IDEAL_CONFIG:-/proj/pgsql/install/19.0-oracle/bin/pg_config}
+IDEAL_CONFIG=${IDEAL_CONFIG:-/proj/pgsql/install/19.0-ideal/bin/pg_config}
 IDEAL_HOT=${IDEAL_HOT:-1000}
 WL=${WL:-wl-hotspot-1 wl-upd-uni wl-upd-idx}
 
