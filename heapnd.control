@@ -1,5 +1,5 @@
 comment = 'HeapND: heap-compatible table access method for NAND/SSD storage: sequential page-range placement, recycling, delta counters'
-default_version = '1.4'
+default_version = '1.5'
 module_pathname = '$libdir/heapnd'
 relocatable = false
 trusted = false

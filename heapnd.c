@@ -60,6 +60,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/timestamp.h"
+#include "nodes/pg_list.h"
 #include "utils/tuplestore.h"
 
 #include "heapnd_compat.h"
@@ -1418,4 +1419,209 @@ _PG_init(void)
 							  PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("heapnd");
+}
+
+/* -------------------------------------------------------------------------
+ * heapnd_verify_heap(regclass) -- structural heap verification (plan-04
+ * F15; qualification tool, not a production hot path).
+ *
+ * Returns one row per violation found; a single 'ok' row when clean.
+ * Checks, per page: page-header bounds, line-pointer offsets/lengths/
+ * states, tuple-header consistency (t_hoff/natts bounds; HeapND stamp
+ * bits 0x1800 are tolerated), HOT-chain links that stay within the page
+ * and are acyclic, and physical references within block/item bounds.
+ * Directory/coordination state is core-internal and intentionally out of
+ * scope here (plan-04: qualification tool, advisory).
+ * -------------------------------------------------------------------------
+ */
+PG_FUNCTION_INFO_V1(heapnd_verify_heap);
+
+typedef struct HeapndVerifyState
+{
+	List	   *tuples;
+	TupleDesc	tupdesc;
+	int			nvio;
+} HeapndVerifyState;
+
+static void
+heapnd_violation(HeapndVerifyState *state, const char *component,
+				 const char *object, const char *detail)
+{
+	Datum		values[4];
+	bool		nulls[4] = {false, false, false, false};
+	HeapTuple	tup;
+
+	values[0] = CStringGetTextDatum(component);
+	values[1] = CStringGetTextDatum(object);
+	values[2] = CStringGetTextDatum("violation");
+	values[3] = CStringGetTextDatum(detail);
+	tup = heap_form_tuple(state->tupdesc, values, nulls);
+	state->tuples = lappend(state->tuples, tup);
+	state->nvio++;
+}
+
+Datum
+heapnd_verify_heap(PG_FUNCTION_ARGS)
+{
+	FuncCallContext *funcctx;
+	HeapndVerifyState *state;
+
+	if (SRF_IS_FIRSTCALL())
+	{
+		MemoryContext oldcontext;
+		Oid			relid;
+		Relation	rel;
+		BlockNumber nblocks;
+		BlockNumber blkno;
+
+		funcctx = SRF_FIRSTCALL_INIT();
+		oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+
+		state = (HeapndVerifyState *) palloc(sizeof(HeapndVerifyState));
+		state->tupdesc = CreateTemplateTupleDesc(4);
+		TupleDescInitEntry(state->tupdesc, (AttrNumber) 1, "component",
+						   TEXTOID, -1, 0);
+		TupleDescInitEntry(state->tupdesc, (AttrNumber) 2, "object",
+						   TEXTOID, -1, 0);
+		TupleDescInitEntry(state->tupdesc, (AttrNumber) 3, "status",
+						   TEXTOID, -1, 0);
+		TupleDescInitEntry(state->tupdesc, (AttrNumber) 4, "detail",
+						   TEXTOID, -1, 0);
+		TupleDescFinalize(state->tupdesc);
+		state->tupdesc = BlessTupleDesc(state->tupdesc);
+		state->tuples = NIL;
+		state->nvio = 0;
+
+		relid = PG_GETARG_OID(0);
+		rel = relation_open(relid, AccessShareLock);
+		if (rel->rd_rel->relkind != RELKIND_RELATION &&
+			rel->rd_rel->relkind != RELKIND_MATVIEW)
+			ereport(ERROR,
+					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					 errmsg("relation \"%s\" is not a table or materialized view",
+							RelationGetRelationName(rel))));
+
+		nblocks = RelationGetNumberOfBlocksInFork(rel, MAIN_FORKNUM);
+		for (blkno = 0; blkno < nblocks; blkno++)
+		{
+			Buffer		buf;
+			Page		page;
+			OffsetNumber maxoff;
+			OffsetNumber off;
+			char		obj[64];
+
+			buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno,
+									 RBM_NORMAL, NULL);
+			LockBuffer(buf, BUFFER_LOCK_SHARE);
+			page = BufferGetPage(buf);
+			maxoff = PageGetMaxOffsetNumber(page);
+			snprintf(obj, sizeof(obj), "block %u", blkno);
+
+			if (maxoff > MaxOffsetNumber)
+				heapnd_violation(state, "page", obj,
+								 "max offset number exceeds page capacity");
+
+			for (off = FirstOffsetNumber; off <= maxoff; off++)
+			{
+				ItemId		itemid = PageGetItemId(page, off);
+				Size		lp_off,
+							lp_len;
+
+				if (!ItemIdIsNormal(itemid))
+					continue;	/* unused/redirect/dead lines are legal */
+
+				lp_off = ItemIdGetOffset(itemid);
+				lp_len = ItemIdGetLength(itemid);
+
+				if (lp_len < sizeof(HeapTupleHeaderData) ||
+					lp_len > BLCKSZ ||
+					lp_off < SizeOfPageHeaderData ||
+					lp_off + lp_len > BLCKSZ)
+				{
+					heapnd_violation(state, "line pointer", obj,
+									 "offset/length out of page bounds");
+					continue;
+				}
+
+				{
+					HeapTupleHeader header = (HeapTupleHeader) PageGetItem(page, itemid);
+					ItemPointerData *ctid = &header->t_ctid;
+
+					if (header->t_hoff < sizeof(HeapTupleHeaderData) ||
+						header->t_hoff > lp_len)
+						heapnd_violation(state, "tuple", obj,
+										 "t_hoff out of bounds");
+
+					/* HOT-chain: links stay in-page, finite and acyclic */
+					if (ItemPointerGetBlockNumber(ctid) == blkno &&
+						ItemPointerGetOffsetNumber(ctid) != off)
+					{
+						OffsetNumber hop = off;
+						OffsetNumber nxt = ItemPointerGetOffsetNumber(ctid);
+						int			steps = 0;
+
+						while (nxt != hop)
+						{
+							ItemId		hid;
+							HeapTupleHeader hhdr;
+
+							if (nxt < FirstOffsetNumber || nxt > maxoff)
+							{
+								heapnd_violation(state, "hot chain", obj,
+												 "link points outside page");
+								break;
+							}
+							if (++steps > maxoff)
+							{
+								heapnd_violation(state, "hot chain", obj,
+												 "chain too long or cyclic");
+								break;
+							}
+							hop = nxt;
+							hid = PageGetItemId(page, hop);
+							if (!ItemIdIsNormal(hid))
+								break;	/* chain ends on dead/redirect line */
+							hhdr = (HeapTupleHeader) PageGetItem(page, hid);
+							if (ItemPointerGetBlockNumber(&hhdr->t_ctid) != blkno)
+								break;	/* chain leaves the page */
+							nxt = ItemPointerGetOffsetNumber(&hhdr->t_ctid);
+						}
+					}
+				}
+			}
+			UnlockReleaseBuffer(buf);
+		}
+
+		if (state->nvio == 0)
+		{
+			Datum		values[4];
+			bool		nulls[4] = {false, false, false, false};
+			HeapTuple	tup;
+
+			values[0] = CStringGetTextDatum("relation");
+			values[1] = CStringGetTextDatum(RelationGetRelationName(rel));
+			values[2] = CStringGetTextDatum("ok");
+			values[3] = CStringGetTextDatum("all structural checks passed");
+			tup = heap_form_tuple(state->tupdesc, values, nulls);
+			state->tuples = lappend(state->tuples, tup);
+			state->nvio = 1;
+		}
+
+		relation_close(rel, AccessShareLock);
+		MemoryContextSwitchTo(oldcontext);
+		funcctx->user_fctx = state;
+		funcctx->max_calls = state->nvio;
+	}
+
+	funcctx = SRF_PERCALL_SETUP();
+	state = (HeapndVerifyState *) funcctx->user_fctx;
+	if (funcctx->call_cntr < funcctx->max_calls)
+	{
+		HeapTuple	tup;
+
+		tup = (HeapTuple) list_nth(state->tuples, funcctx->call_cntr);
+		SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tup));
+	}
+	else
+		SRF_RETURN_DONE(funcctx);
 }

@@ -2,8 +2,8 @@ EXTENSION = heapnd
 MODULES = heapnd
 # 1.1, 1.2 and 1.3 install scripts are generated: a full install of version N is the install script of
 # the previous version plus the upgrade script, so a fresh install and an upgrade cannot differ.
-DATA = heapnd--1.0.sql heapnd--1.0--1.1.sql heapnd--1.1--1.2.sql heapnd--1.2--1.3.sql heapnd--1.3--1.4.sql
-DATA_built = heapnd--1.1.sql heapnd--1.2.sql heapnd--1.3.sql heapnd--1.4.sql
+DATA = heapnd--1.0.sql heapnd--1.0--1.1.sql heapnd--1.1--1.2.sql heapnd--1.2--1.3.sql heapnd--1.3--1.4.sql heapnd--1.4--1.5.sql
+DATA_built = heapnd--1.1.sql heapnd--1.2.sql heapnd--1.3.sql heapnd--1.4.sql heapnd--1.5.sql
 REGRESS = heapnd counter
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
@@ -24,3 +24,6 @@ heapnd--1.3.sql: heapnd--1.2.sql heapnd--1.2--1.3.sql
 
 heapnd--1.4.sql: heapnd--1.3.sql heapnd--1.3--1.4.sql
 	{ cat heapnd--1.3.sql; echo; grep -v '^\\echo' heapnd--1.3--1.4.sql; } > $@
+
+heapnd--1.5.sql: heapnd--1.4.sql heapnd--1.4--1.5.sql
+	{ cat heapnd--1.4.sql; echo; grep -v '^\\echo' heapnd--1.4--1.5.sql; } > $@
