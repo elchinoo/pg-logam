@@ -1,5 +1,5 @@
 -- device.sh workload "ingest": one-pass INSERT in 16 committed batches of 4096 rows, 150 ms apart.
--- psql -X -v ON_ERROR_STOP=1 -v am=heap|logam -f bench/device-ingest.sql DB
+-- psql -X -v ON_ERROR_STOP=1 -v am=heap|heapnd -f bench/device-ingest.sql DB
 CREATE TABLE dev_ingest (id bigint PRIMARY KEY, payload text) USING :am;
 CHECKPOINT;
 SELECT pg_current_wal_insert_lsn() AS lsn,
@@ -49,7 +49,7 @@ SELECT 'RESULT', pg_wal_lsn_diff(pg_current_wal_insert_lsn(), :'before_lsn'),
        sum(fsyncs) FILTER (WHERE object = 'wal')    - :before_walfs,
        pg_relation_size('dev_ingest')
 FROM pg_stat_io;
-SELECT 'STAT', name, value FROM logam_stats();
+SELECT 'STAT', name, value FROM heapnd_stats();
 DO $$
 BEGIN
     IF (SELECT count(*) FROM dev_ingest) <> 65536

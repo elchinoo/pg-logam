@@ -13,16 +13,16 @@ SD=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 ROWS=${ROWS:-100000}
 PAYLOAD=${PAYLOAD:-200}
-TREATMENTS=${TREATMENTS:-"heap logam"}
+TREATMENTS=${TREATMENTS:-"heap heapnd"}
 REPS=${REPS:-2}
-HC_DIR=${HC_DIR:-$(mktemp -d /tmp/logam-mt.XXXXXX)}
+HC_DIR=${HC_DIR:-$(mktemp -d /tmp/heapnd-mt.XXXXXX)}
 trap 'hc_teardown; rm -rf "$HC_DIR"' EXIT
 
 echo "# 0B maintenance timeline: treatments=[$TREATMENTS] reps=$REPS rows=$ROWS payload=$PAYLOAD sb=$SHARED_BUFFERS"
 
 hc_setup "$HC_DIR" "off"
 psql -X -q -h "$HC_SOCK" -p "$HC_PORT" -d postgres -c "CREATE DATABASE bench" >/dev/null
-hc -c "CREATE EXTENSION logam" >/dev/null
+hc -c "CREATE EXTENSION heapnd" >/dev/null
 hc -c "CREATE EXTENSION IF NOT EXISTS pg_visibility" >/dev/null 2>&1 || true
 hc -c "CREATE EXTENSION IF NOT EXISTS pg_buffercache" >/dev/null 2>&1 || true
 

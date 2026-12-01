@@ -1,17 +1,17 @@
 #!/bin/sh
-# Controlled baseline: which part of logam is responsible for the insert-throughput difference?
+# Controlled baseline: which part of heapnd is responsible for the insert-throughput difference?
 #   A  heap table                                          standard PostgreSQL
-#   B  logam, reuse_free_space=on                          cost of the wrapper alone (heap placement)
-#   C  logam, extend_pages=1, recycle off                  skip-FSM placement, one page per extension
-#   D  logam, extend_pages=32, recycle off                 + page ranges (one extension lock per range)
-#   E  logam defaults (extend_pages=32, recycling on)      + recycling (nothing to recycle on a fresh table)
+#   B  heapnd, reuse_free_space=on                          cost of the wrapper alone (heap placement)
+#   C  heapnd, extend_pages=1, recycle off                  skip-FSM placement, one page per extension
+#   D  heapnd, extend_pages=32, recycle off                 + page ranges (one extension lock per range)
+#   E  heapnd defaults (extend_pages=32, recycling on)      + recycling (nothing to recycle on a fresh table)
 # Each variant runs on a freshly created table in FRESH connections (settings via PGOPTIONS), REPS
 # times in rotating order, and reports the median tps plus the extension-lock waits seen.
 # Usage: PGHOST=.. PGPORT=.. bench/baseline.sh [clients] [rows_per_stmt] [seconds] [reps]
-[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
+[ "${HEAPND_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set HEAPND_BENCH_UNSAFE=1 to confirm"; exit 2; }
 C=${1:-8}; ROWS=${2:-200}; SECS=${3:-8}; REPS=${4:-3}; DB=postgres; T=$(mktemp -d)
 q() { psql -X -q -At -d "$DB" "$@"; }
-q -c "CREATE EXTENSION IF NOT EXISTS logam" >/dev/null 2>&1
+q -c "CREATE EXTENSION IF NOT EXISTS heapnd" >/dev/null 2>&1
 printf "INSERT INTO bl_t (a, b) SELECT g, g FROM generate_series(1, %s) g;\n" "$ROWS" > $T/i.sql
 run() { # label am options
   q -c "DROP TABLE IF EXISTS bl_t" -c "CREATE TABLE bl_t (a int, b int, pad text DEFAULT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx') USING $2" >/dev/null
@@ -31,10 +31,10 @@ while [ $i -lt $REPS ]; do
   for v in $ORDER; do
     case $v in
       A) run A heap "";;
-      B) run B logam "-c logam.reuse_free_space=on";;
-      C) run C logam "-c logam.extend_pages=1 -c logam.recycle_run_pages=0";;
-      D) run D logam "-c logam.extend_pages=32 -c logam.recycle_run_pages=0";;
-      E) run E logam "";;
+      B) run B heapnd "-c heapnd.reuse_free_space=on";;
+      C) run C heapnd "-c heapnd.extend_pages=1 -c heapnd.recycle_run_pages=0";;
+      D) run D heapnd "-c heapnd.extend_pages=32 -c heapnd.recycle_run_pages=0";;
+      E) run E heapnd "";;
     esac
   done
   i=$((i+1))

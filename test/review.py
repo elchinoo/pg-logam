@@ -3,7 +3,7 @@
 
 Usage: python3 test/review.py DBNAME
 Use the usual libpq environment. Requires a superuser and a server with
-logam 1.1, 1.2 and 1.3 installed from the current checkout.
+heapnd 1.1, 1.2 and 1.3 installed from the current checkout.
 """
 
 import subprocess
@@ -14,7 +14,7 @@ if len(sys.argv) != 2:
     sys.exit(__doc__)
 
 PSQL = ['psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-d', sys.argv[1]]
-LOCK = """pg_try_advisory_xact_lock(hashtext('logam_counter_fold'),
+LOCK = """pg_try_advisory_xact_lock(hashtext('heapnd_counter_fold'),
                                     'review_hits'::regclass::oid::int)"""
 
 
@@ -51,33 +51,33 @@ def connection():
 
 
 sql("""
-CREATE EXTENSION logam VERSION '1.1';
-CREATE VIEW review_dependent AS SELECT logam_counter_fold('pg_class'::regclass);
+CREATE EXTENSION heapnd VERSION '1.1';
+CREATE VIEW review_dependent AS SELECT heapnd_counter_fold('pg_class'::regclass);
 """)
 expect('dependent view survives the current 1.1 to 1.3 upgrade path', sql("""
-ALTER EXTENSION logam UPDATE TO '1.3';
+ALTER EXTENSION heapnd UPDATE TO '1.3';
 SELECT extversion, to_regclass('review_dependent') IS NOT NULL
-FROM pg_extension WHERE extname = 'logam';
+FROM pg_extension WHERE extname = 'heapnd';
 """), '1.3|t')
 
-sql("SELECT logam_counter_create('review_hits');")
+sql("SELECT heapnd_counter_create('review_hits');")
 with connection() as blocker, connection() as folder:
     blocker("""
 BEGIN;
 LOCK TABLE review_hits_delta_0, review_hits_delta_1 IN ROW EXCLUSIVE MODE;
 """)
     expect('autocommit lock timeout returns -1', sql(
-        "SELECT logam_counter_fold('review_hits', '50ms', true);"), '-1')
+        "SELECT heapnd_counter_fold('review_hits', '50ms', true);"), '-1')
     expect('autocommit releases advisory lock', sql(f'SELECT {LOCK};'), 't')
     expect('caught lock timeout returns -1 inside an explicit transaction', folder("""
 BEGIN;
-SELECT logam_counter_fold('review_hits', '50ms', true);
+SELECT heapnd_counter_fold('review_hits', '50ms', true);
 """), '-1')
     expect('open explicit transaction still holds advisory lock after caught timeout',
            sql(f'SELECT {LOCK};'), 'f')
     blocker('ROLLBACK;')
     expect('busy path returns -1 even after the partition locks are released',
-           sql("SELECT logam_counter_fold('review_hits', '50ms', true);"), '-1')
+           sql("SELECT heapnd_counter_fold('review_hits', '50ms', true);"), '-1')
     folder('COMMIT;')
     expect('commit releases advisory lock', sql(f'SELECT {LOCK};'), 't')
     blocker("""
@@ -87,14 +87,14 @@ LOCK TABLE review_hits_delta_0, review_hits_delta_1 IN ROW EXCLUSIVE MODE;
     expect('rolled-back savepoint releases advisory lock', folder("""
 BEGIN;
 SAVEPOINT before_fold;
-SELECT logam_counter_fold('review_hits', '50ms', true);
+SELECT heapnd_counter_fold('review_hits', '50ms', true);
 ROLLBACK TO before_fold;
 """), '-1')
     expect('another transaction can lock after rollback to savepoint', sql(f'SELECT {LOCK};'), 't')
     folder('ROLLBACK;')
     expect('100 microsecond wait returns -1 before the statement timeout', sql("""
 SET statement_timeout = '500ms';
-SELECT logam_counter_fold('review_hits', '100 microseconds', true);
+SELECT heapnd_counter_fold('review_hits', '100 microseconds', true);
 """), '-1')
     expect('short timeout in autocommit releases advisory lock', sql(f'SELECT {LOCK};'), 't')
 
@@ -105,7 +105,7 @@ INSERT INTO review_hits_delta (k,d,g) VALUES (1,9223372036854775807,0),(1,1,0);
 """)
 expect('the counter total fits bigint', sql('SELECT v FROM review_hits;'), '9223372036854775807')
 expect('representable total folds even if the pending subtotal alone exceeds bigint', sql("""
-SELECT logam_counter_fold('review_hits', force => true);
+SELECT heapnd_counter_fold('review_hits', force => true);
 SELECT v FROM review_hits_base;
 SELECT count(*) FROM review_hits_delta;
 """), '1\n9223372036854775807\n0')
@@ -115,7 +115,7 @@ with connection() as folder:
 BEGIN;
 DO $$
 BEGIN
-    PERFORM logam_counter_fold('review_hits', force => true);
+    PERFORM heapnd_counter_fold('review_hits', force => true);
     RAISE EXCEPTION 'expected numeric_value_out_of_range';
 EXCEPTION WHEN numeric_value_out_of_range THEN
     NULL;
@@ -137,10 +137,10 @@ CREATE TABLE review_hits_delta_1 PARTITION OF review_hits_delta FOR VALUES IN (1
 CREATE VIEW review_hits AS SELECT 'unrelated view' AS tag;
 DO $$
 BEGIN
-    PERFORM logam_counter_parts('review_hits');
+    PERFORM heapnd_counter_parts('review_hits');
     RAISE EXCEPTION 'expected object validation failure' USING ERRCODE = 'check_violation';
 EXCEPTION WHEN raise_exception THEN
-    IF SQLERRM NOT LIKE '%missing or not what logam_counter_create made' THEN
+    IF SQLERRM NOT LIKE '%missing or not what heapnd_counter_create made' THEN
         RAISE;
     END IF;
 END;
@@ -149,13 +149,13 @@ SELECT 'rejected';
 """), 'rejected')
 
 expect('ordinary role owning its schema cannot create a counter with default grants', sql("""
-CREATE ROLE logam_review_writer;
-CREATE SCHEMA logam_review_writer AUTHORIZATION logam_review_writer;
-SET ROLE logam_review_writer;
-SET search_path = logam_review_writer, public;
+CREATE ROLE heapnd_review_writer;
+CREATE SCHEMA heapnd_review_writer AUTHORIZATION heapnd_review_writer;
+SET ROLE heapnd_review_writer;
+SET search_path = heapnd_review_writer, public;
 DO $$
 BEGIN
-    PERFORM public.logam_counter_create('ordinary');
+    PERFORM public.heapnd_counter_create('ordinary');
     RAISE EXCEPTION 'expected insufficient_privilege';
 EXCEPTION WHEN insufficient_privilege THEN
     NULL;
@@ -164,6 +164,6 @@ $$;
 SELECT to_regclass('ordinary') IS NULL;
 RESET ROLE;
 RESET search_path;
-DROP SCHEMA logam_review_writer;
-DROP ROLE logam_review_writer;
+DROP SCHEMA heapnd_review_writer;
+DROP ROLE heapnd_review_writer;
 """), 't')

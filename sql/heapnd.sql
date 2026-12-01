@@ -1,319 +1,195 @@
 \set VERBOSITY terse
-CREATE EXTENSION logam;
-CREATE FUNCTION logam_test_st(n text) RETURNS bigint LANGUAGE sql AS
-$$ SELECT value FROM logam_stats() WHERE name = n $$;
-SELECT amname, amtype FROM pg_am WHERE amname = 'logam';
- amname | amtype 
---------+--------
- logam  | t
-(1 row)
+CREATE EXTENSION heapnd;
+CREATE FUNCTION heapnd_test_st(n text) RETURNS bigint LANGUAGE sql AS
+$$ SELECT value FROM heapnd_stats() WHERE name = n $$;
+
+SELECT amname, amtype FROM pg_am WHERE amname = 'heapnd';
 
 -- Most tests below look at range placement from the first insert, so the warm-up threshold is 0 for
 -- them (also after \c, hence the database-level setting); it has its own test further down.
-DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET logam.warmup_kb = 0', current_database()); END $$;
-SET logam.warmup_kb = 0;
+DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET heapnd.warmup_kb = 0', current_database()); END $$;
+SET heapnd.warmup_kb = 0;
+
 -- ---------------------------------------------------------------------
 -- Basic DML round trip, including indexes, UPDATE and DELETE
 -- ---------------------------------------------------------------------
-CREATE TABLE l (id int PRIMARY KEY, v int, pad text) USING logam;
+CREATE TABLE l (id int PRIMARY KEY, v int, pad text) USING heapnd;
 SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
  WHERE c.relname = 'l';
- relname | amname 
----------+--------
- l       | logam
-(1 row)
 
 INSERT INTO l SELECT g, 0, repeat('x', 50) FROM generate_series(1, 1000) g;
 UPDATE l SET v = v + 1 WHERE id <= 10;
 UPDATE l SET v = v + 1 WHERE id <= 10;
 DELETE FROM l WHERE id > 990;
 SELECT count(*), sum(v) FROM l;
- count | sum 
--------+-----
-   990 |  20
-(1 row)
-
 SET enable_seqscan = off;
 SELECT id, v FROM l WHERE id IN (1, 10, 11, 991) ORDER BY id;   -- index scan
- id | v 
-----+---
-  1 | 2
- 10 | 2
- 11 | 0
-(3 rows)
-
 RESET enable_seqscan;
+
 -- index builds (plain and concurrent) scan the table via the AM
 CREATE INDEX l_v_idx ON l (v);
 CREATE INDEX CONCURRENTLY l_v_idx2 ON l (v) WHERE v > 0;
 REINDEX TABLE CONCURRENTLY l;
 SELECT count(*) FROM l WHERE v > 0;
- count 
--------
-    10
-(1 row)
 
 -- upsert goes through the speculative insertion path
 INSERT INTO l VALUES (1, 100, 'a') ON CONFLICT (id) DO UPDATE SET v = l.v + EXCLUDED.v;
 INSERT INTO l VALUES (2000, 5, 'b') ON CONFLICT (id) DO UPDATE SET v = l.v + EXCLUDED.v;
 SELECT id, v FROM l WHERE id IN (1, 2000) ORDER BY id;
-  id  |  v  
-------+-----
-    1 | 102
- 2000 |   5
-(2 rows)
 
 -- ---------------------------------------------------------------------
 -- COPY (multi_insert), CTAS, TOAST
 -- ---------------------------------------------------------------------
-CREATE TABLE c (a int, b text) USING logam;
+CREATE TABLE c (a int, b text) USING heapnd;
 COPY c FROM STDIN;
+1	one
+2	two
+3	three
+\.
 SELECT * FROM c ORDER BY a;
- a |   b   
----+-------
- 1 | one
- 2 | two
- 3 | three
-(3 rows)
 
 -- CTAS and matview refresh insert row by row through tuple_insert with a BulkInsertState,
--- which logam deliberately leaves to heap (no range placement).  Pin that down: after a
--- reset, all 500 CTAS rows went through logam's tuple_insert (insert_calls) but none of
+-- which heapnd deliberately leaves to heap (no range placement).  Pin that down: after a
+-- reset, all 500 CTAS rows went through heapnd's tuple_insert (insert_calls) but none of
 -- them asked for a page (placement_rows = 0).
-SELECT logam_stats_reset();
- logam_stats_reset 
--------------------
- 
-(1 row)
-
-CREATE TABLE ctas USING logam AS SELECT g AS a FROM generate_series(1, 500) g;
+SELECT heapnd_stats_reset();
+CREATE TABLE ctas USING heapnd AS SELECT g AS a FROM generate_series(1, 500) g;
 SELECT count(*), a.amname FROM ctas, pg_class k, pg_am a
  WHERE k.relname = 'ctas' AND a.oid = k.relam GROUP BY a.amname;
- count | amname 
--------+--------
-   500 | logam
-(1 row)
-
 DO $$
 BEGIN
-    IF logam_test_st('insert_calls') IS DISTINCT FROM 500
-       OR logam_test_st('placement_rows') IS DISTINCT FROM 0 THEN
-        RAISE EXCEPTION 'CTAS should bypass logam placement (tuple_insert with a BulkInsertState)';
+    IF heapnd_test_st('insert_calls') IS DISTINCT FROM 500
+       OR heapnd_test_st('placement_rows') IS DISTINCT FROM 0 THEN
+        RAISE EXCEPTION 'CTAS should bypass heapnd placement (tuple_insert with a BulkInsertState)';
     END IF;
 END $$;
-CREATE TABLE big (id int, doc text) USING logam;
+
+CREATE TABLE big (id int, doc text) USING heapnd;
 INSERT INTO big SELECT g, repeat(md5(g::text), 2000) FROM generate_series(1, 20) g;
 SELECT count(*), min(length(doc)) FROM big;
- count |  min  
--------+-------
-    20 | 64000
-(1 row)
-
--- the TOAST table of a logam table is a plain heap table
+-- the TOAST table of a heapnd table is a plain heap table
 SELECT a.amname FROM pg_class k
   JOIN pg_class t ON t.oid = k.reltoastrelid
   JOIN pg_am a ON a.oid = t.relam
  WHERE k.relname = 'big';
- amname 
---------
- heap
-(1 row)
 
 -- ---------------------------------------------------------------------
 -- Placement: after DELETE + VACUUM leaves holes, heap refills the holes
--- (rewriting old pages) while logam only touches the tail.
+-- (rewriting old pages) while heapnd only touches the tail.
 -- ---------------------------------------------------------------------
 CREATE TABLE p_heap (id int, pad text) USING heap;
-CREATE TABLE p_log  (id int, pad text) USING logam;
+CREATE TABLE p_log  (id int, pad text) USING heapnd;
 INSERT INTO p_heap SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g;
 INSERT INTO p_log  SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g;
 DELETE FROM p_heap WHERE id % 2 = 0;
 DELETE FROM p_log  WHERE id % 2 = 0;
 VACUUM p_heap;
 VACUUM p_log;
+
 CREATE TEMP TABLE last_old AS
 SELECT 'heap'::text AS am, max((ctid::text::point)[0]::int) AS blk FROM p_heap
 UNION ALL
-SELECT 'logam', max((ctid::text::point)[0]::int) FROM p_log;
+SELECT 'heapnd', max((ctid::text::point)[0]::int) FROM p_log;
+
 INSERT INTO p_heap SELECT g, repeat('y', 100) FROM generate_series(100001, 105000) g;
 INSERT INTO p_log  SELECT g, repeat('y', 100) FROM generate_series(100001, 105000) g;
--- heap refills holes in old pages; logam only writes at or after the last page that held data
+
+-- heap refills holes in old pages; heapnd only writes at or after the last page that held data
 SELECT 'heap' AS am,
        min((ctid::text::point)[0]::int) < (SELECT blk FROM last_old WHERE am = 'heap') AS touches_old_pages
   FROM p_heap WHERE id > 100000
 UNION ALL
-SELECT 'logam',
-       min((ctid::text::point)[0]::int) < (SELECT blk FROM last_old WHERE am = 'logam')
+SELECT 'heapnd',
+       min((ctid::text::point)[0]::int) < (SELECT blk FROM last_old WHERE am = 'heapnd')
   FROM p_log WHERE id > 100000;
-  am   | touches_old_pages 
--------+-------------------
- heap  | t
- logam | f
-(2 rows)
 
--- logam never fills the half-empty holes in the middle of the table: new rows
+-- heapnd never fills the half-empty holes in the middle of the table: new rows
 -- land at or after the last page that held data (it may keep filling that page)
 CREATE TEMP TABLE last_blk AS
 SELECT max((ctid::text::point)[0]::int) AS blk FROM p_log;
 INSERT INTO p_log SELECT g, 'z' FROM generate_series(200001, 200010) g;
 SELECT min((ctid::text::point)[0]::int) >= (SELECT blk FROM last_blk) AS single_inserts_stay_at_tail
   FROM p_log WHERE id > 200000;
- single_inserts_stay_at_tail 
------------------------------
- t
-(1 row)
-
 -- same for bulk loads
 CREATE TEMP TABLE last_blk2 AS
 SELECT max((ctid::text::point)[0]::int) AS blk FROM p_log;
 COPY p_log FROM STDIN;
+300001	c
+300002	c
+300003	c
+\.
 SELECT min((ctid::text::point)[0]::int) >= (SELECT blk FROM last_blk2) AS copy_stays_at_tail
   FROM p_log WHERE id > 300000;
- copy_stays_at_tail 
---------------------
- t
-(1 row)
 
--- escape hatch: logam.reuse_free_space restores heap's hole filling
-SET logam.reuse_free_space = on;
+-- escape hatch: heapnd.reuse_free_space restores heap's hole filling
+SET heapnd.reuse_free_space = on;
 INSERT INTO p_log SELECT g, repeat('w', 100) FROM generate_series(400001, 402000) g;
-RESET logam.reuse_free_space;
-SELECT min((ctid::text::point)[0]::int) < (SELECT blk FROM last_old WHERE am = 'logam') AS reuse_guc_fills_holes
+RESET heapnd.reuse_free_space;
+SELECT min((ctid::text::point)[0]::int) < (SELECT blk FROM last_old WHERE am = 'heapnd') AS reuse_guc_fills_holes
   FROM p_log WHERE id > 400000;
- reuse_guc_fills_holes 
------------------------
- t
-(1 row)
 
 -- ---------------------------------------------------------------------
 -- Table rewrites and AM switching, partitioning, truncate
 -- ---------------------------------------------------------------------
 VACUUM FULL p_log;
 SELECT count(*) FROM p_log;
- count 
--------
- 17013
-(1 row)
-
 ALTER TABLE c SET ACCESS METHOD heap;
 SELECT a.amname FROM pg_class k JOIN pg_am a ON a.oid = k.relam WHERE k.relname = 'c';
- amname 
---------
- heap
-(1 row)
-
-ALTER TABLE c SET ACCESS METHOD logam;
+ALTER TABLE c SET ACCESS METHOD heapnd;
 SELECT count(*) FROM c;
- count 
--------
-     3
-(1 row)
 
 CREATE TABLE ev (ts int, msg text) PARTITION BY RANGE (ts);
-CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM (0) TO (100) USING logam;
+CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM (0) TO (100) USING heapnd;
 CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM (100) TO (200) USING heap;
 INSERT INTO ev SELECT g, 'm' FROM generate_series(0, 199) g;
 SELECT tableoid::regclass, count(*) FROM ev GROUP BY 1 ORDER BY 1;
- tableoid | count 
-----------+-------
- ev_1     |   100
- ev_2     |   100
-(2 rows)
 
 TRUNCATE l;
 SELECT count(*) FROM l;
- count 
--------
-     0
-(1 row)
 
 -- ---------------------------------------------------------------------
 -- Recycling: a TTL-style table (delete the oldest, vacuum, insert) must
 -- stop growing; with recycling off it keeps growing. New rows go to the
 -- vacated (empty) pages, in order.
 -- ---------------------------------------------------------------------
-CREATE TABLE ttl (id int, pad text) USING logam;
+CREATE TABLE ttl (id int, pad text) USING heapnd;
 INSERT INTO ttl SELECT g, repeat('x', 100) FROM generate_series(1, 40000) g;
 CREATE TEMP TABLE ttl_size AS SELECT pg_relation_size('ttl') AS bytes;
 DELETE FROM ttl WHERE id <= 30000;
 VACUUM ttl;
 INSERT INTO ttl SELECT g, repeat('y', 100) FROM generate_series(40001, 70000) g;
 SELECT pg_relation_size('ttl') <= (SELECT bytes FROM ttl_size) * 1.1 AS recycled_no_growth;
- recycled_no_growth 
---------------------
- t
-(1 row)
-
 SELECT count(*) AS rows_after, count(*) FILTER (WHERE id > 40000) AS new_rows FROM ttl;
- rows_after | new_rows 
-------------+----------
-      40000 |    30000
-(1 row)
 
-SET logam.recycle_run_pages = 0;
+SET heapnd.recycle_run_pages = 0;
 DELETE FROM ttl WHERE id <= 70000 - 10000;
 VACUUM ttl;
 CREATE TEMP TABLE ttl_size2 AS SELECT pg_relation_size('ttl') AS bytes;
 INSERT INTO ttl SELECT g, repeat('z', 100) FROM generate_series(80001, 110000) g;
 SELECT pg_relation_size('ttl') > (SELECT bytes FROM ttl_size2) * 1.5 AS no_recycling_grows;
- no_recycling_grows 
---------------------
- t
-(1 row)
+RESET heapnd.recycle_run_pages;
 
-RESET logam.recycle_run_pages;
 -- recycled pages are rewritten completely, and the data survives
 SELECT count(*) = count(DISTINCT id) AS ids_unique FROM ttl;
- ids_unique 
-------------
- t
-(1 row)
-
 VACUUM FULL ttl;
 SELECT count(*) FROM ttl;
- count 
--------
- 40000
-(1 row)
 
 -- a table whose rows are larger than a page's reserve still behaves (toast path, fillfactor)
-CREATE TABLE ff (id int, pad text) USING logam WITH (fillfactor = 50);
+CREATE TABLE ff (id int, pad text) USING heapnd WITH (fillfactor = 50);
 INSERT INTO ff SELECT g, repeat('f', 200) FROM generate_series(1, 5000) g;
 SELECT count(*) FROM ff;
- count 
--------
-  5000
-(1 row)
-
 SELECT max(c) <= 4096 / 200 + 1 AS fillfactor_respected FROM
   (SELECT count(*) AS c FROM ff GROUP BY (ctid::text::point)[0]) s;
- fillfactor_respected 
-----------------------
- t
-(1 row)
 
 -- placement feedback: every row of a request is matched or missed, and ranges never exceed the maximum
-SELECT logam_test_st('placement_rows') > 0 AS asked_for_pages,
-       logam_test_st('placement_rows_matched') + logam_test_st('placement_rows_missed') = logam_test_st('placement_rows') AS matched_plus_missed_equal_rows,
-       logam_test_st('placement_rows_matched')::numeric / logam_test_st('placement_rows') > 0.9 AS placement_success_above_90pct,
-       logam_test_st('max_range_pages') <= current_setting('logam.extend_pages')::int AS ranges_within_cap,
-       logam_test_st('ranges_extended') > 0 AS extended;
- asked_for_pages | matched_plus_missed_equal_rows | placement_success_above_90pct | ranges_within_cap | extended 
------------------+--------------------------------+-------------------------------+-------------------+----------
- t               | t                              | t                             | t                 | t
-(1 row)
+SELECT heapnd_test_st('placement_rows') > 0 AS asked_for_pages,
+       heapnd_test_st('placement_rows_matched') + heapnd_test_st('placement_rows_missed') = heapnd_test_st('placement_rows') AS matched_plus_missed_equal_rows,
+       heapnd_test_st('placement_rows_matched')::numeric / heapnd_test_st('placement_rows') > 0.9 AS placement_success_above_90pct,
+       heapnd_test_st('max_range_pages') <= current_setting('heapnd.extend_pages')::int AS ranges_within_cap,
+       heapnd_test_st('ranges_extended') > 0 AS extended;
+SELECT heapnd_stats_reset();
+SELECT sum(value) AS all_counters_zero_after_reset FROM heapnd_stats();
 
-SELECT logam_stats_reset();
- logam_stats_reset 
--------------------
- 
-(1 row)
-
-SELECT sum(value) AS all_counters_zero_after_reset FROM logam_stats();
- all_counters_zero_after_reset 
--------------------------------
-                             0
-(1 row)
 
 -- ---------------------------------------------------------------------
 -- Admission: a recycled page must still meet the policy that selected it
@@ -321,103 +197,70 @@ SELECT sum(value) AS all_counters_zero_after_reset FROM logam_stats();
 -- Exactly one run of 32 empty pages (blocks 100..131), so both sessions are forced onto the same pages.
 -- Session A fills the first page almost completely, leaving its FSM entry stale (it still says "empty").
 -- Each step runs in a fresh connection: the session that built the table still holds a cursor on its tail.
-CREATE TABLE adm (id int, pad text) USING logam;
+CREATE TABLE adm (id int, pad text) USING heapnd;
 INSERT INTO adm SELECT g, repeat('x', 100) FROM generate_series(1, 40000) g;
 DELETE FROM adm WHERE (ctid::text::point)[0]::int BETWEEN 100 AND 131;
 VACUUM adm;
 \c
-SET logam.recycle_run_pages = 32;
+SET heapnd.recycle_run_pages = 32;
 INSERT INTO adm SELECT g, 'A' FROM generate_series(100001, 100200) g;
 \c
-SET logam.recycle_run_pages = 32;
+SET heapnd.recycle_run_pages = 32;
 INSERT INTO adm SELECT g, 'B' FROM generate_series(200001, 200010) g;
 SELECT count(*) AS b_rows_on_pages_a_already_filled
   FROM adm b WHERE b.pad = 'B'
    AND (b.ctid::text::point)[0] IN (SELECT (a.ctid::text::point)[0] FROM adm a WHERE a.pad = 'A');
- b_rows_on_pages_a_already_filled 
-----------------------------------
-                                0
-(1 row)
-
-SELECT logam_test_st('stale_fsm_entries') > 0 AS stale_fsm_entry_detected;
- stale_fsm_entry_detected 
---------------------------
- t
-(1 row)
-
+SELECT heapnd_test_st('stale_fsm_entries') > 0 AS stale_fsm_entry_detected;
 DROP TABLE adm;
+
 -- ---------------------------------------------------------------------
 -- A cursor honours placement-GUC changes, including reverts after a savepoint rollback
 -- ---------------------------------------------------------------------
-CREATE TABLE gucc (id int, pad text) USING logam;
+CREATE TABLE gucc (id int, pad text) USING heapnd;
 INSERT INTO gucc SELECT g, repeat('x', 100) FROM generate_series(1, 40000) g;
 DELETE FROM gucc WHERE (ctid::text::point)[0]::int BETWEEN 100 AND 170;
 VACUUM gucc;
 \c
 CREATE TEMP TABLE gucc_len AS SELECT pg_relation_size('gucc') / 8192 AS pages;
-SET logam.recycle_run_pages = 32;
+SET heapnd.recycle_run_pages = 32;
 INSERT INTO gucc SELECT g, 'first' FROM generate_series(100001, 100100) g;
 SELECT max((ctid::text::point)[0]::int) < (SELECT pages FROM gucc_len) AS first_batch_recycled
   FROM gucc WHERE pad = 'first';
- first_batch_recycled 
-----------------------
- t
-(1 row)
-
 -- recycling switched off: the rest of the recycled run must not be consumed
-SET logam.recycle_run_pages = 0;
+SET heapnd.recycle_run_pages = 0;
 INSERT INTO gucc SELECT g, 'second' FROM generate_series(200001, 200100) g;
 SELECT min((ctid::text::point)[0]::int) >= (SELECT pages FROM gucc_len) AS second_batch_not_recycled
   FROM gucc WHERE pad = 'second';
- second_batch_not_recycled 
----------------------------
- t
-(1 row)
-
 -- re-enabled by rolling a SET LOCAL back: the policy is back, so recycling resumes once the cursor's
 -- current extended range (kept on purpose: its pages are valid) is used up
-SET logam.recycle_run_pages = 32;
+SET heapnd.recycle_run_pages = 32;
 BEGIN;
 SAVEPOINT s;
-SET LOCAL logam.recycle_run_pages = 0;
+SET LOCAL heapnd.recycle_run_pages = 0;
 INSERT INTO gucc SELECT g, 'inside' FROM generate_series(300001, 300010) g;
 ROLLBACK TO s;
 INSERT INTO gucc SELECT g, 'after' FROM generate_series(400001, 403000) g;
 COMMIT;
 SELECT min((ctid::text::point)[0]::int) < (SELECT pages FROM gucc_len) AS recycling_resumed_after_revert
   FROM gucc WHERE pad = 'after';
- recycling_resumed_after_revert 
---------------------------------
- t
-(1 row)
-
 -- fsm_fallback: with no recycled run available heap's own free space map is used instead of extending
 -- (fresh connection: a cursor that still holds a range does not consult the policy until it is used up)
 \c
-SET logam.recycle_run_pages = 0;
-SET logam.fsm_fallback = on;
+SET heapnd.recycle_run_pages = 0;
+SET heapnd.fsm_fallback = on;
 CREATE TEMP TABLE gucc_len2 AS SELECT pg_relation_size('gucc') / 8192 AS pages;
 INSERT INTO gucc SELECT g, 'fallback' FROM generate_series(500001, 500100) g;
-SELECT logam_test_st('fsm_fallbacks') > 0 AS fsm_fallbacks_counted;
- fsm_fallbacks_counted 
------------------------
- t
-(1 row)
-
+SELECT heapnd_test_st('fsm_fallbacks') > 0 AS fsm_fallbacks_counted;
 SELECT min((ctid::text::point)[0]::int) < (SELECT pages FROM gucc_len2) AS fallback_reused_existing_space
   FROM gucc WHERE pad = 'fallback';
- fallback_reused_existing_space 
---------------------------------
- t
-(1 row)
-
-RESET logam.fsm_fallback;
-RESET logam.recycle_run_pages;
+RESET heapnd.fsm_fallback;
+RESET heapnd.recycle_run_pages;
 DROP TABLE gucc;
+
 -- ---------------------------------------------------------------------
 -- Wide tuples and low fillfactors: space stays near heap's, and the estimate is refreshed
 -- ---------------------------------------------------------------------
-CREATE TABLE wide_res (width int, ff int, kind text, heap_pages int, logam_pages int);
+CREATE TABLE wide_res (width int, ff int, kind text, heap_pages int, heapnd_pages int);
 DO $$
 DECLARE
     w int; f int; kind text; n int; hp int; lp int;
@@ -428,7 +271,7 @@ BEGIN
                 CONTINUE WHEN kind = 'compressible' AND w < 4000;   -- below the TOAST threshold nothing is compressed
                 n := GREATEST(40, 300000 / w);
                 EXECUTE format('CREATE TEMP TABLE wh (id int, pad text) WITH (fillfactor = %s)', f);
-                EXECUTE format('CREATE TEMP TABLE wl (id int, pad text) USING logam WITH (fillfactor = %s)', f);
+                EXECUTE format('CREATE TEMP TABLE wl (id int, pad text) USING heapnd WITH (fillfactor = %s)', f);
                 IF kind = 'plain' THEN
                     EXECUTE 'ALTER TABLE wh ALTER COLUMN pad SET STORAGE PLAIN';
                     EXECUTE 'ALTER TABLE wl ALTER COLUMN pad SET STORAGE PLAIN';
@@ -445,199 +288,112 @@ BEGIN
 END $$;
 -- one range of slack (32 pages) plus 10% is the allowance
 SELECT count(*) AS combinations,
-       count(*) FILTER (WHERE logam_pages <= heap_pages * 1.1 + 34) AS within_allowance
+       count(*) FILTER (WHERE heapnd_pages <= heap_pages * 1.1 + 34) AS within_allowance
   FROM wide_res;
- combinations | within_allowance 
---------------+------------------
-           28 |               28
-(1 row)
-
-SELECT width, ff, kind, heap_pages, logam_pages FROM wide_res WHERE logam_pages > heap_pages * 1.1 + 34 ORDER BY 1, 2, 3;
- width | ff | kind | heap_pages | logam_pages 
--------+----+------+------------+-------------
-(0 rows)
-
+SELECT width, ff, kind, heap_pages, heapnd_pages FROM wide_res WHERE heapnd_pages > heap_pages * 1.1 + 34 ORDER BY 1, 2, 3;
 DROP TABLE wide_res;
 -- a non-toastable 7000-byte tuple fits one per page whatever the fillfactor; the placement estimate
 -- must not keep offering a page that is already used up
-CREATE TABLE wide1 (id int, pad text) USING logam WITH (fillfactor = 50);
+CREATE TABLE wide1 (id int, pad text) USING heapnd WITH (fillfactor = 50);
 ALTER TABLE wide1 ALTER COLUMN pad SET STORAGE PLAIN;
-SELECT logam_stats_reset();
- logam_stats_reset 
--------------------
- 
-(1 row)
-
+SELECT heapnd_stats_reset();
 DO $$ BEGIN FOR i IN 1..60 LOOP INSERT INTO wide1 VALUES (i, repeat('x', 7000)); END LOOP; END $$;
-SELECT logam_test_st('placement_rows_missed')::numeric / logam_test_st('placement_rows') < 0.1 AS wide_tuple_miss_rate_below_10pct;
- wide_tuple_miss_rate_below_10pct 
-----------------------------------
- t
-(1 row)
-
+SELECT heapnd_test_st('placement_rows_missed')::numeric / heapnd_test_st('placement_rows') < 0.1 AS wide_tuple_miss_rate_below_10pct;
 DROP TABLE wide1;
+
 -- ---------------------------------------------------------------------
 -- Bulk inserts: policies, counters, and content identical to heap
 -- ---------------------------------------------------------------------
 CREATE TABLE bk_h (id int, pad text);
-CREATE TABLE bk_r (id int, pad text) USING logam;
-CREATE TABLE bk_n (id int, pad text) USING logam;
-CREATE TABLE bk_p (id int, pad text) USING logam;
+CREATE TABLE bk_r (id int, pad text) USING heapnd;
+CREATE TABLE bk_n (id int, pad text) USING heapnd;
+CREATE TABLE bk_p (id int, pad text) USING heapnd;
 CREATE TEMP TABLE bulk_src AS
   SELECT g AS id, repeat('b', CASE WHEN g % 7 = 0 THEN 3000 WHEN g % 3 = 0 THEN 400 ELSE 20 END) AS pad
     FROM generate_series(1, 3000) g;
-SELECT logam_stats_reset();
- logam_stats_reset 
--------------------
- 
-(1 row)
-
+SELECT heapnd_stats_reset();
 INSERT INTO bk_h SELECT * FROM bulk_src;
 INSERT INTO bk_r SELECT * FROM bulk_src;      -- INSERT..SELECT goes through single-tuple inserts
-SET logam.bulk_policy = 'native';
+SET heapnd.bulk_policy = 'native';
 INSERT INTO bk_n SELECT * FROM bulk_src;
-SET logam.bulk_policy = 'heap';
+SET heapnd.bulk_policy = 'heap';
 INSERT INTO bk_p SELECT * FROM bulk_src;
-RESET logam.bulk_policy;
+RESET heapnd.bulk_policy;
 SELECT (SELECT count(*) FROM bk_h) AS h, (SELECT count(*) FROM bk_r) AS r, (SELECT count(*) FROM bk_n) AS n, (SELECT count(*) FROM bk_p) AS p;
-  h   |  r   |  n   |  p   
-------+------+------+------
- 3000 | 3000 | 3000 | 3000
-(1 row)
-
 SELECT count(*) AS differences FROM (
   (SELECT * FROM bk_h EXCEPT ALL SELECT * FROM bk_r) UNION ALL (SELECT * FROM bk_r EXCEPT ALL SELECT * FROM bk_h)
   UNION ALL (SELECT * FROM bk_h EXCEPT ALL SELECT * FROM bk_n) UNION ALL (SELECT * FROM bk_n EXCEPT ALL SELECT * FROM bk_h)
   UNION ALL (SELECT * FROM bk_h EXCEPT ALL SELECT * FROM bk_p) UNION ALL (SELECT * FROM bk_p EXCEPT ALL SELECT * FROM bk_h)) d;
- differences 
--------------
-           0
-(1 row)
-
 -- COPY goes through multi_insert: pieces are counted per row, and a miss splits a piece
-SELECT logam_stats_reset();
- logam_stats_reset 
--------------------
- 
-(1 row)
-
-CREATE TABLE bk_c (id int, pad text) USING logam;
+SELECT heapnd_stats_reset();
+CREATE TABLE bk_c (id int, pad text) USING heapnd;
 COPY bk_c FROM STDIN;
-SELECT logam_test_st('bulk_calls') >= 1 AS bulk_call_seen,
-       logam_test_st('bulk_pieces') >= 1 AS pieces_counted,
-       logam_test_st('placement_rows') = 3 AS rows_counted_individually,
-       logam_test_st('placement_rows_matched') + logam_test_st('placement_rows_missed') = logam_test_st('placement_rows') AS rows_add_up;
- bulk_call_seen | pieces_counted | rows_counted_individually | rows_add_up 
-----------------+----------------+---------------------------+-------------
- t              | t              | t                         | t
-(1 row)
-
+1	aaaaaaaaaa
+2	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+3	c
+\.
+SELECT heapnd_test_st('bulk_calls') >= 1 AS bulk_call_seen,
+       heapnd_test_st('bulk_pieces') >= 1 AS pieces_counted,
+       heapnd_test_st('placement_rows') = 3 AS rows_counted_individually,
+       heapnd_test_st('placement_rows_matched') + heapnd_test_st('placement_rows_missed') = heapnd_test_st('placement_rows') AS rows_add_up;
 SELECT count(*) FROM bk_c;
- count 
--------
-     3
-(1 row)
-
--- COPY FREEZE keeps working on logam
+-- COPY FREEZE keeps working on heapnd
 BEGIN;
-CREATE TABLE bk_f (id int, pad text) USING logam;
+CREATE TABLE bk_f (id int, pad text) USING heapnd;
 COPY bk_f FROM STDIN (FREEZE);
+1	x
+2	y
+\.
 COMMIT;
 SELECT count(*) AS frozen_copy_rows FROM bk_f;
- frozen_copy_rows 
-------------------
-                2
-(1 row)
-
 DROP TABLE bk_h, bk_r, bk_n, bk_p, bk_c, bk_f;
-SET logam.bulk_policy = 'nope';
-ERROR:  invalid value for parameter "logam.bulk_policy": "nope"
+SET heapnd.bulk_policy = 'nope';
+
 -- ---------------------------------------------------------------------
 -- rd_tableam swap during index builds is undone on errors and cancellation
 -- ---------------------------------------------------------------------
 CREATE FUNCTION boom(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS
 $$ BEGIN IF $1 = 5 THEN RAISE EXCEPTION 'boom on 5'; END IF; RETURN $1; END $$;
-CREATE TABLE ix (id int, pad text) USING logam;
+CREATE TABLE ix (id int, pad text) USING heapnd;
 INSERT INTO ix SELECT g, 'x' FROM generate_series(1, 20) g;
 CREATE INDEX ix_boom ON ix (boom(id));                       -- fails inside the build
-ERROR:  boom on 5
 CREATE INDEX ix_ok_expr ON ix ((id * 2));                    -- expression index
 CREATE INDEX ix_ok_part ON ix (id) WHERE id > 10;            -- partial index
-SELECT logam_stats_reset();
- logam_stats_reset 
--------------------
- 
-(1 row)
-
-INSERT INTO ix SELECT g, 'y' FROM generate_series(21, 30) g; -- placement still logam's after the error
-SELECT logam_test_st('placement_rows') = 10 AS insert_still_goes_through_logam;
- insert_still_goes_through_logam 
----------------------------------
- t
-(1 row)
-
+SELECT heapnd_stats_reset();
+INSERT INTO ix SELECT g, 'y' FROM generate_series(21, 30) g; -- placement still heapnd's after the error
+SELECT heapnd_test_st('placement_rows') = 10 AS insert_still_goes_through_logam;
 -- the build evaluates the (deliberately slow) expression for every row, so the timeout always
 -- cancels it in the middle of the scan, never before it starts or after it finishes
 CREATE FUNCTION slow_id(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS
 $$ BEGIN PERFORM pg_sleep(0.05); RETURN $1; END $$;
 SET statement_timeout = '200ms';
 CREATE INDEX ix_cancelled ON ix (slow_id(id));
-ERROR:  canceling statement due to statement timeout
 RESET statement_timeout;
 SELECT to_regclass('ix_cancelled') IS NULL AS cancelled_build_left_no_index;
- cancelled_build_left_no_index 
--------------------------------
- t
-(1 row)
-
 DROP FUNCTION slow_id(int);
-SELECT logam_stats_reset();
- logam_stats_reset 
--------------------
- 
-(1 row)
-
+SELECT heapnd_stats_reset();
 INSERT INTO ix SELECT g, 'z' FROM generate_series(31, 40) g;
-SELECT logam_test_st('placement_rows') = 10 AS insert_still_goes_through_logam_after_cancel;
- insert_still_goes_through_logam_after_cancel 
-----------------------------------------------
- t
-(1 row)
-
+SELECT heapnd_test_st('placement_rows') = 10 AS insert_still_goes_through_heapnd_after_cancel;
 SELECT count(*) AS rows_after FROM ix;
- rows_after 
-------------
-         40
-(1 row)
-
 DROP TABLE ix;
 DROP FUNCTION boom(int);
+
 -- ---------------------------------------------------------------------
 -- Idle reset: a cursor that has been quiet starts over with the smallest range
 -- ---------------------------------------------------------------------
-CREATE TABLE idl (id int, pad text) USING logam;
-SET logam.idle_reset_ms = 50;
+CREATE TABLE idl (id int, pad text) USING heapnd;
+SET heapnd.idle_reset_ms = 50;
 INSERT INTO idl SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g;   -- ramps the range size up
-SELECT logam_test_st('max_range_pages') > 2 AS ramped_up;
- ramped_up 
------------
- t
-(1 row)
-
+SELECT heapnd_test_st('max_range_pages') > 2 AS ramped_up;
 SELECT pg_sleep(0.2);
- pg_sleep 
-----------
- 
-(1 row)
-
-CREATE TEMP TABLE idl_mark AS SELECT logam_test_st('pages_extended') AS before;
+CREATE TEMP TABLE idl_mark AS SELECT heapnd_test_st('pages_extended') AS before;
 DO $$
 DECLARE b bigint; a bigint; i int := 0;
 BEGIN
-    SELECT value INTO b FROM logam_stats() WHERE name = 'pages_extended';
+    SELECT value INTO b FROM heapnd_stats() WHERE name = 'pages_extended';
     LOOP
         INSERT INTO idl VALUES (0, repeat('x', 100));
-        SELECT value INTO a FROM logam_stats() WHERE name = 'pages_extended';
+        SELECT value INTO a FROM heapnd_stats() WHERE name = 'pages_extended';
         EXIT WHEN a > b;
         i := i + 1;
         IF i > 10000 THEN
@@ -647,18 +403,14 @@ BEGIN
     CREATE TEMP TABLE idl_first_range AS SELECT a - b AS pages;
 END $$;
 SELECT pages AS first_range_after_idle FROM idl_first_range;
- first_range_after_idle 
-------------------------
-                      2
-(1 row)
-
-RESET logam.idle_reset_ms;
+RESET heapnd.idle_reset_ms;
 DROP TABLE idl;
+
 -- ---------------------------------------------------------------------
--- Differential test: identical statements on heap and logam leave identical contents
+-- Differential test: identical statements on heap and heapnd leave identical contents
 -- ---------------------------------------------------------------------
 CREATE TABLE dif_h (id int PRIMARY KEY, v int, pad text);
-CREATE TABLE dif_l (id int PRIMARY KEY, v int, pad text) USING logam;
+CREATE TABLE dif_l (id int PRIMARY KEY, v int, pad text) USING heapnd;
 DO $$
 DECLARE t text; stmts text[];
 BEGIN
@@ -682,207 +434,131 @@ INSERT INTO dif_l SELECT g, 1, 'after vacuum' FROM generate_series(20001, 20500)
 SELECT (SELECT count(*) FROM dif_h) = (SELECT count(*) FROM dif_l) AS same_count,
        (SELECT count(*) FROM ((SELECT * FROM dif_h EXCEPT ALL SELECT * FROM dif_l)
                               UNION ALL (SELECT * FROM dif_l EXCEPT ALL SELECT * FROM dif_h)) d) AS differing_rows;
- same_count | differing_rows 
-------------+----------------
- t          |              0
-(1 row)
-
 DROP TABLE dif_h, dif_l;
+
 -- A stale FSM entry for block zero still needs admission on a fresh cursor.
-CREATE TABLE admission_probe (payload text) USING logam;
+CREATE TABLE admission_probe (payload text) USING heapnd;
 ALTER TABLE admission_probe ALTER COLUMN payload SET STORAGE PLAIN;
-SET logam.reuse_free_space = on;
+SET heapnd.reuse_free_space = on;
 INSERT INTO admission_probe VALUES ('seed');
 DELETE FROM admission_probe;
 VACUUM (TRUNCATE FALSE) admission_probe;
 INSERT INTO admission_probe VALUES (repeat('a', 1200));
 BEGIN;
-SET LOCAL logam.reuse_free_space = off;
-SET LOCAL logam.recycle_run_pages = 0;
-SET LOCAL logam.reuse_min_free_pct = 90;
-SET LOCAL logam.fsm_fallback = off;
+SET LOCAL heapnd.reuse_free_space = off;
+SET LOCAL heapnd.recycle_run_pages = 0;
+SET LOCAL heapnd.reuse_min_free_pct = 90;
+SET LOCAL heapnd.fsm_fallback = off;
 DO $$
 BEGIN
-    PERFORM logam_stats_reset();
+    PERFORM heapnd_stats_reset();
     INSERT INTO admission_probe VALUES ('probe');
-    IF logam_test_st('stale_fsm_entries') IS DISTINCT FROM 1 THEN
+    IF heapnd_test_st('stale_fsm_entries') IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'recycled block zero was not checked against the admission threshold';
     END IF;
 END $$;
 COMMIT;
-RESET logam.reuse_free_space;
+RESET heapnd.reuse_free_space;
 DROP TABLE admission_probe;
 -- ---------------------------------------------------------------------
 -- Warm-up: a backend that has placed little shares heap's pages instead of stranding a range
 -- ---------------------------------------------------------------------
-CREATE TABLE wu (id int, pad text) USING logam;
+CREATE TABLE wu (id int, pad text) USING heapnd;
 \c -
-SET logam.warmup_kb = 64;
+SET heapnd.warmup_kb = 64;
 INSERT INTO wu VALUES (1, repeat('x', 100));
-SELECT logam_test_st('probation_ops') AS probation_ops, logam_test_st('ranges_extended') AS ranges_extended;
- probation_ops | ranges_extended 
----------------+-----------------
-             1 |               0
-(1 row)
-
+SELECT heapnd_test_st('probation_ops') AS probation_ops, heapnd_test_st('ranges_extended') AS ranges_extended;
 \c -
-SET logam.warmup_kb = 64;
+SET heapnd.warmup_kb = 64;
 INSERT INTO wu VALUES (2, repeat('x', 100));
 \c -
-SET logam.warmup_kb = 64;
+SET heapnd.warmup_kb = 64;
 INSERT INTO wu VALUES (3, repeat('x', 100));
 SELECT count(*) AS rows, pg_relation_size('wu') / current_setting('block_size')::int AS pages
   FROM wu;                                              -- three connections, one shared page
- rows | pages 
-------+-------
-    3 |     1
-(1 row)
-
 -- the same backend keeps writing: after 64 kB it starts ranges
 INSERT INTO wu SELECT g, repeat('x', 100) FROM generate_series(4, 1000) g;
-SELECT logam_test_st('ranges_extended') >= 1 AS ranges_started,
-       logam_test_st('probation_ops') BETWEEN 2 AND 999 AS probation_was_short;
- ranges_started | probation_was_short 
-----------------+---------------------
- t              | t
-(1 row)
-
+SELECT heapnd_test_st('ranges_extended') >= 1 AS ranges_started,
+       heapnd_test_st('probation_ops') BETWEEN 2 AND 999 AS probation_was_short;
 -- a COPY batch below the threshold goes to heap, a large one does not
 \c -
-SET logam.warmup_kb = 64;
+SET heapnd.warmup_kb = 64;
 COPY wu FROM STDIN;
-SELECT logam_test_st('bulk_calls') AS bulk_calls, logam_test_st('probation_ops') AS probation_ops,
-       logam_test_st('ranges_extended') AS ranges_extended;
- bulk_calls | probation_ops | ranges_extended 
-------------+---------------+-----------------
-          1 |             1 |               0
-(1 row)
-
+2000	a
+2001	b
+\.
+SELECT heapnd_test_st('bulk_calls') AS bulk_calls, heapnd_test_st('probation_ops') AS probation_ops,
+       heapnd_test_st('ranges_extended') AS ranges_extended;
 INSERT INTO wu SELECT g, repeat('x', 100) FROM generate_series(3000, 4000) g;
-SELECT logam_test_st('ranges_extended') >= 1 AS ranges_after_warm_up;
- ranges_after_warm_up 
-----------------------
- t
-(1 row)
-
+SELECT heapnd_test_st('ranges_extended') >= 1 AS ranges_after_warm_up;
 -- 0 turns the warm-up off
 \c -
-SET logam.warmup_kb = 0;
+SET heapnd.warmup_kb = 0;
 INSERT INTO wu VALUES (5000, 'z');
-SELECT logam_test_st('probation_ops') AS probation_ops, logam_test_st('ranges_extended') AS ranges_extended;
- probation_ops | ranges_extended 
----------------+-----------------
-             0 |               1
-(1 row)
-
+SELECT heapnd_test_st('probation_ops') AS probation_ops, heapnd_test_st('ranges_extended') AS ranges_extended;
 SELECT count(*) AS rows FROM wu;
- rows 
-------
- 2004
-(1 row)
-
 DROP TABLE wu;
-SET logam.warmup_kb = 0;
+SET heapnd.warmup_kb = 0;
+
 -- ---------------------------------------------------------------------
 -- Interoperability with heap's own commands and scan types
 -- ---------------------------------------------------------------------
 -- temporary relation: vacuum frees pages, inserts reuse them
-CREATE TEMP TABLE io_t (id int, pad text) USING logam;
+CREATE TEMP TABLE io_t (id int, pad text) USING heapnd;
 INSERT INTO io_t SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g;
 DELETE FROM io_t WHERE id % 2 = 0;
 VACUUM io_t;
 INSERT INTO io_t SELECT g, repeat('y', 100) FROM generate_series(1, 10000) g;
 SELECT count(*) AS temp_rows FROM io_t;
- temp_rows 
------------
-     20000
-(1 row)
-
 DROP TABLE io_t;
+
 -- rewrites and access-method changes in both directions, with out-of-line (TOAST) values
-CREATE TABLE io_w (id int PRIMARY KEY, p text) USING logam;
+CREATE TABLE io_w (id int PRIMARY KEY, p text) USING heapnd;
 INSERT INTO io_w SELECT g, (SELECT string_agg(md5(g::text || i), '') FROM generate_series(1, 200) i)
   FROM generate_series(1, 100) g;
 SELECT count(*) AS rows, sum(length(p)) AS payload_bytes FROM io_w;
- rows | payload_bytes 
-------+---------------
-  100 |        640000
-(1 row)
-
 ALTER TABLE io_w SET ACCESS METHOD heap;
 SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'io_w';
- amname 
---------
- heap
-(1 row)
-
 INSERT INTO io_w SELECT g, 'heap' FROM generate_series(101, 110) g;
-ALTER TABLE io_w SET ACCESS METHOD logam;
-INSERT INTO io_w SELECT g, 'logam' FROM generate_series(111, 120) g;
+ALTER TABLE io_w SET ACCESS METHOD heapnd;
+INSERT INTO io_w SELECT g, 'heapnd' FROM generate_series(111, 120) g;
 VACUUM FULL io_w;
 INSERT INTO io_w SELECT g, 'vf' FROM generate_series(121, 130) g;
 CLUSTER io_w USING io_w_pkey;
 INSERT INTO io_w SELECT g, 'cl' FROM generate_series(131, 140) g;
 SELECT count(*) AS rows, sum(length(p)) AS payload_bytes FROM io_w;
- rows | payload_bytes 
-------+---------------
-  140 |        640130
-(1 row)
-
 -- scan types that go through the table AM
 ANALYZE io_w;
 SELECT count(*) AS tablesample_rows FROM io_w TABLESAMPLE SYSTEM (100);
- tablesample_rows 
-------------------
-              140
-(1 row)
-
 SELECT count(*) AS tid_range_rows FROM io_w WHERE ctid >= '(0,1)' AND ctid < '(100000,1)';
- tid_range_rows 
-----------------
-            140
-(1 row)
-
 SET enable_seqscan = off; SET enable_indexscan = off;
 SELECT count(*) AS bitmap_rows FROM io_w WHERE id < 50;
- bitmap_rows 
--------------
-          49
-(1 row)
-
 RESET enable_seqscan; RESET enable_indexscan;
 DROP TABLE io_w;
--- partitions: attach and detach a logam partition, inserts keep working on both sides
+
+-- partitions: attach and detach a heapnd partition, inserts keep working on both sides
 CREATE TABLE io_p (id int, p text) PARTITION BY RANGE (id);
-CREATE TABLE io_p1 PARTITION OF io_p FOR VALUES FROM (0) TO (100) USING logam;
-CREATE TABLE io_p2 (LIKE io_p) USING logam;
+CREATE TABLE io_p1 PARTITION OF io_p FOR VALUES FROM (0) TO (100) USING heapnd;
+CREATE TABLE io_p2 (LIKE io_p) USING heapnd;
 INSERT INTO io_p SELECT g, 'a' FROM generate_series(0, 99) g;
 ALTER TABLE io_p ATTACH PARTITION io_p2 FOR VALUES FROM (100) TO (200);
 INSERT INTO io_p SELECT g, 'b' FROM generate_series(100, 199) g;
 ALTER TABLE io_p DETACH PARTITION io_p1;
 INSERT INTO io_p1 SELECT g, 'c' FROM generate_series(0, 99) g;
 SELECT (SELECT count(*) FROM io_p) AS parent_rows, (SELECT count(*) FROM io_p1) AS detached_rows;
- parent_rows | detached_rows 
--------------+---------------
-         100 |           200
-(1 row)
-
 DROP TABLE io_p, io_p1;
--- a parallel scan reads logam like heap
-CREATE TABLE io_par (id int, p text) USING logam;
+
+-- a parallel scan reads heapnd like heap
+CREATE TABLE io_par (id int, p text) USING heapnd;
 INSERT INTO io_par SELECT g, repeat('x', 50) FROM generate_series(1, 100000) g;
 SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
 SET min_parallel_table_scan_size = 0;
 SELECT count(*) AS parallel_rows, sum(id) AS parallel_sum FROM io_par;
- parallel_rows | parallel_sum 
----------------+--------------
-        100000 |   5000050000
-(1 row)
-
 RESET max_parallel_workers_per_gather; RESET parallel_setup_cost; RESET parallel_tuple_cost;
 RESET min_parallel_table_scan_size;
 DROP TABLE io_par;
-DROP FUNCTION logam_test_st(text);
+
+DROP FUNCTION heapnd_test_st(text);
 DROP TABLE ttl, ff;
 DROP TABLE l, c, ctas, big, p_heap, p_log, ev;
-DROP EXTENSION logam;
+DROP EXTENSION heapnd;

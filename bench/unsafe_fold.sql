@@ -10,13 +10,13 @@ CREATE OR REPLACE FUNCTION bench_counter_fold_truncate(counter regclass,
 RETURNS bigint
 LANGUAGE plpgsql AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     cur smallint := (floor(date_part('epoch', now()) / p.window_seconds)::bigint % 2)::smallint;
     part smallint;
     n bigint := 0;
     k bigint;
 BEGIN
-    IF NOT pg_try_advisory_xact_lock(hashtext('logam_counter_fold'), counter::oid::int) THEN
+    IF NOT pg_try_advisory_xact_lock(hashtext('heapnd_counter_fold'), counter::oid::int) THEN
         RETURN -1;
     END IF;
     PERFORM set_config('lock_timeout', (extract(epoch FROM lock_wait) * 1000)::bigint::text || 'ms', true);

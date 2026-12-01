@@ -1,16 +1,16 @@
 #!/bin/sh
-# Qualification tests: run logam through the lifecycle events a single-cluster regression test
+# Qualification tests: run heapnd through the lifecycle events a single-cluster regression test
 # cannot cover.  Each area builds and destroys its own throwaway clusters under a mktemp
 # directory; no existing server is touched.
 #   replication  physical streaming replication to a standby, then promotion and writes on the new primary
 #   pitr         base backup + WAL archive, point-in-time recovery to a restore point, pg_dump/pg_restore
 #   upgrade      pg_upgrade --link across every consecutive pair of PG_CONFIGS
 #   crash        kill -9 the postmaster mid-workload; recovery must replay exactly the committed prefix
-#   prepared     two-phase commit across a kill -9 crash (prepared logam writes + counter adds)
+#   prepared     two-phase commit across a kill -9 crash (prepared heapnd writes + counter adds)
 #   cancel       repeated pg_cancel_backend against inserting backends: no corruption, locks clean
-#   segments     a >1 GB logam relation: segment-boundary pages, index build, delete/recycle/insert
+#   segments     a >1 GB heapnd relation: segment-boundary pages, index build, delete/recycle/insert
 #   manybackend  150 concurrent inserters into one table: no failures, bounded abandoned-page slack
-#   ssi          serializable write-skew through the logam insert path: exactly one writer commits
+#   ssi          serializable write-skew through the heapnd insert path: exactly one writer commits
 #   enospc       full data volume (statement ERROR, server survives, resumes after space is freed) and
 #                full WAL volume (PANIC crash loop, recovers once space is freed), on small loop-mounted
 #                ext4 images (needs udisksctl and debugfs; the area is SKIPped without them)
@@ -24,7 +24,7 @@
 set -u
 
 FAIL=0; SKIPS=0
-T=$(mktemp -d /tmp/logam-qual.XXXXXX)
+T=$(mktemp -d /tmp/heapnd-qual.XXXXXX)
 mkdir -p "$T/sock"
 : > "$T/clusters"; : > "$T/loops"
 PGUSER=${PGUSER:-postgres}; export PGUSER
@@ -97,7 +97,7 @@ neednum() { # value label — guard arithmetic against a dead server (dash abort
 # checksum queries over the workload objects: logical sums; plus relpages (a catalog value,
 # replicated/replayed identically); plus exact relation size (only valid for link-mode pg_upgrade —
 # a replayed replica can be SMALLER than the primary because range pages a backend extended but never
-# filled ("abandoned" in logam_stats) do not enter WAL and are never materialized on the replica).
+# filled ("abandoned" in heapnd_stats) do not enter WAL and are never materialized on the replica).
 LQ="SELECT (SELECT count(*) FROM qt)||' '||(SELECT sum(id) FROM qt)||' '||(SELECT sum(k) FROM qt)||' '||(SELECT sum(length(pad)) FROM qt)||' '||(SELECT sum(v) FROM qc)||' '||(SELECT count(*) FROM qc_base)||' '||(SELECT count(*) FROM qc_delta)"
 LPRQ="SELECT r||' '||(SELECT relpages FROM pg_class WHERE oid='qt'::regclass) FROM ($LQ) s(r)"
 LSQ="SELECT r||' '||pg_relation_size('qt') FROM ($LQ) s(r)"
@@ -107,23 +107,23 @@ szdiff() { # primary_size other_port label — replica size must be within [0, 2
   ok "$3: replica relation size within range slack (delta $D bytes)" "$([ $D -ge 0 ] && [ $D -le 2097152 ] && echo t || echo f)" t
 }
 
-workload() { # port — qdb: a logam table with an index, dead space and a second burst, and a
-             # logam-delta counter with folded and pending rows.  Leaves qc_delta = {key 7: +5}.
+workload() { # port — qdb: a heapnd table with an index, dead space and a second burst, and a
+             # heapnd-delta counter with folded and pending rows.  Leaves qc_delta = {key 7: +5}.
   q "$1" postgres "CREATE DATABASE qdb" >/dev/null
-  set1 "$1" qdb "CREATE EXTENSION logam"
-  set1 "$1" qdb "CREATE TABLE qt (id bigint PRIMARY KEY, k int, pad text) USING logam"
+  set1 "$1" qdb "CREATE EXTENSION heapnd"
+  set1 "$1" qdb "CREATE TABLE qt (id bigint PRIMARY KEY, k int, pad text) USING heapnd"
   set1 "$1" qdb "INSERT INTO qt SELECT g, g%37, repeat('x', (g%97)::int) FROM generate_series(1,30000) g"
   set1 "$1" qdb "DELETE FROM qt WHERE id % 11 = 0"
   set1 "$1" qdb "VACUUM qt"
   set1 "$1" qdb "INSERT INTO qt SELECT 30000+g, g%37, repeat('y', (g%53)::int) FROM generate_series(1,9000) g"
   set1 "$1" qdb "CREATE INDEX qt_k ON qt (k)"
-  set1 "$1" qdb "SELECT logam_counter_create('qc', delta_am => 'logam', window_seconds => 86400)"
-  set1 "$1" qdb "SELECT logam_counter_add('qc', (g%100)::bigint, 1) FROM generate_series(1,5000) g"
-  set1 "$1" qdb "SELECT logam_counter_fold('qc', force => true)"
-  set1 "$1" qdb "SELECT logam_counter_add('qc', 7::bigint, 5)"
+  set1 "$1" qdb "SELECT heapnd_counter_create('qc', delta_am => 'heapnd', window_seconds => 86400)"
+  set1 "$1" qdb "SELECT heapnd_counter_add('qc', (g%100)::bigint, 1) FROM generate_series(1,5000) g"
+  set1 "$1" qdb "SELECT heapnd_counter_fold('qc', force => true)"
+  set1 "$1" qdb "SELECT heapnd_counter_add('qc', 7::bigint, 5)"
 }
 
-probe() { # port label probe_id — the database must still take logam writes and keep counter
+probe() { # port label probe_id — the database must still take heapnd writes and keep counter
           # arithmetic exact.  Adds key 9 (+3), folds, checks the delta.  probe_id must be
           # unique across the cluster's lifetime (probes accumulate).
   PP=$1; PL=$2; PID=$3
@@ -131,14 +131,14 @@ probe() { # port label probe_id — the database must still take logam writes an
   ok "$PL: amcheck bt_index_check" "$(q "$PP" qdb "SELECT bt_index_check('qt_pkey'::regclass, true)")" ""
   S0=$(q "$PP" qdb "SELECT sum(v) FROM qc")
   PD=$(q "$PP" qdb "SELECT count(*) FROM qc_delta")
-  q "$PP" qdb "SELECT logam_counter_add('qc', 9::bigint, 3)" >/dev/null
-  FR=$(q "$PP" qdb "SELECT logam_counter_fold('qc', force => true)")
+  q "$PP" qdb "SELECT heapnd_counter_add('qc', 9::bigint, 3)" >/dev/null
+  FR=$(q "$PP" qdb "SELECT heapnd_counter_fold('qc', force => true)")
   ok "$PL: fold folds the pending keys" "$FR" "$((PD + 1))"
   S1=$(q "$PP" qdb "SELECT sum(v) FROM qc")
   ok "$PL: counter total exact across the fold (+3)" "$((S1 - S0))" "3"
   qr "$PP" qdb "INSERT INTO qt VALUES ($PID, 9, 'probe')"
-  ok "$PL: logam insert works" "$RC" "0"
-  ok "$PL: logam_stats runs" "$(q "$PP" qdb "SELECT count(*) >= 0 FROM logam_stats()")" "t"
+  ok "$PL: heapnd insert works" "$RC" "0"
+  ok "$PL: heapnd_stats runs" "$(q "$PP" qdb "SELECT count(*) >= 0 FROM heapnd_stats()")" "t"
 }
 
 area_replication() {
@@ -158,7 +158,7 @@ area_replication() {
   ok "state identical on the standby (logical + catalog)" "$(q $SP qdb "$LPRQ")" "$WANT"
   szdiff $WSZ $SP "standby"
   q $PP qdb "INSERT INTO qt SELECT 40000+g, 5, repeat('z', 20) FROM generate_series(1,2000) g" >/dev/null
-  q $PP qdb "SELECT logam_counter_add('qc', 8::bigint, 4)" >/dev/null
+  q $PP qdb "SELECT heapnd_counter_add('qc', 8::bigint, 4)" >/dev/null
   WANT=$(q $PP qdb "$LPRQ"); WSZ=$(q $PP qdb "SELECT pg_relation_size('qt')")
   LSN=$(q $PP postgres "SELECT pg_current_wal_lsn()")
   ok "standby tracks post-backup writes" "$(waitfor $SP qdb "SELECT pg_last_wal_replay_lsn() >= '$LSN'::pg_lsn" t && echo t || echo f)" t
@@ -176,20 +176,20 @@ area_pitr() {
   mkdir -p "$T/archive"
   boot "$T/pprim" "$NEWB" $PP "autovacuum = off" "archive_mode = on" "archive_command = 'cp %p $T/archive/%f'"
   q $PP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $PP qdb "CREATE EXTENSION logam"
-  set1 $PP qdb "CREATE TABLE qt (id bigint PRIMARY KEY, k int, pad text) USING logam"
-  set1 $PP qdb "SELECT logam_counter_create('qc', delta_am => 'logam', window_seconds => 86400)"
+  set1 $PP qdb "CREATE EXTENSION heapnd"
+  set1 $PP qdb "CREATE TABLE qt (id bigint PRIMARY KEY, k int, pad text) USING heapnd"
+  set1 $PP qdb "SELECT heapnd_counter_create('qc', delta_am => 'heapnd', window_seconds => 86400)"
   "$NEWB/pg_basebackup" -h "$T/sock" -p $PP -U $PGUSER -D "$T/pbck" -X stream >/dev/null 2>&1 || die "pg_basebackup"
   # workload A belongs to the recovery target; workload B comes after and must not survive
   set1 $PP qdb "INSERT INTO qt SELECT g, g%37, repeat('x', (g%97)::int) FROM generate_series(1,20000) g"
-  set1 $PP qdb "SELECT logam_counter_add('qc', (g%100)::bigint, 1) FROM generate_series(1,2000) g"
-  set1 $PP qdb "SELECT logam_counter_fold('qc', force => true)"
-  set1 $PP qdb "SELECT logam_counter_add('qc', 7::bigint, 5)"
+  set1 $PP qdb "SELECT heapnd_counter_add('qc', (g%100)::bigint, 1) FROM generate_series(1,2000) g"
+  set1 $PP qdb "SELECT heapnd_counter_fold('qc', force => true)"
+  set1 $PP qdb "SELECT heapnd_counter_add('qc', 7::bigint, 5)"
   set1 $PP qdb "CREATE INDEX qt_k ON qt (k)"
   AWANT=$(q $PP qdb "$LPRQ"); ASZ=$(q $PP qdb "SELECT pg_relation_size('qt')")
   q $PP postgres "SELECT pg_create_restore_point('qmark')" >/dev/null
   set1 $PP qdb "INSERT INTO qt SELECT 50000+g, 1, 'B' FROM generate_series(1,5000) g"
-  set1 $PP qdb "SELECT logam_counter_add('qc', 8::bigint, 9)"
+  set1 $PP qdb "SELECT heapnd_counter_add('qc', 8::bigint, 9)"
   FULL=$(q $PP qdb "$LQ")
   BEFORE=$(q $PP postgres "SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
   q $PP postgres "SELECT pg_switch_wal()" >/dev/null
@@ -200,7 +200,7 @@ area_pitr() {
   ok "pg_dump output restores cleanly" "$?" "0"
   ok "restored database matches logically" "$(q $PP qdb2 "$LQ")" "$FULL"
   ok "counter fold works in the restored database (registry survived the dump)" \
-     "$(q $PP qdb2 "SELECT logam_counter_fold('qc', force => true)")" "2"   # keys 7 and 8 pending
+     "$(q $PP qdb2 "SELECT heapnd_counter_fold('qc', force => true)")" "2"   # keys 7 and 8 pending
   stopc "$T/pprim" "$NEWB"
   cp -a "$T/pbck" "$T/prestore"
   chmod 700 "$T/prestore"
@@ -258,7 +258,7 @@ area_crash() {
   newport; CP=$P
   boot "$T/crash" "$NEWB" $CP "autovacuum = off" "checkpoint_timeout = 1800" "max_wal_size = 4GB"
   q $CP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $CP qdb "CREATE EXTENSION logam; CREATE TABLE cr (id bigint PRIMARY KEY, pad text) USING logam"
+  set1 $CP qdb "CREATE EXTENSION heapnd; CREATE TABLE cr (id bigint PRIMARY KEY, pad text) USING heapnd"
   : > "$T/acked"
   ( I=0; while :; do
       I=$((I + 1))
@@ -292,11 +292,11 @@ area_crash() {
   ok "index consistent after the crash" "$(q $CP qdb "SELECT bt_index_check('cr_pkey'::regclass, true)")" ""
   N0=$(q $CP qdb "SELECT count(*) FROM cr")
   qr $CP qdb "INSERT INTO cr SELECT 900000+g, repeat('y', 300) FROM generate_series(1, 2000) g"
-  ok "logam takes writes after the crash" "$RC" "0"
+  ok "heapnd takes writes after the crash" "$RC" "0"
   ok "post-crash insert count" "$(q $CP qdb "SELECT count(*) FROM cr")" "$((N0 + 2000))"
-  q $CP qdb "SELECT logam_counter_create('cc', delta_am => 'logam', window_seconds => 86400)" >/dev/null
-  q $CP qdb "SELECT logam_counter_add('cc', 1::bigint, 10) FROM generate_series(1, 100) g" >/dev/null
-  ok "counter folds after the crash" "$(q $CP qdb "SELECT logam_counter_fold('cc', force => true)")" "1"
+  q $CP qdb "SELECT heapnd_counter_create('cc', delta_am => 'heapnd', window_seconds => 86400)" >/dev/null
+  q $CP qdb "SELECT heapnd_counter_add('cc', 1::bigint, 10) FROM generate_series(1, 100) g" >/dev/null
+  ok "counter folds after the crash" "$(q $CP qdb "SELECT heapnd_counter_fold('cc', force => true)")" "1"
   ok "counter sum exact after the crash" "$(q $CP qdb "SELECT sum(v) FROM cc")" "1000"
   q $CP qdb "VACUUM cr" >/dev/null; q $CP qdb "CHECKPOINT" >/dev/null
   stopc "$T/crash" "$NEWB"
@@ -351,7 +351,7 @@ area_enospc() {
   newport; EP=$P
   WALDIR="$T/walA" boot "$DTA/pgdata" "$NEWB" $EP "autovacuum = off" "shared_buffers = 32MB" "max_wal_size = 2GB"
   q $EP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $EP qdb "CREATE EXTENSION logam; CREATE TABLE et (id bigint PRIMARY KEY, pad text) USING logam; CREATE EXTENSION amcheck"
+  set1 $EP qdb "CREATE EXTENSION heapnd; CREATE TABLE et (id bigint PRIMARY KEY, pad text) USING heapnd; CREATE EXTENSION amcheck"
   FREE=$(df -Pm "$DTA" | awk 'NR == 2 {print $4}')
   FILL=$((FREE - 18))
   [ $FILL -gt 5 ] || die "data image too small after initdb (free ${FREE}M)"
@@ -382,7 +382,7 @@ area_enospc() {
   newport; WP=$P
   WALDIR="$WALM/wal" boot "$T/wdata" "$NEWB" $WP "autovacuum = off"
   q $WP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $WP qdb "CREATE EXTENSION logam; CREATE TABLE wt (id bigint PRIMARY KEY, pad text) USING logam; CREATE EXTENSION amcheck"
+  set1 $WP qdb "CREATE EXTENSION heapnd; CREATE TABLE wt (id bigint PRIMARY KEY, pad text) USING heapnd; CREATE EXTENSION amcheck"
   FREE=$(df -Pm "$WALM" | awk 'NR == 2 {print $4}')
   FILL=$((FREE - 14))
   [ $FILL -gt 5 ] || die "wal image too small after initdb (free ${FREE}M)"
@@ -419,7 +419,7 @@ area_enospc() {
   D=$((CNT / 100 - ACKED))
   ok "B: at most one in-flight batch past the last ack" "$([ $D -ge 0 ] && [ $D -le 1 ] && echo t || echo f)" t
   ok "B: index consistent" "$(q $WP qdb "SELECT bt_index_check('wt_pkey'::regclass, true)")" ""
-  ok "B: logam takes writes after recovery" \
+  ok "B: heapnd takes writes after recovery" \
      "$(q $WP qdb "WITH x AS (INSERT INTO wt SELECT 990000 + g, 'z' FROM generate_series(1, 500) g RETURNING 1) SELECT count(*) FROM x")" "500"
   stopc "$T/wdata" "$NEWB"
 }
@@ -429,9 +429,9 @@ area_prepared() {
   newport; XP=$P
   boot "$T/prep" "$NEWB" $XP "autovacuum = off" "max_prepared_transactions = 10"
   q $XP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $XP qdb "CREATE EXTENSION logam; CREATE TABLE px (id bigint PRIMARY KEY, tag text) USING logam; SELECT logam_counter_create('pc', delta_am => 'logam', window_seconds => 86400)"
+  set1 $XP qdb "CREATE EXTENSION heapnd; CREATE TABLE px (id bigint PRIMARY KEY, tag text) USING heapnd; SELECT heapnd_counter_create('pc', delta_am => 'heapnd', window_seconds => 86400)"
   set1 $XP qdb "INSERT INTO px SELECT g, 'base' FROM generate_series(1, 1000) g"
-  set1 $XP qdb "BEGIN; INSERT INTO px VALUES (2001, 'x1'); SELECT logam_counter_add('pc', 1::bigint, 5); PREPARE TRANSACTION 'x1'"
+  set1 $XP qdb "BEGIN; INSERT INTO px VALUES (2001, 'x1'); SELECT heapnd_counter_add('pc', 1::bigint, 5); PREPARE TRANSACTION 'x1'"
   set1 $XP qdb "BEGIN; INSERT INTO px VALUES (2002, 'x2'); PREPARE TRANSACTION 'x2'"
   PID=$(head -1 "$T/prep/postmaster.pid")
   killcluster "$T/prep"
@@ -445,7 +445,7 @@ area_prepared() {
   set1 $XP qdb "ROLLBACK PREPARED 'x2'"
   ok "rolled-back prepared row is absent" "$(q $XP qdb "SELECT count(*) FROM px WHERE id = 2002")" "0"
   qr $XP qdb "INSERT INTO px VALUES (2003, 'post')"
-  ok "logam takes writes after recovery" "$RC" "0"
+  ok "heapnd takes writes after recovery" "$RC" "0"
   stopc "$T/prep" "$NEWB"
 }
 
@@ -454,7 +454,7 @@ area_cancel() {
   newport; CP=$P
   boot "$T/cancel" "$NEWB" $CP "autovacuum = off"
   q $CP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $CP qdb "CREATE EXTENSION logam; CREATE TABLE cx (id bigserial PRIMARY KEY, pad text) USING logam; CREATE EXTENSION amcheck"
+  set1 $CP qdb "CREATE EXTENSION heapnd; CREATE TABLE cx (id bigserial PRIMARY KEY, pad text) USING heapnd; CREATE EXTENSION amcheck"
   ( while :; do
       psql -X -q -h "$T/sock" -p $CP -U $PGUSER -d qdb \
         -c "INSERT INTO cx (pad) SELECT repeat('x', 2000) FROM generate_series(1, 5000)" >/dev/null 2>&1
@@ -472,7 +472,7 @@ area_cancel() {
   CNT=$(q $CP qdb "SELECT count(*) FROM cx"); neednum "$CNT" "cancel: count(*)" || { stopc "$T/cancel" "$NEWB"; return; }
   ok "some inserts landed and none duplicated" "$(q $CP qdb "SELECT count(*) > 0 AND count(*) = count(DISTINCT id) FROM cx")" "t"
   ok "index consistent after cancellations" "$(q $CP qdb "SELECT bt_index_check('cx_pkey'::regclass, true)")" ""
-  ok "logam takes writes after cancellations" \
+  ok "heapnd takes writes after cancellations" \
      "$(q $CP qdb "WITH x AS (INSERT INTO cx (pad) SELECT 'y' FROM generate_series(1, 1000) RETURNING 1) SELECT count(*) FROM x")" "1000"
   qr $CP qdb "VACUUM cx"; ok "vacuum after cancellations" "$RC" "0"
   stopc "$T/cancel" "$NEWB"
@@ -483,7 +483,7 @@ area_segments() {
   newport; SP=$P
   boot "$T/seg" "$NEWB" $SP "autovacuum = off" "checkpoint_timeout = 3600" "max_wal_size = 8GB"
   q $SP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $SP qdb "CREATE EXTENSION logam; CREATE TABLE sx (id bigint, pad text) USING logam; CREATE EXTENSION pageinspect"
+  set1 $SP qdb "CREATE EXTENSION heapnd; CREATE TABLE sx (id bigint, pad text) USING heapnd; CREATE EXTENSION pageinspect"
   # ~1.36 GB: 2.2M rows x ~620 B, generated server-side (fast, no client round trip)
   set1 $SP qdb "COPY sx FROM PROGRAM 'seq 1 2200000 | awk ''{printf \"%s\t%0600d\n\", \$1, \$1}'''"
   ok "relation crossed the 1 GB segment boundary" "$(q $SP qdb "SELECT pg_relation_size('sx') > 1073741824")" "t"
@@ -491,7 +491,7 @@ area_segments() {
   ok "second segment file exists" "$([ -f "$T/seg/$RF.1" ] && echo t || echo f)" t
   ok "last page of segment 0 readable" "$(q $SP qdb "SELECT count(*) >= 0 FROM heap_page_items(get_raw_page('sx', 131071))")" "t"
   ok "first page of segment 1 readable" "$(q $SP qdb "SELECT count(*) >= 0 FROM heap_page_items(get_raw_page('sx', 131072))")" "t"
-  set1 $SP qdb "ALTER TABLE sx ADD PRIMARY KEY (id)"    # also covers index build over a multi-segment logam table
+  set1 $SP qdb "ALTER TABLE sx ADD PRIMARY KEY (id)"    # also covers index build over a multi-segment heapnd table
   q $SP qdb "CREATE EXTENSION IF NOT EXISTS amcheck" >/dev/null
   ok "index consistent across segments" "$(q $SP qdb "SELECT bt_index_check('sx_pkey'::regclass, true)")" ""
   set1 $SP qdb "DELETE FROM sx WHERE id <= 200000"
@@ -502,11 +502,11 @@ area_segments() {
 }
 
 area_manybackend() {
-  echo "== many-backend growth on one logam table ($("$NEWB"/postgres --version | awk '{print $NF}'))"
+  echo "== many-backend growth on one heapnd table ($("$NEWB"/postgres --version | awk '{print $NF}'))"
   newport; MP=$P
   boot "$T/many" "$NEWB" $MP "autovacuum = off" "max_connections = 230"
   q $MP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $MP qdb "CREATE EXTENSION logam; CREATE TABLE mx (id bigserial PRIMARY KEY, b int, pad text) USING logam"
+  set1 $MP qdb "CREATE EXTENSION heapnd; CREATE TABLE mx (id bigserial PRIMARY KEY, b int, pad text) USING heapnd"
   printf 'INSERT INTO mx (b, pad) VALUES (1, repeat('"'"'x'"'"', 200));\n' > "$T/mx.sql"
   pgbench -n -c 150 -j 30 -T 15 -h "$T/sock" -p $MP -U $PGUSER -f "$T/mx.sql" qdb > "$T/mx.out" 2>&1 \
     || { cat "$T/mx.out"; die "pgbench"; }
@@ -524,11 +524,11 @@ area_manybackend() {
 }
 
 area_ssi() {
-  echo "== serializable (SSI) workloads on logam ($("$NEWB"/postgres --version | awk '{print $NF}'))"
+  echo "== serializable (SSI) workloads on heapnd ($("$NEWB"/postgres --version | awk '{print $NF}'))"
   newport; SP=$P
   boot "$T/ssi" "$NEWB" $SP "autovacuum = off"
   q $SP postgres "CREATE DATABASE qdb" >/dev/null
-  set1 $SP qdb "CREATE EXTENSION logam; CREATE TABLE sv (id int PRIMARY KEY, v int) USING logam; INSERT INTO sv VALUES (1, 10), (2, 20)"
+  set1 $SP qdb "CREATE EXTENSION heapnd; CREATE TABLE sv (id int PRIMARY KEY, v int) USING heapnd; INSERT INTO sv VALUES (1, 10), (2, 20)"
   # write skew: both transactions read sum(v) and insert a row derived from it; SSI must abort one
   skew() { # name idfile
     printf 'BEGIN ISOLATION LEVEL SERIALIZABLE;\nSELECT sum(v) FROM sv;\nSELECT pg_sleep(0.6);\nINSERT INTO sv VALUES (%s, (SELECT sum(v) FROM sv));\nCOMMIT;\n' "$1" \

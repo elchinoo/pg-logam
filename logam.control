@@ -1,5 +1,0 @@
-comment = 'Append/log-friendly table access method: heap-compatible, sequential page-range placement'
-default_version = '1.4'
-module_pathname = '$libdir/logam'
-relocatable = false
-trusted = false

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Phase 2 physical-format feasibility tests for the two-bit lineage stamp
-# (plan-04 section 4), run against the patched ideal research build.
+# (plan-04 section 4), run against the patched HeapND research build.
 #
 # Covers:
 #   T1  stamp-zero matrix (plan-04 4.3): INSERT, INSERT SELECT from a
@@ -15,14 +15,14 @@
 #
 # Prints one PASS/FAIL line per assertion and exits non-zero on any FAIL.
 #
-# Env: IDEAL_BIN (default /proj/pgsql/install/19.0-ideal/bin),
+# Env: HEAPND_BIN (default /proj/pgsql/install/19.0-heapnd/bin),
 #      PORT (55419), KEEP (set to keep the temp cluster).
 set -u
 
-IDEAL_BIN=${IDEAL_BIN:-/proj/pgsql/install/19.0-ideal/bin}
+HEAPND_BIN=${HEAPND_BIN:-/proj/pgsql/install/19.0-heapnd/bin}
 PORT=${PORT:-55419}
 SPORT=$((PORT + 1))
-D=$(mktemp -d /tmp/logam-stamp.XXXXXX)
+D=$(mktemp -d /tmp/heapnd-stamp.XXXXXX)
 KEEP=${KEEP:-}
 export PGCONNECT_TIMEOUT=5
 
@@ -39,13 +39,13 @@ check() { # name expected actual
 }
 
 cleanup() {
-	$IDEAL_BIN/pg_ctl -D "$D/standby" -m immediate stop >/dev/null 2>&1
-	$IDEAL_BIN/pg_ctl -D "$D/data" -m immediate stop >/dev/null 2>&1
+	$HEAPND_BIN/pg_ctl -D "$D/standby" -m immediate stop >/dev/null 2>&1
+	$HEAPND_BIN/pg_ctl -D "$D/data" -m immediate stop >/dev/null 2>&1
 	[ -n "$KEEP" ] || rm -rf "$D"
 }
 trap cleanup EXIT
 
-$IDEAL_BIN/initdb -D "$D/data" -U postgres -N >/dev/null 2>&1
+$HEAPND_BIN/initdb -D "$D/data" -U postgres -N >/dev/null 2>&1
 {
 	echo "port = $PORT"
 	echo "listen_addresses = ''"
@@ -54,10 +54,10 @@ $IDEAL_BIN/initdb -D "$D/data" -U postgres -N >/dev/null 2>&1
 	echo "fsync = off"
 	echo "max_wal_senders = 10"
 } >>"$D/data/postgresql.conf"
-$IDEAL_BIN/pg_ctl -D "$D/data" -l "$D/primary.log" -w start >/dev/null
+$HEAPND_BIN/pg_ctl -D "$D/data" -l "$D/primary.log" -w start >/dev/null
 
-PSQL="$IDEAL_BIN/psql -h $D -p $PORT -U postgres -d postgres -X -q -v ON_ERROR_STOP=1 -tA"
-PSQLS="$IDEAL_BIN/psql -h $D -p $SPORT -U postgres -d postgres -X -q -v ON_ERROR_STOP=1 -tA"
+PSQL="$HEAPND_BIN/psql -h $D -p $PORT -U postgres -d postgres -X -q -v ON_ERROR_STOP=1 -tA"
+PSQLS="$HEAPND_BIN/psql -h $D -p $SPORT -U postgres -d postgres -X -q -v ON_ERROR_STOP=1 -tA"
 
 $PSQL <<'SQL'
 CREATE EXTENSION pageinspect;
@@ -89,18 +89,18 @@ BEGIN
 	END LOOP;
 END $$;
 
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 SQL
 
 echo "# --- T7a: GUC defaults and accepted values"
-check "default stamp_mode off" "off" "$($PSQL -c "RESET ideal.stamp_mode; SHOW ideal.stamp_mode;")"
-check "default decay_mode xid" "xid" "$($PSQL -c "SHOW ideal.decay_mode;")"
-check "default decay_window 100000" "100000" "$($PSQL -c "SHOW ideal.decay_window;")"
-check "default stamp_hot_threshold 2" "2" "$($PSQL -c "SHOW ideal.stamp_hot_threshold;")"
+check "default stamp_mode off" "off" "$($PSQL -c "RESET heapnd.stamp_mode; SHOW heapnd.stamp_mode;")"
+check "default decay_mode xid" "xid" "$($PSQL -c "SHOW heapnd.decay_mode;")"
+check "default decay_window 100000" "100000" "$($PSQL -c "SHOW heapnd.decay_window;")"
+check "default stamp_hot_threshold 2" "2" "$($PSQL -c "SHOW heapnd.stamp_hot_threshold;")"
 
 echo "# --- T1: stamp-zero matrix (mode=observation)"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 -- a stamped source table to test leakage from
 CREATE TABLE t_hot (id bigint, v int);
 INSERT INTO t_hot VALUES (1, 0);
@@ -155,29 +155,29 @@ check "COPY FREEZE: zero" "0|1" "$($PSQL -c "SELECT * FROM live_stamps('t_cf');"
 check "composite insert: zero" "0" "$($PSQL -c "SELECT live_stamp('t_comp');")"
 check "TOAST insert: zero" "0" "$($PSQL -c "SELECT live_stamp('t_toast');")"
 check "TOAST actually out-of-line" "t" "$($PSQL -c "SELECT pg_relation_size((SELECT reltoastrelid FROM pg_class WHERE oid='t_toast'::regclass)::regclass) > 0;")"
-$PSQL -c "SET ideal.stamp_mode='observation'; UPDATE t_toast SET id = 2 WHERE id = 1;" >/dev/null
+$PSQL -c "SET heapnd.stamp_mode='observation'; UPDATE t_toast SET id = 2 WHERE id = 1;" >/dev/null
 check "TOAST-path update: stamp survives post-TOAST tuple" "1" "$($PSQL -c "SELECT live_stamp('t_toast');")"
 check "speculative insert: zero" "0" "$($PSQL -c "SELECT live_stamp('t_spec');")"
 check "partition row movement: new lineage zero" "0" "$($PSQL -c "SELECT live_stamp('tp2');")"
 
 echo "# --- T2: propagation, HOT and non-HOT, saturation"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 CREATE TABLE t_prop (id bigint, v int) WITH (fillfactor = 50);
 INSERT INTO t_prop VALUES (1, 0);
 UPDATE t_prop SET v = 1;
 SQL
 check "first update: stamp 1" "1" "$($PSQL -c "SELECT live_stamp('t_prop');")"
-$PSQL -c "SET ideal.stamp_mode='observation'; UPDATE t_prop SET v = 2;" >/dev/null
+$PSQL -c "SET heapnd.stamp_mode='observation'; UPDATE t_prop SET v = 2;" >/dev/null
 check "second update: stamp 2" "2" "$($PSQL -c "SELECT live_stamp('t_prop');")"
-$PSQL -c "SET ideal.stamp_mode='observation'; UPDATE t_prop SET v = 3;" >/dev/null
+$PSQL -c "SET heapnd.stamp_mode='observation'; UPDATE t_prop SET v = 3;" >/dev/null
 check "third update: stamp 3" "3" "$($PSQL -c "SELECT live_stamp('t_prop');")"
-$PSQL -c "SET ideal.stamp_mode='observation'; UPDATE t_prop SET v = 4;" >/dev/null
+$PSQL -c "SET heapnd.stamp_mode='observation'; UPDATE t_prop SET v = 4;" >/dev/null
 check "fourth update: saturates at 3" "3" "$($PSQL -c "SELECT live_stamp('t_prop');")"
 check "updates stayed on one page (HOT)" "1" "$($PSQL -c "SELECT pg_relation_size('t_prop')/8192;")"
 
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 CREATE TABLE t_nhot (id bigint, v int);
 CREATE INDEX ON t_nhot (v);			-- index on the updated column: never HOT
 INSERT INTO t_nhot VALUES (1, 0);
@@ -185,12 +185,12 @@ UPDATE t_nhot SET v = 1;
 UPDATE t_nhot SET v = 2;
 SQL
 check "non-HOT update propagates stamp" "2" "$($PSQL -c "SELECT live_stamp('t_nhot');")"
-check "single update never exceeds stamp 1" "t" "$($PSQL -c "SET ideal.stamp_mode='observation'; CREATE TABLE t_one (id bigint, v int); INSERT INTO t_one VALUES (1,0); UPDATE t_one SET v=1; SELECT live_stamp('t_one') = 1;")"
+check "single update never exceeds stamp 1" "t" "$($PSQL -c "SET heapnd.stamp_mode='observation'; CREATE TABLE t_one (id bigint, v int); INSERT INTO t_one VALUES (1,0); UPDATE t_one SET v=1; SELECT live_stamp('t_one') = 1;")"
 
 echo "# --- T3: decay (xid mode, small window)"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
-SET ideal.decay_window = 20;
+SET heapnd.stamp_mode = 'observation';
+SET heapnd.decay_window = 20;
 CREATE TABLE t_dec (id bigint, v int);
 INSERT INTO t_dec VALUES (1, 0);
 UPDATE t_dec SET v = 1; UPDATE t_dec SET v = 2; UPDATE t_dec SET v = 3;
@@ -199,16 +199,16 @@ UPDATE t_dec SET v = 4;
 SQL
 check "decay window 20, age 51: 3 -> 2" "2" "$($PSQL -c "SELECT live_stamp('t_dec');")"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
-SET ideal.decay_window = 20;
+SET heapnd.stamp_mode = 'observation';
+SET heapnd.decay_window = 20;
 CALL burn_xids(100);				-- age ~101: decay 5 -> 0 -> stamp 1
 UPDATE t_dec SET v = 5;
 SQL
 check "decay window 20, age 101: 2 -> 1" "1" "$($PSQL -c "SELECT live_stamp('t_dec');")"
 
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
-SET ideal.decay_mode = 'none';
+SET heapnd.stamp_mode = 'observation';
+SET heapnd.decay_mode = 'none';
 CREATE TABLE t_ndec (id bigint, v int);
 INSERT INTO t_ndec VALUES (1, 0);
 UPDATE t_ndec SET v = 1; UPDATE t_ndec SET v = 2; UPDATE t_ndec SET v = 3;
@@ -219,7 +219,7 @@ check "decay_mode none: saturates, never decays" "3" "$($PSQL -c "SELECT live_st
 
 echo "# --- T4: freeze restarts at stamp 1"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 CREATE TABLE t_frz (id bigint, v int);
 INSERT INTO t_frz VALUES (1, 0);
 UPDATE t_frz SET v = 1; UPDATE t_frz SET v = 2;
@@ -230,7 +230,7 @@ check "frozen tuple update: stamp 1" "1" "$($PSQL -c "SELECT live_stamp('t_frz')
 
 echo "# --- T5: rewrite resets stamps"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 CREATE TABLE t_rw (id bigint, v int);
 INSERT INTO t_rw VALUES (1, 0), (2, 0);
 UPDATE t_rw SET v = 9;
@@ -239,7 +239,7 @@ VACUUM FULL t_rw;
 SQL
 check "VACUUM FULL resets stamps" "0|2" "$($PSQL -c "SELECT * FROM live_stamps('t_rw');")"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 UPDATE t_rw SET v = 11;
 UPDATE t_rw SET v = 12;
 CREATE INDEX t_rw_id ON t_rw (id);
@@ -248,15 +248,15 @@ SQL
 check "CLUSTER resets stamps" "0|2" "$($PSQL -c "SELECT * FROM live_stamps('t_rw');")"
 
 echo "# --- T6: physical WAL replay reproduces stamps"
-$IDEAL_BIN/pg_basebackup -h "$D" -p $PORT -U postgres -D "$D/standby" -R -X stream >/dev/null 2>&1
+$HEAPND_BIN/pg_basebackup -h "$D" -p $PORT -U postgres -D "$D/standby" -R -X stream >/dev/null 2>&1
 {
 	echo "port = $SPORT"
 	echo "listen_addresses = ''"
 	echo "unix_socket_directories = '$D'"
 } >>"$D/standby/postgresql.auto.conf"
-$IDEAL_BIN/pg_ctl -D "$D/standby" -l "$D/standby.log" -w start >/dev/null
+$HEAPND_BIN/pg_ctl -D "$D/standby" -l "$D/standby.log" -w start >/dev/null
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 CREATE TABLE t_rep (id bigint, v int);
 INSERT INTO t_rep VALUES (1, 0), (2, 0), (3, 0);
 UPDATE t_rep SET v = 1 WHERE id = 1;
@@ -288,17 +288,17 @@ UPDATE t_kill SET v = 2;
 SQL
 check "mode off: updates leave stamp 0" "0" "$($PSQL -c "SELECT live_stamp('t_kill');")"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'observation';
+SET heapnd.stamp_mode = 'observation';
 UPDATE t_kill SET v = 3;
 SQL
 check "off -> observation: writes resume at 1" "1" "$($PSQL -c "SELECT live_stamp('t_kill');")"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'off';		-- Policy B: new versions stamped 0
+SET heapnd.stamp_mode = 'off';		-- Policy B: new versions stamped 0
 UPDATE t_kill SET v = 4;
 SQL
 check "observation -> off: new version stamped 0" "0" "$($PSQL -c "SELECT live_stamp('t_kill');")"
 $PSQL <<'SQL'
-SET ideal.stamp_mode = 'full';		-- steering path must not error
+SET heapnd.stamp_mode = 'full';		-- steering path must not error
 UPDATE t_kill SET v = 5;
 UPDATE t_kill SET v = 6;
 SQL

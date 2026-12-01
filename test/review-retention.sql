@@ -1,7 +1,7 @@
 -- Run with psql -X -v ON_ERROR_STOP=1 -v am=heap -v drop_old=true -f FILE DBNAME.
 -- Use an isolated cluster. CHECKPOINT affects the whole cluster.
--- Repeat with am=logam and with drop_old=false for both AMs.
-CREATE EXTENSION IF NOT EXISTS logam;
+-- Repeat with am=heapnd and with drop_old=false for both AMs.
+CREATE EXTENSION IF NOT EXISTS heapnd;
 CREATE TABLE review_retention (id int PRIMARY KEY, payload text) PARTITION BY RANGE (id);
 CREATE TABLE review_old PARTITION OF review_retention FOR VALUES FROM (1) TO (8193) USING :am;
 CREATE TABLE review_current PARTITION OF review_retention FOR VALUES FROM (8193) TO (16385) USING :am;

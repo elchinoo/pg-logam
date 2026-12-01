@@ -1,8 +1,8 @@
 #!/bin/sh
 # What does a workload cost the device?  For each fixture: PostgreSQL WAL bytes and checkpoint
 # buffers, the host bytes the kernel reports written to the partition holding DEVICE_DIR
-# (sysfs block stat), the final main-fork size, and logam's placement counters; reported per
-# durable committed operation, heap vs logam, REPS times each with alternating order.
+# (sysfs block stat), the final main-fork size, and heapnd's placement counters; reported per
+# durable committed operation, heap vs heapnd, REPS times each with alternating order.
 #   ingest  one-pass INSERT in 16 batches of 4096 rows (~600 B each)
 #   copy    one bulk COPY of 262144 rows
 #   ttl     8 cycles of delete-oldest-8192 + insert-8192 + VACUUM on a 65536-row table
@@ -12,11 +12,11 @@
 # otherwise idle: everything its sysfs write counter sees during a fixture is attributed to it.
 # The block layer counts requests sent to the device, not NAND writes; consumer drives do not
 # report media bytes, and reading their SMART log needs root here — host bytes are what this
-# measures.  Needs LOGAM_BENCH_UNSAFE=1 (it creates and deletes a cluster under DEVICE_DIR).
-#   LOGAM_BENCH_UNSAFE=1 PG_CONFIG=/path/to/pg_config DEVICE_DIR=/media/.../logam-nand \
+# measures.  Needs HEAPND_BENCH_UNSAFE=1 (it creates and deletes a cluster under DEVICE_DIR).
+#   HEAPND_BENCH_UNSAFE=1 PG_CONFIG=/path/to/pg_config DEVICE_DIR=/media/.../heapnd-nand \
 #     bench/device.sh [ingest|copy|ttl|expiry]...    (default: all; REPS=3)
 set -u
-[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "refusing without LOGAM_BENCH_UNSAFE=1 (creates and deletes a cluster under DEVICE_DIR)"; exit 2; }
+[ "${HEAPND_BENCH_UNSAFE:-0}" = 1 ] || { echo "refusing without HEAPND_BENCH_UNSAFE=1 (creates and deletes a cluster under DEVICE_DIR)"; exit 2; }
 PGC=${PG_CONFIG:-pg_config}
 B="$("$PGC" --bindir)" || exit 2
 PATH="$B:$PATH"; export PATH
@@ -35,7 +35,7 @@ sectors() { awk '{print $7}' "$STAT"; }
 
 RUNDIR="$DEVICE_DIR/run-$$"
 mkdir "$RUNDIR" || { echo "cannot create $RUNDIR"; exit 2; }
-T=$(mktemp -d /tmp/logam-device.XXXXXX)
+T=$(mktemp -d /tmp/heapnd-device.XXXXXX)
 mkdir -p "$T/sock"
 PORT=56171; while ss -ltn 2>/dev/null | grep -q ":$PORT "; do PORT=$((PORT + 1)); done
 cleanup() {
@@ -71,8 +71,8 @@ echo "# reps per treatment: $REPS (order alternated); device bytes = sysfs secto
 "$B/pg_ctl" -D "$RUNDIR/pgdata" -l "$RUNDIR/pgdata/server.log" -w -t 90 start >/dev/null 2>&1 \
   || { tail -20 "$RUNDIR/pgdata/server.log"; exit 2; }
 psql -X -q -h "$T/sock" -p $PORT -U $PGUSER -d postgres -c "CREATE DATABASE qdb" >/dev/null
-psql -X -q -h "$T/sock" -p $PORT -U $PGUSER -d qdb -c "CREATE EXTENSION logam" >/dev/null \
-  || { echo "CREATE EXTENSION logam failed"; exit 2; }
+psql -X -q -h "$T/sock" -p $PORT -U $PGUSER -d qdb -c "CREATE EXTENSION heapnd" >/dev/null \
+  || { echo "CREATE EXTENSION heapnd failed"; exit 2; }
 # bulk data for the copy fixture (a plain SELECT: no WAL)
 psql -X -q -h "$T/sock" -p $PORT -U $PGUSER -d qdb \
   -c "COPY (SELECT i, repeat(md5(i::text), 19) FROM generate_series(1, 262144) i) TO '$T/copydata.txt'" \
@@ -143,7 +143,7 @@ while [ $R -le $REPS ]; do
   for WL in $WLs; do
     case $WL in
       ingest|copy|ttl)
-        AMS="heap logam"; [ $((R % 2)) = 0 ] && AMS="logam heap"
+        AMS="heap heapnd"; [ $((R % 2)) = 0 ] && AMS="heapnd heap"
         for AM in $AMS; do run_one $WL $AM $R; done ;;
       expiry)
         MODES="drop delete"; [ $((R % 2)) = 0 ] && MODES="delete drop"

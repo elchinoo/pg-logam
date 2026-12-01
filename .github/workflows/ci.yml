@@ -32,7 +32,7 @@ jobs:
             echo "postgresql-${{ matrix.pg }} is not in apt.postgresql.org yet; this job is a no-op until it is"
             echo "available=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Build and install logam
+      - name: Build and install heapnd
         if: steps.pkg.outputs.available == 'true'
         run: |
           PGV=${{ matrix.pg }}
@@ -62,9 +62,9 @@ jobs:
         if: steps.pkg.outputs.available == 'true'
         run: |
           export PGHOST=/tmp PGUSER=postgres PATH=/usr/lib/postgresql/${{ matrix.pg }}/bin:$PATH
-          createdb logam_review
-          python3 test/review.py logam_review
-          dropdb logam_review
+          createdb heapnd_review
+          python3 test/review.py heapnd_review
+          dropdb heapnd_review
 
   qualify:
     name: qualify.sh (all areas)
@@ -86,7 +86,7 @@ jobs:
               postgresql-$v postgresql-server-dev-$v postgresql-contrib-$v
           done
           echo "vers=$VERS" >> "$GITHUB_OUTPUT"
-      - name: Build and install logam for each version
+      - name: Build and install heapnd for each version
         run: |
           for v in ${{ steps.pkg.outputs.vers }}; do
             make clean >/dev/null

@@ -1,30 +1,30 @@
-\echo Use "ALTER EXTENSION logam UPDATE TO '1.2'" to load this file. \quit
+\echo Use "ALTER EXTENSION heapnd UPDATE TO '1.2'" to load this file. \quit
 
 -- ---------------------------------------------------------------------
 -- 1.1 -> 1.2
 --
 -- Two different scripts were published under the name 1.1: the original, whose
--- logam_counter_fold(counter, lock_wait, force) folded with TRUNCATE (not
+-- heapnd_counter_fold(counter, lock_wait, force) folded with TRUNCATE (not
 -- snapshot-safe), and a later one that changed it to a 4-argument function and
--- added a record-returning logam_stats().  This script upgrades either of them.
+-- added a record-returning heapnd_stats().  This script upgrades either of them.
 -- Functions whose signature did not change are replaced in place (CREATE OR REPLACE), so their
 -- OIDs, grants, ownership and dependent objects (a view that calls one) survive the upgrade; only
 -- the two that cannot be replaced are dropped: the 4-argument fold of the later variant and the old
--- logam_stats().  Counters that already exist are migrated separately (their views are separate
+-- heapnd_stats().  Counters that already exist are migrated separately (their views are separate
 -- objects that CREATE OR REPLACE FUNCTION would never touch).
 --
 -- Changes: folding is always MVCC-safe (DELETE); counter validation (NULL
 -- arguments, lock_wait, object structure, generated-name length); delta tables
 -- default to heap; drop and fold share one lock; the view adds exactly (numeric)
--- and checks only the final value; logam_stats() returns (name, value) rows and
--- logam_stats_reset() exists.
+-- and checks only the final value; heapnd_stats() returns (name, value) rows and
+-- heapnd_stats_reset() exists.
 -- ---------------------------------------------------------------------
 
-DROP FUNCTION IF EXISTS logam_counter_fold(regclass, interval, boolean, text);
-DROP FUNCTION IF EXISTS logam_stats();
+DROP FUNCTION IF EXISTS heapnd_counter_fold(regclass, interval, boolean, text);
+DROP FUNCTION IF EXISTS heapnd_stats();
 
 -- Create a counter: <name>_base, <name>_delta (+ _delta_0/_delta_1) and the view <name>.
-CREATE OR REPLACE FUNCTION logam_counter_create(
+CREATE OR REPLACE FUNCTION heapnd_counter_create(
     name           text,
     key_type       regtype DEFAULT 'bigint',
     value_type     regtype DEFAULT 'bigint',
@@ -40,14 +40,14 @@ DECLARE
 BEGIN
     IF name IS NULL OR key_type IS NULL OR value_type IS NULL OR base_am IS NULL
        OR delta_am IS NULL OR window_seconds IS NULL THEN
-        RAISE EXCEPTION 'logam_counter_create: arguments must not be NULL';
+        RAISE EXCEPTION 'heapnd_counter_create: arguments must not be NULL';
     END IF;
     IF window_seconds < 1 THEN
         RAISE EXCEPTION 'window_seconds must be >= 1';
     END IF;
     -- Generated names are <name>_base, <name>_delta and <name>_delta_0/1.  PostgreSQL silently
     -- truncates identifiers to 63 bytes, which could make two counters collide or make a name
-    -- no longer match what logam_counter_parts() derives, so reject long names instead.
+    -- no longer match what heapnd_counter_parts() derives, so reject long names instead.
     IF octet_length(name) > 63 - octet_length('_delta_0') THEN
         RAISE EXCEPTION 'counter name "%" is too long: at most % bytes (generated table names add a suffix)',
             name, 63 - octet_length('_delta_0');
@@ -105,30 +105,30 @@ BEGIN
           FULL JOIN (SELECT k, sum(d) AS d FROM %1$I.%5$I GROUP BY k) s
             ON b.k = s.k
         $v$, sch, name, name || '_base', value_type, name || '_delta');
-    INSERT INTO @extschema@.logam_counters VALUES (sch, name, window_seconds);
+    INSERT INTO @extschema@.heapnd_counters VALUES (sch, name, window_seconds);
 END $$;
 
--- Remove a counter and everything logam_counter_create made for it.  Waits for a fold in
+-- Remove a counter and everything heapnd_counter_create made for it.  Waits for a fold in
 -- progress (same lock) instead of failing, so a counter is never dropped under a fold.
-CREATE OR REPLACE FUNCTION logam_counter_drop(counter regclass)
+CREATE OR REPLACE FUNCTION heapnd_counter_drop(counter regclass)
 RETURNS void
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
 AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
 BEGIN
-    PERFORM pg_advisory_xact_lock(hashtext('logam_counter_fold'), counter::oid::int);
+    PERFORM pg_advisory_xact_lock(hashtext('heapnd_counter_fold'), counter::oid::int);
     EXECUTE format('DROP VIEW %I.%I', p.sch, p.rel);
     EXECUTE format('DROP TABLE %s', p.delta);
     EXECUTE format('DROP TABLE %s', p.base);
-    DELETE FROM @extschema@.logam_counters WHERE schema_name = p.sch AND counter_name = p.rel;
+    DELETE FROM @extschema@.heapnd_counters WHERE schema_name = p.sch AND counter_name = p.rel;
 END $$;
 
 -- Resolve the counter's object names from the counter view, and check that the objects
 -- it was created with are still what we expect (a counter whose tables were dropped and
 -- replaced by something else must not be folded or dropped).
-CREATE OR REPLACE FUNCTION logam_counter_parts(counter regclass,
+CREATE OR REPLACE FUNCTION heapnd_counter_parts(counter regclass,
     OUT sch text, OUT rel text, OUT base text, OUT delta text,
     OUT value_type text, OUT window_seconds int)
 LANGUAGE plpgsql STABLE
@@ -145,7 +145,7 @@ BEGIN
       INTO STRICT sch, rel, window_seconds
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      JOIN @extschema@.logam_counters r
+      JOIN @extschema@.heapnd_counters r
         ON r.schema_name = n.nspname AND r.counter_name = c.relname
      WHERE c.oid = counter AND c.relkind = 'v';
     base  := format('%I.%I', sch, rel || '_base');
@@ -162,23 +162,23 @@ BEGIN
             WHERE attrelid = base_oid AND attname IN ('k', 'v') AND NOT attisdropped) <> 2
        OR (SELECT count(*) FROM pg_attribute
             WHERE attrelid = delta_oid AND attname IN ('k', 'd', 'g') AND NOT attisdropped) <> 3 THEN
-        RAISE EXCEPTION '% is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made', counter;
+        RAISE EXCEPTION '% is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made', counter;
     END IF;
     SELECT format_type(a.atttypid, a.atttypmod) INTO STRICT value_type
       FROM pg_attribute a
      WHERE a.attrelid = base_oid AND a.attname = 'v';
 EXCEPTION WHEN no_data_found THEN
-    RAISE EXCEPTION '% is not a logam counter', counter;
+    RAISE EXCEPTION '% is not a heapnd counter', counter;
 END $$;
 
 -- Record one increment (append-only).
-CREATE OR REPLACE FUNCTION logam_counter_add(counter regclass, key anyelement, delta bigint DEFAULT 1)
+CREATE OR REPLACE FUNCTION heapnd_counter_add(counter regclass, key anyelement, delta bigint DEFAULT 1)
 RETURNS void
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
 AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
 BEGIN
     IF key IS NULL THEN
         RAISE EXCEPTION 'key must not be NULL';
@@ -193,13 +193,13 @@ END $$;
 -- instead of one per increment.  deltas defaults to 1 per key (NULL is the
 -- "use the default" convention, so this function is not STRICT); NULL keys or NULL
 -- deltas inside the arrays are rejected.
-CREATE OR REPLACE FUNCTION logam_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
+CREATE OR REPLACE FUNCTION heapnd_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
 RETURNS bigint
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
 AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     n bigint;
 BEGIN
     IF keys IS NULL THEN
@@ -221,13 +221,13 @@ BEGIN
 END $$;
 
 -- Current value of one key.  Cost is O(pending deltas): keep folding.
-CREATE OR REPLACE FUNCTION logam_counter_get(counter regclass, key anyelement)
+CREATE OR REPLACE FUNCTION heapnd_counter_get(counter regclass, key anyelement)
 RETURNS bigint
 LANGUAGE plpgsql STABLE
     SET search_path = pg_catalog, @extschema@, pg_temp
 AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     r bigint;
 BEGIN
     IF key IS NULL THEN
@@ -261,7 +261,7 @@ END $$;
 -- COMMITTED: under a snapshot taken before the lock was granted it would
 -- miss rows.  lock_wait must be positive: PostgreSQL treats lock_timeout = 0
 -- as "no timeout", which would mean waiting forever.
-CREATE OR REPLACE FUNCTION logam_counter_fold(counter regclass,
+CREATE OR REPLACE FUNCTION heapnd_counter_fold(counter regclass,
                                    lock_wait interval DEFAULT '2 seconds',
                                    force boolean DEFAULT false)
 RETURNS bigint
@@ -269,7 +269,7 @@ LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
 AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     cur smallint := (floor(date_part('epoch', now()) / p.window_seconds)::bigint % 2)::smallint;
     part smallint;
     n bigint := 0;
@@ -283,13 +283,13 @@ BEGIN
         RAISE EXCEPTION 'force must not be NULL';
     END IF;
     IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'logam_counter_fold requires READ COMMITTED isolation';
+        RAISE EXCEPTION 'heapnd_counter_fold requires READ COMMITTED isolation';
     END IF;
 
     -- One fold per counter at a time.  Two folds that lock the two partitions
     -- and the base rows in different orders can deadlock (shown by test), so
     -- the loser reports "busy" instead of waiting.
-    IF NOT pg_try_advisory_xact_lock(hashtext('logam_counter_fold'), counter::oid::int) THEN
+    IF NOT pg_try_advisory_xact_lock(hashtext('heapnd_counter_fold'), counter::oid::int) THEN
         RETURN -1;
     END IF;
 
@@ -317,7 +317,7 @@ BEGIN
         -- give the caller's transaction its own lock_timeout back
         PERFORM set_config('lock_timeout', old_lock_timeout, true);
     EXCEPTION WHEN lock_not_available THEN
-        RAISE NOTICE 'logam_counter_fold(%): gave up waiting for a lock; nothing changed', counter;
+        RAISE NOTICE 'heapnd_counter_fold(%): gave up waiting for a lock; nothing changed', counter;
         RETURN -1;
     END;
     RETURN n;
@@ -326,26 +326,26 @@ END $$;
 -- This backend's placement counters as (name, value) rows; see DESIGN.md for what each
 -- means.  placement_rows_matched / placement_rows is the placement-success rate.  Counters
 -- are per backend and count physical operations (including those of aborted transactions).
-CREATE FUNCTION logam_stats()
+CREATE FUNCTION heapnd_stats()
 RETURNS TABLE (name text, value bigint)
-AS 'MODULE_PATHNAME', 'logam_stats_rows'
+AS 'MODULE_PATHNAME', 'heapnd_stats_rows'
 LANGUAGE C VOLATILE;
 
-CREATE FUNCTION logam_stats_reset()
+CREATE FUNCTION heapnd_stats_reset()
 RETURNS void
-AS 'MODULE_PATHNAME', 'logam_stats_reset'
+AS 'MODULE_PATHNAME', 'heapnd_stats_reset'
 LANGUAGE C VOLATILE;
 
--- Migrate counters made by an older logam_counter_create().  Their views and delta partitions are
+-- Migrate counters made by an older heapnd_counter_create().  Their views and delta partitions are
 -- ordinary user objects, not members of the extension, and PostgreSQL does not let an extension
 -- script replace non-member objects, so this cannot run as part of the upgrade.  Run it once after
--- ALTER EXTENSION logam UPDATE (it is idempotent).  Until then old counters keep working: the new
+-- ALTER EXTENSION heapnd UPDATE (it is idempotent).  Until then old counters keep working: the new
 -- fold and functions accept the old views; only the exact-arithmetic view and the autovacuum
 -- settings on the delta partitions are missing.
---   SELECT logam_counter_migrate();            -- every registered counter
---   SELECT logam_counter_migrate('my_counter'); -- one counter
+--   SELECT heapnd_counter_migrate();            -- every registered counter
+--   SELECT heapnd_counter_migrate('my_counter'); -- one counter
 -- Needs to own the counter's objects (SECURITY INVOKER).  Returns the number of counters migrated.
-CREATE OR REPLACE FUNCTION logam_counter_migrate(counter regclass DEFAULT NULL)
+CREATE OR REPLACE FUNCTION heapnd_counter_migrate(counter regclass DEFAULT NULL)
 RETURNS integer
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
@@ -355,7 +355,7 @@ DECLARE
     n integer := 0;
 BEGIN
     FOR r IN SELECT l.schema_name AS sch, l.counter_name AS nm
-               FROM @extschema@.logam_counters l
+               FROM @extschema@.heapnd_counters l
               WHERE counter IS NULL
                  OR counter = to_regclass(format('%I.%I', l.schema_name, l.counter_name))
               ORDER BY 1, 2
@@ -377,7 +377,7 @@ BEGIN
                            r.sch, r.nm || '_delta_1');
             n := n + 1;
         EXCEPTION WHEN undefined_table OR undefined_object OR invalid_table_definition THEN
-            RAISE NOTICE 'logam: counter %.% has missing or changed objects and was not migrated', r.sch, r.nm;
+            RAISE NOTICE 'heapnd: counter %.% has missing or changed objects and was not migrated', r.sch, r.nm;
         END;
     END LOOP;
     RETURN n;
@@ -385,7 +385,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM @extschema@.logam_counters) THEN
-        RAISE NOTICE 'logam 1.2: existing counters keep working; run SELECT logam_counter_migrate() once to update their views and delta-table autovacuum settings';
+    IF EXISTS (SELECT 1 FROM @extschema@.heapnd_counters) THEN
+        RAISE NOTICE 'heapnd 1.2: existing counters keep working; run SELECT heapnd_counter_migrate() once to update their views and delta-table autovacuum settings';
     END IF;
 END $$;

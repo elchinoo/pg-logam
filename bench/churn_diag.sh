@@ -1,10 +1,10 @@
 #!/bin/sh
 # Diagnose run-to-run variance of the churn benchmark: for each trial record everything that could
 # explain the data-page write volume. Usage: PGHOST=.. PGPORT=.. bench/churn_diag.sh am [trials] [autovac_on|off]
-[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
+[ "${HEAPND_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set HEAPND_BENCH_UNSAFE=1 to confirm"; exit 2; }
 AM=${1:-heap}; N=${2:-4}; AV=${3:-on}; DB=postgres
 q() { psql -X -q -At -d "$DB" "$@"; }
-q -c "CREATE EXTENSION IF NOT EXISTS logam" >/dev/null 2>&1
+q -c "CREATE EXTENSION IF NOT EXISTS heapnd" >/dev/null 2>&1
 for i in $(seq 1 $N); do
   T=dg_$AM
   q <<SQL >/dev/null

@@ -1,6 +1,6 @@
 -- Run with psql -X -v ON_ERROR_STOP=1 -v am=heap -f FILE DBNAME.
--- Repeat with am=logam on the same isolated cluster. CHECKPOINT is cluster-wide.
-CREATE EXTENSION IF NOT EXISTS logam;
+-- Repeat with am=heapnd on the same isolated cluster. CHECKPOINT is cluster-wide.
+CREATE EXTENSION IF NOT EXISTS heapnd;
 CREATE TABLE review_ingest (id int PRIMARY KEY, payload text) USING :am;
 CHECKPOINT;
 SELECT pg_current_wal_insert_lsn() AS lsn,

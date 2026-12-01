@@ -1,11 +1,11 @@
-\echo Use "ALTER EXTENSION logam UPDATE TO '1.3'" to load this file. \quit
+\echo Use "ALTER EXTENSION heapnd UPDATE TO '1.3'" to load this file. \quit
 
 -- ---------------------------------------------------------------------
 -- 1.2 -> 1.3: counter fixes.  Only CREATE OR REPLACE FUNCTION is used, so function OIDs, grants,
 -- ownership and objects that depend on the functions are preserved, and the upgrade cannot be
 -- blocked by a view that calls one of them.
 --
---  * logam_counter_fold adds the pending deltas of every locked partition per key in NUMERIC
+--  * heapnd_counter_fold adds the pending deltas of every locked partition per key in NUMERIC
 --    and checks only the FINAL value.  Before, each partition's per-key subtotal had to fit bigint
 --    on its own and partitions were added one after the other, so a counter whose true value was
 --    representable (base -1, pending +9223372036854775807 and +1) could not be folded while the
@@ -15,13 +15,13 @@
 --    the timeout off), and values beyond what lock_timeout accepts are rejected with a clear error.
 --  * the active window is taken from the clock (clock_timestamp), not from transaction start, so a
 --    long-running caller does not mistake the current partition for the retired one.
---  * logam_counter_parts also checks that the counter has exactly its two partitions with the
+--  * heapnd_counter_parts also checks that the counter has exactly its two partitions with the
 --    expected bounds, in the counter's schema, that the view depends on the base and delta tables,
---    and that the key columns have the same type.  logam_counter_migrate uses it too.
---  * logam_counter_create uses max_identifier_length and rejects a NULL current schema.
+--    and that the key columns have the same type.  heapnd_counter_migrate uses it too.
+--  * heapnd_counter_create uses max_identifier_length and rejects a NULL current schema.
 -- ---------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION logam_counter_create(
+CREATE OR REPLACE FUNCTION heapnd_counter_create(
     name           text,
     key_type       regtype DEFAULT 'bigint',
     value_type     regtype DEFAULT 'bigint',
@@ -38,17 +38,17 @@ DECLARE
 BEGIN
     IF name IS NULL OR key_type IS NULL OR value_type IS NULL OR base_am IS NULL
        OR delta_am IS NULL OR window_seconds IS NULL THEN
-        RAISE EXCEPTION 'logam_counter_create: arguments must not be NULL';
+        RAISE EXCEPTION 'heapnd_counter_create: arguments must not be NULL';
     END IF;
     IF sch IS NULL THEN
-        RAISE EXCEPTION 'logam_counter_create: there is no current schema (search_path names no existing schema); create the counter in an explicit schema';
+        RAISE EXCEPTION 'heapnd_counter_create: there is no current schema (search_path names no existing schema); create the counter in an explicit schema';
     END IF;
     IF window_seconds < 1 THEN
         RAISE EXCEPTION 'window_seconds must be >= 1';
     END IF;
     -- Generated names are <name>_base, <name>_delta and <name>_delta_0/1.  PostgreSQL silently
     -- truncates identifiers beyond max_identifier_length (63 bytes unless compiled otherwise), which
-    -- could make two counters collide or no longer match what logam_counter_parts() derives.
+    -- could make two counters collide or no longer match what heapnd_counter_parts() derives.
     IF octet_length(name) > maxlen - octet_length('_delta_0') THEN
         RAISE EXCEPTION 'counter name "%" is too long: at most % bytes (generated table names add a suffix)',
             name, maxlen - octet_length('_delta_0');
@@ -101,7 +101,7 @@ BEGIN
           FULL JOIN (SELECT k, sum(d) AS d FROM %1$I.%5$I GROUP BY k) s
             ON b.k = s.k
         $v$, sch, name, name || '_base', value_type, name || '_delta');
-    INSERT INTO @extschema@.logam_counters VALUES (sch, name, window_seconds);
+    INSERT INTO @extschema@.heapnd_counters VALUES (sch, name, window_seconds);
 END $$;
 
 -- Resolve the counter's object names from the counter view, and check that the objects it was
@@ -110,7 +110,7 @@ END $$;
 -- This validates structure (names, schema, partition bounds, view dependencies, key types); it does
 -- not make a counter owned by someone else safe to operate on: the functions run with the CALLER's
 -- privileges, so folding a counter you do not trust runs its owner's triggers as you.
-CREATE OR REPLACE FUNCTION logam_counter_parts(counter regclass,
+CREATE OR REPLACE FUNCTION heapnd_counter_parts(counter regclass,
     OUT sch text, OUT rel text, OUT base text, OUT delta text,
     OUT value_type text, OUT window_seconds int)
 LANGUAGE plpgsql STABLE
@@ -129,7 +129,7 @@ BEGIN
       INTO STRICT sch, rel, window_seconds, nsp_oid
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      JOIN @extschema@.logam_counters r
+      JOIN @extschema@.heapnd_counters r
         ON r.schema_name = n.nspname AND r.counter_name = c.relname
      WHERE c.oid = counter AND c.relkind = 'v';
     base  := format('%I.%I', sch, rel || '_base');
@@ -137,13 +137,13 @@ BEGIN
     base_oid := to_regclass(base);
     delta_oid := to_regclass(delta);
     IF base_oid IS NULL OR delta_oid IS NULL THEN
-        RAISE EXCEPTION '% is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made', counter;
+        RAISE EXCEPTION '% is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made', counter;
     END IF;
     SELECT attnum INTO gattnum FROM pg_attribute
      WHERE attrelid = delta_oid AND attname = 'g' AND NOT attisdropped;
     IF (SELECT relkind FROM pg_class WHERE oid = base_oid) <> 'r'
        OR (SELECT relkind FROM pg_class WHERE oid = delta_oid) <> 'p'
-       -- exactly the two partitions logam_counter_create made, in the counter's schema, with their
+       -- exactly the two partitions heapnd_counter_create made, in the counter's schema, with their
        -- bounds.  The bounds are compared against pg_get_expr's rendering of a smallint list
        -- partition bound; if a future PostgreSQL formats it differently this check rejects a valid
        -- counter, i.e. it fails closed (refuses to fold), never open.
@@ -171,13 +171,13 @@ BEGIN
                         ON d.classid = 'pg_rewrite'::regclass AND d.objid = rw.oid
                        WHERE rw.ev_class = counter AND d.refclassid = 'pg_class'::regclass
                          AND d.refobjid = delta_oid) THEN
-        RAISE EXCEPTION '% is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made', counter;
+        RAISE EXCEPTION '% is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made', counter;
     END IF;
     SELECT format_type(a.atttypid, a.atttypmod) INTO STRICT value_type
       FROM pg_attribute a
      WHERE a.attrelid = base_oid AND a.attname = 'v';
 EXCEPTION WHEN no_data_found THEN
-    RAISE EXCEPTION '% is not a logam counter', counter;
+    RAISE EXCEPTION '% is not a heapnd counter', counter;
 END $$;
 
 -- Fold pending deltas into the base table; returns the number of keys updated, or -1 if it did
@@ -203,7 +203,7 @@ END $$;
 -- failure leaves nothing half done; its locks are held until the caller commits, so call it in a
 -- short transaction of its own.  It needs READ COMMITTED: under a snapshot taken before the lock was
 -- granted it would miss rows.
-CREATE OR REPLACE FUNCTION logam_counter_fold(counter regclass,
+CREATE OR REPLACE FUNCTION heapnd_counter_fold(counter regclass,
                                               lock_wait interval DEFAULT '2 seconds',
                                               force boolean DEFAULT false)
 RETURNS bigint
@@ -211,7 +211,7 @@ LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
 AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     -- the window is the clock's, not the caller's transaction start (a long-running caller would
     -- otherwise lock the partition writers are using right now)
     cur smallint := (floor(date_part('epoch', clock_timestamp()) / p.window_seconds)::bigint % 2)::smallint;
@@ -236,12 +236,12 @@ BEGIN
         RAISE EXCEPTION 'force must not be NULL';
     END IF;
     IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'logam_counter_fold requires READ COMMITTED isolation';
+        RAISE EXCEPTION 'heapnd_counter_fold requires READ COMMITTED isolation';
     END IF;
 
     -- One fold per counter at a time.  Two folds that lock the two partitions and the base rows in
     -- different orders can deadlock (shown by test), so the loser reports "busy" instead of waiting.
-    IF NOT pg_try_advisory_xact_lock(hashtext('logam_counter_fold'), counter::oid::int) THEN
+    IF NOT pg_try_advisory_xact_lock(hashtext('heapnd_counter_fold'), counter::oid::int) THEN
         RETURN -1;
     END IF;
 
@@ -293,7 +293,7 @@ BEGIN
         PERFORM set_config('lock_timeout', old_lock_timeout, true);
     EXCEPTION
         WHEN lock_not_available THEN
-            RAISE NOTICE 'logam_counter_fold(%): gave up waiting for a lock; nothing changed', counter;
+            RAISE NOTICE 'heapnd_counter_fold(%): gave up waiting for a lock; nothing changed', counter;
             RETURN -1;
         WHEN numeric_value_out_of_range THEN
             -- the fold's changes are rolled back; name a key whose total does not fit (best effort)
@@ -308,10 +308,10 @@ BEGIN
     RETURN n;
 END $$;
 
--- Migrate counters made by an older logam_counter_create() (see 1.1 -> 1.2).  Each counter is
--- validated with logam_counter_parts() first, so a registry row whose objects were replaced or
+-- Migrate counters made by an older heapnd_counter_create() (see 1.1 -> 1.2).  Each counter is
+-- validated with heapnd_counter_parts() first, so a registry row whose objects were replaced or
 -- are missing is reported and skipped instead of having its view rewritten.
-CREATE OR REPLACE FUNCTION logam_counter_migrate(counter regclass DEFAULT NULL)
+CREATE OR REPLACE FUNCTION heapnd_counter_migrate(counter regclass DEFAULT NULL)
 RETURNS integer
 LANGUAGE plpgsql
     SET search_path = pg_catalog, @extschema@, pg_temp
@@ -321,13 +321,13 @@ DECLARE
     n integer := 0;
 BEGIN
     FOR r IN SELECT l.schema_name AS sch, l.counter_name AS nm
-               FROM @extschema@.logam_counters l
+               FROM @extschema@.heapnd_counters l
               WHERE counter IS NULL
                  OR counter = to_regclass(format('%I.%I', l.schema_name, l.counter_name))
               ORDER BY 1, 2
     LOOP
         BEGIN
-            PERFORM logam_counter_parts(to_regclass(format('%I.%I', r.sch, r.nm)));
+            PERFORM heapnd_counter_parts(to_regclass(format('%I.%I', r.sch, r.nm)));
             -- add exactly (numeric) and check only the final value; same column names and types
             EXECUTE format($v$
                 CREATE OR REPLACE VIEW %1$I.%2$I AS
@@ -344,7 +344,7 @@ BEGIN
                            r.sch, r.nm || '_delta_1');
             n := n + 1;
         EXCEPTION WHEN undefined_table OR undefined_object OR invalid_table_definition OR raise_exception THEN
-            RAISE NOTICE 'logam: counter %.% has missing or changed objects and was not migrated', r.sch, r.nm;
+            RAISE NOTICE 'heapnd: counter %.% has missing or changed objects and was not migrated', r.sch, r.nm;
         END;
     END LOOP;
     RETURN n;

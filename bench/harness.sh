@@ -1,5 +1,5 @@
 #!/bin/sh
-# Shared harness for the LogAM benchmark foundation (Phase 0B).  Sourced by the runners;
+# Shared harness for the HeapND benchmark foundation (Phase 0B).  Sourced by the runners;
 # provides cluster lifecycle, the staged protocol, WA capture and median helpers.
 #
 # Staged protocol (Appendix A of the plan): every fixture runs

@@ -8,10 +8,10 @@
 # rows are written already frozen and all-visible, so P2..P4 have nothing to do.
 # Each phase is followed by CHECKPOINT; writes come from pg_stat_io, WAL from the LSN.
 # Needs autovacuum=off. Usage: PGHOST=.. PGPORT=.. bench/hintbits.sh [am]
-[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
-AM=${1:-logam}; DB=postgres; N=600000
+[ "${HEAPND_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set HEAPND_BENCH_UNSAFE=1 to confirm"; exit 2; }
+AM=${1:-heapnd}; DB=postgres; N=600000
 q() { psql -X -q -At -d "$DB" "$@"; }
-q -c "CREATE EXTENSION IF NOT EXISTS logam" >/dev/null 2>&1
+q -c "CREATE EXTENSION IF NOT EXISTS heapnd" >/dev/null 2>&1
 echo "data_checksums=$(q -c 'show data_checksums') wal_log_hints=$(q -c 'show wal_log_hints') shared_buffers=$(q -c 'show shared_buffers') am=$AM"
 phase() { # label sql
   q -c "CHECKPOINT" -c "CHECKPOINT" -c "SELECT pg_stat_reset_shared('io')" >/dev/null

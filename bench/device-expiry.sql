@@ -18,7 +18,7 @@ SELECT 'RESULT', pg_wal_lsn_diff(pg_current_wal_insert_lsn(), :'before_lsn'),
        sum(fsyncs) FILTER (WHERE object = 'wal')    - :before_walfs,
        pg_relation_size('dev_exp2')
 FROM pg_stat_io;
-SELECT 'STAT', name, value FROM logam_stats();
+SELECT 'STAT', name, value FROM heapnd_stats();
 DO $$
 BEGIN
     IF (SELECT count(*) FROM dev_exp) <> 32768 THEN

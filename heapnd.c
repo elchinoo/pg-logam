@@ -1,9 +1,9 @@
 /*-------------------------------------------------------------------------
  *
- * logam.c
- *	  "logam": an append/log-friendly table access method.
+ * heapnd.c
+ *	  "heapnd": a heap-compatible table access method for NAND/SSD storage.
  *
- * logam stores tuples in the standard heap page format, so WAL, MVCC,
+ * heapnd stores tuples in the standard heap page format, so WAL, MVCC,
  * VACUUM, indexes, TOAST, logical decoding and crash recovery are inherited
  * from heapam (its TableAmRoutine is copied and a few callbacks replaced).
  * What differs is *placement*, which is decided here:
@@ -14,9 +14,9 @@
  *     other backends and heap's own fallback may write to the same pages.  A
  *     range comes from one of:
  *
- *       recycle  a run of >= logam.recycle_run_pages consecutive pages that
+ *       recycle  a run of >= heapnd.recycle_run_pages consecutive pages that
  *                the FSM records as (almost) empty, i.e. space VACUUM freed
- *       sparse   (opt-in, logam.reuse_min_free_pct > 0) individual pages at
+ *       sparse   (opt-in, heapnd.reuse_min_free_pct > 0) individual pages at
  *                least that percent empty
  *       extend   new pages added under one relation-extension lock
  *
@@ -26,9 +26,9 @@
  *     selected it.  Once admitted a page is filled normally.
  *
  *   - Bulk loads (multi_insert) can follow the cursor in page-sized pieces
- *     (logam.bulk_policy = range) or be delegated to heap.
+ *     (heapnd.bulk_policy = range) or be delegated to heap.
  *
- *   - logam.reuse_free_space = on restores plain heap placement.
+ *   - heapnd.reuse_free_space = on restores plain heap placement.
  *
  * The cursor is only a hint.  heap_insert() still verifies that a tuple fits
  * and WAL-logs it; if the hinted page is full or unavailable, heap simply
@@ -62,7 +62,7 @@
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 
-#include "logam_compat.h"
+#include "heapnd_compat.h"
 
 PG_MODULE_MAGIC;
 
@@ -71,51 +71,51 @@ PG_MODULE_MAGIC;
  * table AM callback signatures of 17 and 19.0.  PG 18 has not been built or tested here.
  */
 #if PG_VERSION_NUM < 170000
-#error "logam requires PostgreSQL 17 or later"
+#error "heapnd requires PostgreSQL 17 or later"
 #endif
 #if PG_VERSION_NUM >= 180000 && PG_VERSION_NUM < 190000
-#warning "logam has not been built or tested against PostgreSQL 18"
+#warning "heapnd has not been built or tested against PostgreSQL 18"
 #endif
 
-PG_FUNCTION_INFO_V1(logam_tableam_handler);
+PG_FUNCTION_INFO_V1(heapnd_tableam_handler);
 /*
  * The (name, value) statistics function has its own symbol.  An earlier 1.1 script declared a
- * differently shaped function with the symbol name "logam_stats"; calling a new library through that
+ * differently shaped function with the symbol name "heapnd_stats"; calling a new library through that
  * old declaration must fail with "could not find function", not run code that returns the wrong shape.
  */
-PG_FUNCTION_INFO_V1(logam_stats_rows);
-PG_FUNCTION_INFO_V1(logam_stats_reset);
+PG_FUNCTION_INFO_V1(heapnd_stats_rows);
+PG_FUNCTION_INFO_V1(heapnd_stats_reset);
 
-static TableAmRoutine logam_methods;
+static TableAmRoutine heapnd_methods;
 static const TableAmRoutine *heap_methods = NULL;
-static bool logam_methods_ready = false;
+static bool heapnd_methods_ready = false;
 
 /* ---- GUCs ---- */
-typedef enum LogamBulkPolicy
+typedef enum HeapndBulkPolicy
 {
-	LOGAM_BULK_RANGE,			/* split batches into page-sized pieces that follow the cursor */
-	LOGAM_BULK_NATIVE,			/* delegate to heap, still skipping the FSM */
-	LOGAM_BULK_HEAP				/* delegate to heap, plain heap placement (FSM) */
-} LogamBulkPolicy;
+	HEAPND_BULK_RANGE,			/* split batches into page-sized pieces that follow the cursor */
+	HEAPND_BULK_NATIVE,			/* delegate to heap, still skipping the FSM */
+	HEAPND_BULK_HEAP				/* delegate to heap, plain heap placement (FSM) */
+} HeapndBulkPolicy;
 
-static const struct config_enum_entry logam_bulk_policy_options[] = {
-	{"range", LOGAM_BULK_RANGE, false},
-	{"native", LOGAM_BULK_NATIVE, false},
-	{"heap", LOGAM_BULK_HEAP, false},
+static const struct config_enum_entry heapnd_bulk_policy_options[] = {
+	{"range", HEAPND_BULK_RANGE, false},
+	{"native", HEAPND_BULK_NATIVE, false},
+	{"heap", HEAPND_BULK_HEAP, false},
 	{NULL, 0, false}
 };
 
-static bool logam_reuse_free_space = false;
-static int	logam_extend_pages = 32;
-static int	logam_recycle_run_pages = 32;
-static int	logam_cursor_slots = 64;
-static int	logam_reuse_min_free_pct = 0;
-static bool logam_fsm_fallback = false;
-static int	logam_bulk_policy = LOGAM_BULK_RANGE;
-static bool logam_align_ranges = false;
-static int	logam_idle_reset_ms = 30000;
-static int	logam_warmup_kb = 64;
-static int	logam_backlog_warn_rows = -1;
+static bool heapnd_reuse_free_space = false;
+static int	heapnd_extend_pages = 32;
+static int	heapnd_recycle_run_pages = 32;
+static int	heapnd_cursor_slots = 64;
+static int	heapnd_reuse_min_free_pct = 0;
+static bool heapnd_fsm_fallback = false;
+static int	heapnd_bulk_policy = HEAPND_BULK_RANGE;
+static bool heapnd_align_ranges = false;
+static int	heapnd_idle_reset_ms = 30000;
+static int	heapnd_warmup_kb = 64;
+static int	heapnd_backlog_warn_rows = -1;
 
 /*
  * Generation of the placement policy.  Every cursor remembers the generation it
@@ -123,37 +123,37 @@ static int	logam_backlog_warn_rows = -1;
  * savepoint rollback) cursors drop the recycled/sparse state they selected under
  * the old policy the next time they are used.
  */
-static uint32 logam_policy_gen = 1;
+static uint32 heapnd_policy_gen = 1;
 
 static void
-logam_policy_assign_bool(bool newval, void *extra)
+heapnd_policy_assign_bool(bool newval, void *extra)
 {
-	logam_policy_gen++;
+	heapnd_policy_gen++;
 }
 
 static void
-logam_policy_assign_int(int newval, void *extra)
+heapnd_policy_assign_int(int newval, void *extra)
 {
-	logam_policy_gen++;
+	heapnd_policy_gen++;
 }
 
 /* ExtendBufferedRelBy() accepts at most this many buffers (bufmgr.c, not exported) */
-#define LOGAM_MAX_EXTEND		64
-/* first range of a new cursor, doubling up to logam.extend_pages */
-#define LOGAM_FIRST_EXTEND		2
+#define HEAPND_MAX_EXTEND		64
+/* first range of a new cursor, doubling up to heapnd.extend_pages */
+#define HEAPND_FIRST_EXTEND		2
 /* FSM probes per recycle sweep */
-#define LOGAM_SCAN_BUDGET		4096
+#define HEAPND_SCAN_BUDGET		4096
 /* after a fruitless sweep, wait this long (doubling) before sweeping again */
-#define LOGAM_BACKOFF_MIN_US	100000
-#define LOGAM_BACKOFF_MAX_US	5000000
+#define HEAPND_BACKOFF_MIN_US	100000
+#define HEAPND_BACKOFF_MAX_US	5000000
 /*
- * Sparse pages remembered per sweep.  Chosen so that sizeof(LogamCursor) is
+ * Sparse pages remembered per sweep.  Chosen so that sizeof(HeapndCursor) is
  * exactly three 128-byte cache lines (asserted below); see the struct.
  */
-#define LOGAM_LIST_MAX			64
+#define HEAPND_LIST_MAX			64
 
 /*
- * Layout matters here: logam_prepare_target() touches the hot fields for every
+ * Layout matters here: heapnd_prepare_target() touches the hot fields for every
  * tuple.  Everything it reads or writes sits in the first 56 bytes, 8-byte
  * members first and the bools packed together, so there are no padding holes and
  * a tuple costs one cache line.  Per-range bookkeeping (touched once per range,
@@ -161,7 +161,7 @@ logam_policy_assign_int(int newval, void *extra)
  * a multiple of PG_CACHE_LINE_SIZE so array elements never share a line, and the
  * array itself is allocated cache-line aligned.
  */
-typedef struct LogamCursor
+typedef struct HeapndCursor
 {
 	/* ---- hot: per-tuple path (bytes 0..55) ---- */
 	Size		est_free;		/* room left on est_blk; may be optimistic or pessimistic */
@@ -170,7 +170,7 @@ typedef struct LogamCursor
 	BlockNumber cur;			/* next page to fill */
 	BlockNumber end;			/* one past the range */
 	BlockNumber est_blk;
-	BlockNumber nblocks;		/* once per transaction; see logam_subxact_callback */
+	BlockNumber nblocks;		/* once per transaction; see heapnd_subxact_callback */
 	LocalTransactionId lxid;
 	int			extend_next;	/* size of the next new range: slow start */
 	uint32		policy_gen;		/* placement-policy generation this cursor last ran under */
@@ -200,29 +200,29 @@ typedef struct LogamCursor
 	uint32		scan_covered;	/* blocks probed since the last success / full revolution */
 	bool		fsm_known;		/* the FSM fork exists (cached: smgrexists() reopens the file) */
 	uint16		warm_units;		/* bytes this cursor placed heap-style so far, in 16-byte units */
-	BlockNumber list[LOGAM_LIST_MAX];
-} LogamCursor;
+	BlockNumber list[HEAPND_LIST_MAX];
+} HeapndCursor;
 
-StaticAssertDecl(offsetof(LogamCursor, est_free) == 0,
+StaticAssertDecl(offsetof(HeapndCursor, est_free) == 0,
 				 "8-byte hot member must come first");
-StaticAssertDecl(offsetof(LogamCursor, sweep_complete) < 56,
+StaticAssertDecl(offsetof(HeapndCursor, sweep_complete) < 56,
 				 "per-tuple fields must stay in the first 56 bytes");
-StaticAssertDecl(offsetof(LogamCursor, next_scan) == 56,
+StaticAssertDecl(offsetof(HeapndCursor, next_scan) == 56,
 				 "cold section starts right after the hot one");
-StaticAssertDecl(offsetof(LogamCursor, next_scan) % MAXIMUM_ALIGNOF == 0,
+StaticAssertDecl(offsetof(HeapndCursor, next_scan) % MAXIMUM_ALIGNOF == 0,
 				 "cold 8-byte members must be naturally aligned");
-StaticAssertDecl(offsetof(LogamCursor, list) == 128,
+StaticAssertDecl(offsetof(HeapndCursor, list) == 128,
 				 "the cold members must fit in the first 128 bytes, before the sparse list");
-StaticAssertDecl(sizeof(LogamCursor) % PG_CACHE_LINE_SIZE == 0,
-				 "LogamCursor must be a whole number of cache lines");
+StaticAssertDecl(sizeof(HeapndCursor) % PG_CACHE_LINE_SIZE == 0,
+				 "HeapndCursor must be a whole number of cache lines");
 
 /*
- * Per-backend counters, readable through logam_stats().  They count physical
+ * Per-backend counters, readable through heapnd_stats().  They count physical
  * operations, including those of transactions that later abort, so they measure
  * allocation effort, not committed rows; and they are per backend, so a
  * multi-client benchmark must collect them from each connection.
  */
-typedef enum LogamStat
+typedef enum HeapndStat
 {
 	ST_INSERT_CALLS,			/* single-tuple inserts seen (any table, any policy) */
 	ST_BULK_CALLS,				/* multi_insert calls seen */
@@ -233,7 +233,7 @@ typedef enum LogamStat
 	ST_BULK_PIECES,
 	ST_BULK_PIECES_SPLIT,		/* pieces with at least one missed tuple */
 	ST_NO_HINT,					/* no page offered; heap used its own policy */
-	ST_FSM_FALLBACKS,			/* handed to heap's FSM because of logam.fsm_fallback */
+	ST_FSM_FALLBACKS,			/* handed to heap's FSM because of heapnd.fsm_fallback */
 	ST_PROBATION_OPS,			/* inserts/bulk batches placed heap-style while the cursor was warming up */
 	ST_RANGES_EXTENDED,
 	ST_RANGES_RECYCLED,
@@ -260,9 +260,9 @@ typedef enum LogamStat
 	ST_CURSOR_REL_RESETS,		/* table rewritten/moved */
 	ST_CURSOR_SHRINKS,			/* table found shorter than the cursor remembered */
 	ST_COUNT
-} LogamStat;
+} HeapndStat;
 
-static const char *const logam_stat_names[ST_COUNT] = {
+static const char *const heapnd_stat_names[ST_COUNT] = {
 	"insert_calls", "bulk_calls", "placement_requests", "placement_rows",
 	"placement_rows_matched", "placement_rows_missed", "bulk_pieces", "bulk_pieces_split",
 	"no_hint", "fsm_fallbacks", "probation_ops", "ranges_extended", "ranges_recycled", "ranges_sparse",
@@ -275,54 +275,54 @@ static const char *const logam_stat_names[ST_COUNT] = {
 	"cursor_policy_resets", "cursor_rel_resets", "cursor_shrinks"
 };
 
-static uint64 logam_st[ST_COUNT];
-#define ST_INC(x)		(logam_st[x]++)
-#define ST_ADD(x, n)	(logam_st[x] += (n))
+static uint64 heapnd_st[ST_COUNT];
+#define ST_INC(x)		(heapnd_st[x]++)
+#define ST_ADD(x, n)	(heapnd_st[x] += (n))
 
-static LogamCursor *cursors = NULL;
+static HeapndCursor *cursors = NULL;
 static int	ncursors = 0;
 static int	cursor_victim = 0;
-static LogamCursor *last_cursor = NULL;	/* hit by nearly every insert */
+static HeapndCursor *last_cursor = NULL;	/* hit by nearly every insert */
 
-static inline logam_options
-logam_insert_options(logam_options options)
+static inline heapnd_options
+heapnd_insert_options(heapnd_options options)
 {
-	if (!logam_reuse_free_space)
+	if (!heapnd_reuse_free_space)
 		options |= TABLE_INSERT_SKIP_FSM;
 	return options;
 }
 
 static inline bool
-logam_placement_active(void)
+heapnd_placement_active(void)
 {
-	return !logam_reuse_free_space &&
-		(logam_extend_pages > 1 || logam_recycle_run_pages > 0 ||
-		 logam_reuse_min_free_pct > 0 || logam_fsm_fallback);
+	return !heapnd_reuse_free_space &&
+		(heapnd_extend_pages > 1 || heapnd_recycle_run_pages > 0 ||
+		 heapnd_reuse_min_free_pct > 0 || heapnd_fsm_fallback);
 }
 
 /* Largest free-space value the FSM can record for a page (BLCKSZ/256 steps, minus the header). */
 static inline Size
-logam_fsm_max(void)
+heapnd_fsm_max(void)
 {
 	return ((BLCKSZ - SizeOfPageHeaderData) / (BLCKSZ / 256)) * (BLCKSZ / 256);
 }
 
 static inline Size
-logam_sparse_threshold(void)
+heapnd_sparse_threshold(void)
 {
-	Size		t = (Size) BLCKSZ * logam_reuse_min_free_pct / 100;
+	Size		t = (Size) BLCKSZ * heapnd_reuse_min_free_pct / 100;
 
-	return Min(t, logam_fsm_max());
+	return Min(t, heapnd_fsm_max());
 }
 
 static inline Size
-logam_run_threshold(void)
+heapnd_run_threshold(void)
 {
 	return (BLCKSZ - SizeOfPageHeaderData) * 9 / 10;
 }
 
 static void
-logam_cursor_forget(LogamCursor *c, Oid relid, const RelFileLocator *locator)
+heapnd_cursor_forget(HeapndCursor *c, Oid relid, const RelFileLocator *locator)
 {
 	/* an extended range that was never used leaves empty pages behind */
 	if (c->in_use && !c->recycled && c->cur < c->end)
@@ -331,23 +331,23 @@ logam_cursor_forget(LogamCursor *c, Oid relid, const RelFileLocator *locator)
 	c->in_use = true;
 	c->relid = relid;
 	c->locator = *locator;
-	c->policy_gen = logam_policy_gen;
+	c->policy_gen = heapnd_policy_gen;
 	c->est_blk = InvalidBlockNumber;
 	c->admitted_blk = InvalidBlockNumber;
 }
 
-static LogamCursor *
-logam_cursor(Relation rel)
+static HeapndCursor *
+heapnd_cursor(Relation rel)
 {
 	Oid			relid = RelationGetRelid(rel);
-	LogamCursor *c;
+	HeapndCursor *c;
 	int			i;
 
 	if (unlikely(cursors == NULL))
 	{
-		ncursors = logam_cursor_slots;
+		ncursors = heapnd_cursor_slots;
 		cursors = MemoryContextAllocAligned(TopMemoryContext,
-											sizeof(LogamCursor) * ncursors,
+											sizeof(HeapndCursor) * ncursors,
 											PG_CACHE_LINE_SIZE, MCXT_ALLOC_ZERO);
 	}
 
@@ -370,7 +370,7 @@ logam_cursor(Relation rel)
 			if (c->in_use)
 				ST_INC(ST_CURSOR_EVICTIONS);
 			cursor_victim = (cursor_victim + 1) % ncursors;
-			logam_cursor_forget(c, relid, &rel->rd_locator);
+			heapnd_cursor_forget(c, relid, &rel->rd_locator);
 		}
 		last_cursor = c;
 	}
@@ -379,14 +379,14 @@ logam_cursor(Relation rel)
 	{
 		/* table was rewritten, truncated or moved: forget the old layout entirely */
 		ST_INC(ST_CURSOR_REL_RESETS);
-		logam_cursor_forget(c, relid, &rel->rd_locator);
+		heapnd_cursor_forget(c, relid, &rel->rd_locator);
 	}
 	return c;
 }
 
 /* The placement policy changed since this cursor last ran: drop what it selected under the old one. */
 static void
-logam_cursor_policy_reset(LogamCursor *c)
+heapnd_cursor_policy_reset(HeapndCursor *c)
 {
 	if (c->recycled)
 		c->cur = c->end;		/* give up the recycled / sparse range; its pages stay reusable */
@@ -400,13 +400,13 @@ logam_cursor_policy_reset(LogamCursor *c)
 	c->vac_sig = 0;
 	c->est_blk = InvalidBlockNumber;
 	c->admitted_blk = InvalidBlockNumber;
-	c->policy_gen = logam_policy_gen;
+	c->policy_gen = heapnd_policy_gen;
 	ST_INC(ST_CURSOR_POLICY_RESETS);
 }
 
 /* Free bytes on a page, as heap would see it. */
 static Size
-logam_page_free(Relation rel, BlockNumber blk)
+heapnd_page_free(Relation rel, BlockNumber blk)
 {
 	Buffer		buf = ReadBufferExtended(rel, MAIN_FORKNUM, blk, RBM_NORMAL, NULL);
 	Page		page;
@@ -423,7 +423,7 @@ logam_page_free(Relation rel, BlockNumber blk)
 }
 
 /*
- * Sweep the FSM for a run of logam_recycle_run_pages consecutive nearly empty
+ * Sweep the FSM for a run of heapnd_recycle_run_pages consecutive nearly empty
  * pages (and, if enabled, for individually sparse pages).  The FSM is only a hint
  * (inserts through the cursor do not update it), so every page is re-verified at
  * admission.  A run that is still open when the budget ends is remembered and
@@ -431,7 +431,7 @@ logam_page_free(Relation rel, BlockNumber blk)
  * a contiguous run.
  */
 static bool
-logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
+heapnd_try_recycle(Relation rel, HeapndCursor *c, BlockNumber rel_blocks)
 {
 	/*
 	 * Probe only blocks the FSM can describe.  VACUUM fills the FSM and records pg_class.relpages at
@@ -441,10 +441,10 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
 	 * profiled at ~40% of a recycling COPY.
 	 */
 	BlockNumber nblocks = Min(rel_blocks, (BlockNumber) Max(rel->rd_rel->relpages, 0));
-	uint32		want = (uint32) logam_recycle_run_pages;
-	Size		thresh = logam_run_threshold();
-	Size		sparse = (logam_reuse_min_free_pct > 0) ? logam_sparse_threshold() : 0;
-	bool		runs = (logam_recycle_run_pages > 0) && nblocks >= want;
+	uint32		want = (uint32) heapnd_recycle_run_pages;
+	Size		thresh = heapnd_run_threshold();
+	Size		sparse = (heapnd_reuse_min_free_pct > 0) ? heapnd_sparse_threshold() : 0;
+	bool		runs = (heapnd_recycle_run_pages > 0) && nblocks >= want;
 	BlockNumber pos;
 	BlockNumber runstart = 0;
 	uint32		runlen = 0;
@@ -495,7 +495,7 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
 	 * One full revolution plus enough extra to finish a run that straddles the starting position
 	 * (a sweep starts at a pid-derived offset), bounded by the probe budget on big relations.
 	 */
-	limit = (nblocks + want < LOGAM_SCAN_BUDGET) ? nblocks + want : LOGAM_SCAN_BUDGET;
+	limit = (nblocks + want < HEAPND_SCAN_BUDGET) ? nblocks + want : HEAPND_SCAN_BUDGET;
 
 	while (scanned < limit)
 	{
@@ -503,7 +503,7 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
 
 		ST_INC(ST_FSM_PAGES_PROBED);
 		if (runs && avail >= thresh &&
-			!(runlen == 0 && logam_align_ranges && (pos & 1)))
+			!(runlen == 0 && heapnd_align_ranges && (pos & 1)))
 		{
 			/* with alignment on, runs begin on an even block, i.e. a 16 kB file offset */
 			if (runlen == 0)
@@ -526,7 +526,7 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
 			runlen = 0;
 
 		/* a full list stops collecting but not the search for a contiguous run */
-		if (sparse > 0 && avail >= sparse && c->nlist < LOGAM_LIST_MAX && scanned < nblocks)
+		if (sparse > 0 && avail >= sparse && c->nlist < HEAPND_LIST_MAX && scanned < nblocks)
 			c->list[c->nlist++] = pos;
 
 		scanned++;
@@ -567,14 +567,14 @@ logam_try_recycle(Relation rel, LogamCursor *c, BlockNumber rel_blocks)
 
 /* Hand out the next sparse page from the last sweep as a one-page range. */
 static bool
-logam_next_sparse(LogamCursor *c)
+heapnd_next_sparse(HeapndCursor *c)
 {
 	if (c->li >= c->nlist)
 		return false;
 	c->cur = c->list[c->li++];
 	c->end = c->cur + 1;
 	c->recycled = true;
-	c->admit_min = logam_sparse_threshold();
+	c->admit_min = heapnd_sparse_threshold();
 	ST_INC(ST_RANGES_SPARSE);
 	ST_INC(ST_PAGES_RECYCLED);
 	return true;
@@ -589,35 +589,35 @@ logam_next_sparse(LogamCursor *c)
  *
  * Note for file extension: md.c only uses posix_fallocate() for extensions of MORE than 8 blocks
  * in one call, so the first ranges (2, 4, 8) and pin-limited pieces always take the zero-writing
- * path.  logam.extend_pages therefore also decides which I/O path extension takes.
+ * path.  heapnd.extend_pages therefore also decides which I/O path extension takes.
  */
 static bool
-logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
+heapnd_extend_range(Relation rel, HeapndCursor *c, BlockNumber *nblocks)
 {
-	Buffer		bufs[LOGAM_MAX_EXTEND];
+	Buffer		bufs[HEAPND_MAX_EXTEND];
 	uint32		want;
 	uint32		total = 0;
 	BlockNumber first = InvalidBlockNumber;
 	bool		locked = !RELATION_IS_LOCAL(rel);
 	TimestampTz now = GetCurrentTimestamp();
 
-	if (logam_extend_pages <= 1)
+	if (heapnd_extend_pages <= 1)
 		return false;
 
 	/*
 	 * Slow start: a cursor begins with a few pages and doubles each time it uses a range up, so a
 	 * table touched only briefly (or evicted from the cursor array) strands a handful of pages,
-	 * not logam.extend_pages.  A cursor that has been quiet for logam.idle_reset_ms starts over,
+	 * not heapnd.extend_pages.  A cursor that has been quiet for heapnd.idle_reset_ms starts over,
 	 * so a pooled connection that once loaded millions of rows does not keep over-allocating.
 	 */
-	if (logam_idle_reset_ms > 0 && c->last_extend != 0 &&
-		now - c->last_extend > (int64) logam_idle_reset_ms * 1000)
-		c->extend_next = LOGAM_FIRST_EXTEND;
+	if (heapnd_idle_reset_ms > 0 && c->last_extend != 0 &&
+		now - c->last_extend > (int64) heapnd_idle_reset_ms * 1000)
+		c->extend_next = HEAPND_FIRST_EXTEND;
 	c->last_extend = now;
-	if (c->extend_next < LOGAM_FIRST_EXTEND)
-		c->extend_next = LOGAM_FIRST_EXTEND;
-	want = Min(c->extend_next, logam_extend_pages);
-	c->extend_next = Min(c->extend_next * 2, logam_extend_pages);
+	if (c->extend_next < HEAPND_FIRST_EXTEND)
+		c->extend_next = HEAPND_FIRST_EXTEND;
+	want = Min(c->extend_next, heapnd_extend_pages);
+	c->extend_next = Min(c->extend_next * 2, heapnd_extend_pages);
 
 	if (locked)
 		LockRelationForExtension(rel, ExclusiveLock);
@@ -627,9 +627,9 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 	 * the extension lock held the current length is exact, so the next range then starts aligned
 	 * too.  Page n lives at byte offset n * BLCKSZ, so this puts ranges on 16 kB..256 kB file
 	 * offsets.  No device benefit has been demonstrated, so it is off by default
-	 * (logam.align_ranges).
+	 * (heapnd.align_ranges).
 	 */
-	if (logam_align_ranges)
+	if (heapnd_align_ranges)
 	{
 		uint32		align = 1;
 		BlockNumber cur_len = RelationGetNumberOfBlocks(rel);
@@ -640,14 +640,14 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 		to_boundary = align - (cur_len % align);
 		/* avoid a uselessly tiny range, but never exceed the configured maximum:
 		 * other backends (and heap's own extension) can leave the relation at any length */
-		if (to_boundary < align / 2 && to_boundary + align <= (uint32) logam_extend_pages)
+		if (to_boundary < align / 2 && to_boundary + align <= (uint32) heapnd_extend_pages)
 			to_boundary += align;
-		want = Min(to_boundary, (uint32) logam_extend_pages);
+		want = Min(to_boundary, (uint32) heapnd_extend_pages);
 	}
 
 	while (total < want)
 	{
-		uint32		ask = Min(want - total, LOGAM_MAX_EXTEND);
+		uint32		ask = Min(want - total, HEAPND_MAX_EXTEND);
 		uint32		got = 0;
 		uint32		i;
 		BlockNumber b;
@@ -682,7 +682,7 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 	if (locked)
 		UnlockRelationForExtension(rel, ExclusiveLock);
 
-	Assert(total <= (uint32) logam_extend_pages);	/* range-size cap */
+	Assert(total <= (uint32) heapnd_extend_pages);	/* range-size cap */
 
 	if (total == 0)
 		return false;
@@ -693,19 +693,19 @@ logam_extend_range(Relation rel, LogamCursor *c, BlockNumber *nblocks)
 	*nblocks = first + total;
 	ST_INC(ST_RANGES_EXTENDED);
 	ST_ADD(ST_PAGES_EXTENDED, total);
-	if (total > logam_st[ST_MAX_RANGE_PAGES])
-		logam_st[ST_MAX_RANGE_PAGES] = total;
+	if (total > heapnd_st[ST_MAX_RANGE_PAGES])
+		heapnd_st[ST_MAX_RANGE_PAGES] = total;
 	return true;
 }
 
 /*
  * A heuristic for "VACUUM or ANALYZE may have run": it changes when pg_class statistics do.  That
  * is neither necessary (VACUUM can free space without changing these numbers) nor sufficient
- * (ANALYZE changes them without freeing anything), which is why the timer in logam_acquire_range()
+ * (ANALYZE changes them without freeing anything), which is why the timer in heapnd_acquire_range()
  * is what actually bounds sweep cost.
  */
 static uint64
-logam_vacuum_signature(Relation rel)
+heapnd_vacuum_signature(Relation rel)
 {
 	Form_pg_class f = rel->rd_rel;
 	float4		rt = f->reltuples;
@@ -727,50 +727,50 @@ logam_vacuum_signature(Relation rel)
 
 /*
  * Get the cursor a new range.  Order: contiguous recycled run, then sparse pages, then (if
- * logam.fsm_fallback) heap's ordinary FSM placement, otherwise relation extension.  *fallback is
+ * heapnd.fsm_fallback) heap's ordinary FSM placement, otherwise relation extension.  *fallback is
  * set when the caller should let heap consult its FSM for this insert.
  */
 static bool
-logam_acquire_range(Relation rel, LogamCursor *c, BlockNumber *nblocks, bool *fallback)
+heapnd_acquire_range(Relation rel, HeapndCursor *c, BlockNumber *nblocks, bool *fallback)
 {
 	*fallback = false;
 
-	if (logam_reuse_min_free_pct > 0 && logam_next_sparse(c))
+	if (heapnd_reuse_min_free_pct > 0 && heapnd_next_sparse(c))
 		return true;
 
-	if (logam_recycle_run_pages > 0 || logam_reuse_min_free_pct > 0)
+	if (heapnd_recycle_run_pages > 0 || heapnd_reuse_min_free_pct > 0)
 	{
-		uint64		sig = logam_vacuum_signature(rel);
+		uint64		sig = heapnd_vacuum_signature(rel);
 		TimestampTz now = GetCurrentTimestamp();
 
 		if (sig != c->vac_sig || now >= c->next_scan)
 		{
 			c->vac_sig = sig;
-			if (logam_try_recycle(rel, c, *nblocks))
+			if (heapnd_try_recycle(rel, c, *nblocks))
 			{
 				c->backoff_us = 0;
 				c->next_scan = 0;	/* keep sweeping while it pays off */
 				/* a whole run sets cur/end itself; otherwise start on the sparse list */
 				if (c->nlist > 0 && c->li == 0)
-					return logam_next_sparse(c);
+					return heapnd_next_sparse(c);
 				return true;
 			}
 			if (c->sweep_complete)
 			{
-				c->backoff_us = (c->backoff_us == 0) ? LOGAM_BACKOFF_MIN_US :
-					Min(c->backoff_us * 2, LOGAM_BACKOFF_MAX_US);
+				c->backoff_us = (c->backoff_us == 0) ? HEAPND_BACKOFF_MIN_US :
+					Min(c->backoff_us * 2, HEAPND_BACKOFF_MAX_US);
 				c->next_scan = now + c->backoff_us;
 			}
 			/* else: partial sweep; keep sweeping on the next acquisition, no backoff */
 		}
 	}
 
-	if (logam_fsm_fallback)
+	if (heapnd_fsm_fallback)
 	{
 		*fallback = true;
 		return false;
 	}
-	return logam_extend_range(rel, c, nblocks);
+	return heapnd_extend_range(rel, c, nblocks);
 }
 
 /*
@@ -779,7 +779,7 @@ logam_acquire_range(Relation rel, LogamCursor *c, BlockNumber *nblocks, bool *fa
  * an otherwise empty page just needs a nearly empty page.
  */
 static inline Size
-logam_need(Relation rel, Size len)
+heapnd_need(Relation rel, Size len)
 {
 	Size		save = RelationGetTargetPageFreeSpace(rel, HEAP_DEFAULT_FILLFACTOR);
 	Size		nearly_empty = MaxHeapTupleSize - (MaxHeapTuplesPerPage / 8 * sizeof(ItemIdData));
@@ -791,7 +791,7 @@ logam_need(Relation rel, Size len)
 
 /* The fillfactor reserve the bulk-piece budget must leave free (0 for tuples that ignore it). */
 static inline Size
-logam_reserve_for(Relation rel, Size len)
+heapnd_reserve_for(Relation rel, Size len)
 {
 	Size		save = RelationGetTargetPageFreeSpace(rel, HEAP_DEFAULT_FILLFACTOR);
 	Size		nearly_empty = MaxHeapTupleSize - (MaxHeapTuplesPerPage / 8 * sizeof(ItemIdData));
@@ -805,20 +805,20 @@ logam_reserve_for(Relation rel, Size len)
  * pages are admitted only if they still meet the policy that selected them (the FSM entry may be
  * stale), and that check happens once per page, when the cursor first reaches it.  Returns the
  * room the chosen page had, or 0 if no hint was set; then *fallback says whether heap should use
- * its own FSM (logam.fsm_fallback) or its tail policy.
+ * its own FSM (heapnd.fsm_fallback) or its tail policy.
  */
 static Size
-logam_prepare_target(Relation rel, Size needed, Size consume,
+heapnd_prepare_target(Relation rel, Size needed, Size consume,
 					 BlockNumber *requested, bool *fallback)
 {
-	LogamCursor *c = logam_cursor(rel);
+	HeapndCursor *c = heapnd_cursor(rel);
 	int			guard;
 
 	*requested = InvalidBlockNumber;
 	*fallback = false;
 
-	if (unlikely(c->policy_gen != logam_policy_gen))
-		logam_cursor_policy_reset(c);
+	if (unlikely(c->policy_gen != heapnd_policy_gen))
+		heapnd_cursor_policy_reset(c);
 
 	if (unlikely(c->lxid != MyProc->vxid.lxid))
 	{
@@ -854,7 +854,7 @@ logam_prepare_target(Relation rel, Size needed, Size consume,
 
 			if (!(c->est_blk == c->cur && c->est_free >= needed))
 			{
-				free = logam_page_free(rel, c->cur);
+				free = heapnd_page_free(rel, c->cur);
 				c->est_blk = c->cur;
 				c->est_free = free;
 
@@ -889,7 +889,7 @@ logam_prepare_target(Relation rel, Size needed, Size consume,
 			*requested = c->cur;
 			return free;
 		}
-		if (guard == 4 || !logam_acquire_range(rel, c, &c->nblocks, fallback))
+		if (guard == 4 || !heapnd_acquire_range(rel, c, &c->nblocks, fallback))
 			break;
 		c->est_blk = InvalidBlockNumber;
 		c->admitted_blk = InvalidBlockNumber;
@@ -898,7 +898,7 @@ logam_prepare_target(Relation rel, Size needed, Size consume,
 	if (*fallback)
 	{
 		/*
-		 * logam.fsm_fallback: behave exactly like heap.  Heap keeps its cached target block until the
+		 * heapnd.fsm_fallback: behave exactly like heap.  Heap keeps its cached target block until the
 		 * page is full and only then asks the FSM, so its cached target must be left alone.  (Clearing
 		 * it made heap ask the FSM for EVERY tuple, which spreads rows over many pages: measured at 5x
 		 * heap's write volume.)
@@ -924,7 +924,7 @@ logam_prepare_target(Relation rel, Size needed, Size consume,
  * space instead of trusting the running estimate.
  */
 static void
-logam_note_rows(Relation rel, BlockNumber requested, int nrows, int nmatched, bool refresh)
+heapnd_note_rows(Relation rel, BlockNumber requested, int nrows, int nmatched, bool refresh)
 {
 	if (requested == InvalidBlockNumber)
 		return;
@@ -933,14 +933,14 @@ logam_note_rows(Relation rel, BlockNumber requested, int nrows, int nmatched, bo
 	ST_ADD(ST_ROWS_MATCHED, nmatched);
 	ST_ADD(ST_ROWS_MISSED, nrows - nmatched);
 	if (nmatched < nrows || refresh)
-		logam_cursor(rel)->est_blk = InvalidBlockNumber;
+		heapnd_cursor(rel)->est_blk = InvalidBlockNumber;
 }
 
 /* Charge bytes actually placed by a bulk piece to the cursor's estimate. */
 static void
-logam_consume(Relation rel, Size bytes)
+heapnd_consume(Relation rel, Size bytes)
 {
-	LogamCursor *c = logam_cursor(rel);
+	HeapndCursor *c = heapnd_cursor(rel);
 
 	c->est_free -= Min(bytes, c->est_free);
 }
@@ -949,21 +949,21 @@ logam_consume(Relation rel, Size bytes)
  * Warm-up ("probation").  A page range is worth having only for a backend that keeps writing.  A
  * backend that inserts a row and exits (cron jobs, non-pooled clients) would otherwise strand a
  * fresh two-page range per connection: measured 600 pages for 300 one-row connections against 6 for
- * heap.  Until a cursor has placed logam.warmup_kb of tuples it therefore places them exactly as
+ * heap.  Until a cursor has placed heapnd.warmup_kb of tuples it therefore places them exactly as
  * heap would (shared pages, the free space map), and only then starts ranges.  An operation that is
  * itself at least that large (a COPY batch) starts ranges at once.  Returns true if the caller must
  * hand this operation to heap with the caller's own options.
  */
 static bool
-logam_probation(Relation rel, Size bytes)
+heapnd_probation(Relation rel, Size bytes)
 {
-	Size		limit = (Size) logam_warmup_kb * 1024;
-	LogamCursor *c;
+	Size		limit = (Size) heapnd_warmup_kb * 1024;
+	HeapndCursor *c;
 	Size		units;
 
 	if (limit == 0)
 		return false;
-	c = logam_cursor(rel);
+	c = heapnd_cursor(rel);
 	if (c->cur < c->end)
 		return false;			/* a range is active: already warm */
 	units = (bytes + 15) / 16;
@@ -989,7 +989,7 @@ logam_probation(Relation rel, Size bytes)
  * trusting it.
  */
 static Size
-logam_tuple_bytes(TupleTableSlot *slot, bool *wide)
+heapnd_tuple_bytes(TupleTableSlot *slot, bool *wide)
 {
 	bool		shouldFree;
 	HeapTuple	tup = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
@@ -1002,25 +1002,25 @@ logam_tuple_bytes(TupleTableSlot *slot, bool *wide)
 }
 
 static void
-logam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
-				   logam_options options, BulkInsertState bistate)
+heapnd_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
+				   heapnd_options options, BulkInsertState bistate)
 {
 	/* with a BulkInsertState (CTAS, matviews) heap manages its own pages */
 	BlockNumber requested = InvalidBlockNumber;
 	bool		fallback = false;
 	bool		wide = false;
-	logam_options o = logam_insert_options(options);
+	heapnd_options o = heapnd_insert_options(options);
 
 	ST_INC(ST_INSERT_CALLS);
-	if (bistate == NULL && logam_placement_active())
+	if (bistate == NULL && heapnd_placement_active())
 	{
-		Size		bytes = logam_tuple_bytes(slot, &wide);
+		Size		bytes = heapnd_tuple_bytes(slot, &wide);
 
-		if (logam_probation(relation, bytes + sizeof(ItemIdData)))
+		if (heapnd_probation(relation, bytes + sizeof(ItemIdData)))
 			o = options;		/* heap placement while the cursor warms up */
 		else
 		{
-			logam_prepare_target(relation, logam_need(relation, bytes),
+			heapnd_prepare_target(relation, heapnd_need(relation, bytes),
 								 bytes + sizeof(ItemIdData), &requested, &fallback);
 			if (fallback)
 				o = options;
@@ -1033,30 +1033,30 @@ logam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 	{
 		bool		hit = ItemPointerGetBlockNumber(&slot->tts_tid) == requested;
 
-		logam_note_rows(relation, requested, 1, hit ? 1 : 0, wide);
+		heapnd_note_rows(relation, requested, 1, hit ? 1 : 0, wide);
 	}
 }
 
 static void
-logam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
-							   CommandId cid, logam_options options,
+heapnd_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
+							   CommandId cid, heapnd_options options,
 							   BulkInsertState bistate, uint32 specToken)
 {
 	BlockNumber requested = InvalidBlockNumber;
 	bool		fallback = false;
 	bool		wide = false;
-	logam_options o = logam_insert_options(options);
+	heapnd_options o = heapnd_insert_options(options);
 
 	ST_INC(ST_INSERT_CALLS);
-	if (bistate == NULL && logam_placement_active())
+	if (bistate == NULL && heapnd_placement_active())
 	{
-		Size		bytes = logam_tuple_bytes(slot, &wide);
+		Size		bytes = heapnd_tuple_bytes(slot, &wide);
 
-		if (logam_probation(relation, bytes + sizeof(ItemIdData)))
+		if (heapnd_probation(relation, bytes + sizeof(ItemIdData)))
 			o = options;		/* heap placement while the cursor warms up */
 		else
 		{
-			logam_prepare_target(relation, logam_need(relation, bytes),
+			heapnd_prepare_target(relation, heapnd_need(relation, bytes),
 								 bytes + sizeof(ItemIdData), &requested, &fallback);
 			if (fallback)
 				o = options;
@@ -1069,45 +1069,45 @@ logam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
 	{
 		bool		hit = ItemPointerGetBlockNumber(&slot->tts_tid) == requested;
 
-		logam_note_rows(relation, requested, 1, hit ? 1 : 0, wide);
+		heapnd_note_rows(relation, requested, 1, hit ? 1 : 0, wide);
 	}
 }
 
 /*
- * Bulk insert.  logam.bulk_policy = range hands heap one page's worth of tuples at a time so that
+ * Bulk insert.  heapnd.bulk_policy = range hands heap one page's worth of tuples at a time so that
  * each piece lands on the cursor's page (one WAL record per page); native and heap delegate the
  * whole batch to heap (native keeps SKIP_FSM, heap does not).
  */
 static void
-logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
-				   CommandId cid, logam_options options, BulkInsertState bistate)
+heapnd_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
+				   CommandId cid, heapnd_options options, BulkInsertState bistate)
 {
-	logam_options o = logam_insert_options(options);
+	heapnd_options o = heapnd_insert_options(options);
 	int			done = 0;
 
 	ST_INC(ST_BULK_CALLS);
 
-	if (ntuples <= 0 || !logam_placement_active() || logam_bulk_policy != LOGAM_BULK_RANGE)
+	if (ntuples <= 0 || !heapnd_placement_active() || heapnd_bulk_policy != HEAPND_BULK_RANGE)
 	{
-		if (logam_bulk_policy == LOGAM_BULK_HEAP)
+		if (heapnd_bulk_policy == HEAPND_BULK_HEAP)
 			o = options;
 		heap_methods->multi_insert(relation, slots, ntuples, cid, o, bistate);
 		return;
 	}
 
-	if (logam_warmup_kb > 0 && ntuples > 0)
+	if (heapnd_warmup_kb > 0 && ntuples > 0)
 	{
 		/* a batch too small to be worth a range goes to heap like a few single inserts would */
 		Size		total = 0;
 		int			i;
 
-		for (i = 0; i < ntuples && total < (Size) logam_warmup_kb * 1024; i++)
+		for (i = 0; i < ntuples && total < (Size) heapnd_warmup_kb * 1024; i++)
 		{
 			bool		w;
 
-			total += logam_tuple_bytes(slots[i], &w) + sizeof(ItemIdData);
+			total += heapnd_tuple_bytes(slots[i], &w) + sizeof(ItemIdData);
 		}
-		if (logam_probation(relation, total))
+		if (heapnd_probation(relation, total))
 		{
 			heap_methods->multi_insert(relation, slots, ntuples, cid, options, bistate);
 			return;
@@ -1117,13 +1117,13 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 	while (done < ntuples)
 	{
 		bool		wide;
-		Size		first = logam_tuple_bytes(slots[done], &wide);
-		Size		reserve = logam_reserve_for(relation, first);
+		Size		first = heapnd_tuple_bytes(slots[done], &wide);
+		Size		reserve = heapnd_reserve_for(relation, first);
 		BlockNumber requested;
 		bool		fallback;
-		Size		free = logam_prepare_target(relation, logam_need(relation, first), 0,
+		Size		free = heapnd_prepare_target(relation, heapnd_need(relation, first), 0,
 												&requested, &fallback);
-		logam_options po = o;
+		heapnd_options po = o;
 		int			n = 1;
 		bool		any_wide = wide;
 
@@ -1135,7 +1135,7 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			while (done + n < ntuples)
 			{
 				bool		w;
-				Size		nd = logam_tuple_bytes(slots[done + n], &w) + sizeof(ItemIdData);
+				Size		nd = heapnd_tuple_bytes(slots[done + n], &w) + sizeof(ItemIdData);
 
 				if (used + nd > budget)
 					break;
@@ -1143,7 +1143,7 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 				any_wide |= w;
 				n++;
 			}
-			logam_consume(relation, used);
+			heapnd_consume(relation, used);
 		}
 		else
 		{
@@ -1169,7 +1169,7 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			ST_INC(ST_BULK_PIECES);
 			if (matched < n)
 				ST_INC(ST_BULK_PIECES_SPLIT);
-			logam_note_rows(relation, requested, n, matched, any_wide);
+			heapnd_note_rows(relation, requested, n, matched, any_wide);
 		}
 		done += n;
 	}
@@ -1180,12 +1180,12 @@ logam_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
  * heap_getnext() directly, and heap_getnext() refuses any relation whose
  * rd_tableam is not heap's own routine (an identity check, so a copy of the
  * routine would not pass either).  Both functions only read the table and
- * logam's page format is heap's, so they run with heap's routine installed.
- * The swap is undone on every exit path, including errors.  The only logam
+ * heapnd's page format is heap's, so they run with heap's routine installed.
+ * The swap is undone on every exit path, including errors.  The only heapnd
  * behaviour lost during the window is insert placement, never correctness.
  */
 static double
-logam_index_build_range_scan(Relation table_rel, Relation index_rel,
+heapnd_index_build_range_scan(Relation table_rel, Relation index_rel,
 							 struct IndexInfo *index_info, bool allow_sync,
 							 bool anyvisible, bool progress,
 							 BlockNumber start_blockno, BlockNumber numblocks,
@@ -1216,7 +1216,7 @@ logam_index_build_range_scan(Relation table_rel, Relation index_rel,
 }
 
 static void
-logam_index_validate_scan(Relation table_rel, Relation index_rel,
+heapnd_index_validate_scan(Relation table_rel, Relation index_rel,
 						  struct IndexInfo *index_info, Snapshot snapshot,
 						  struct ValidateIndexState *state)
 {
@@ -1237,34 +1237,34 @@ logam_index_validate_scan(Relation table_rel, Relation index_rel,
 }
 
 /*
- * TOAST tables of a logam table are ordinary heap tables: out-of-line values
+ * TOAST tables of a heapnd table are ordinary heap tables: out-of-line values
  * are rewritten and deleted wholesale and benefit from space reuse.
  */
 static Oid
-logam_relation_toast_am(Relation rel)
+heapnd_relation_toast_am(Relation rel)
 {
 	return HEAP_TABLE_AM_OID;
 }
 
 Datum
-logam_tableam_handler(PG_FUNCTION_ARGS)
+heapnd_tableam_handler(PG_FUNCTION_ARGS)
 {
-	if (!logam_methods_ready)
+	if (!heapnd_methods_ready)
 	{
 		heap_methods = GetHeapamTableAmRoutine();
-		memcpy(&logam_methods, heap_methods, sizeof(TableAmRoutine));
+		memcpy(&heapnd_methods, heap_methods, sizeof(TableAmRoutine));
 
-		logam_methods.tuple_insert = logam_tuple_insert;
-		logam_methods.tuple_insert_speculative = logam_tuple_insert_speculative;
-		logam_methods.multi_insert = logam_multi_insert;
-		logam_methods.index_build_range_scan = logam_index_build_range_scan;
-		logam_methods.index_validate_scan = logam_index_validate_scan;
-		logam_methods.relation_toast_am = logam_relation_toast_am;
+		heapnd_methods.tuple_insert = heapnd_tuple_insert;
+		heapnd_methods.tuple_insert_speculative = heapnd_tuple_insert_speculative;
+		heapnd_methods.multi_insert = heapnd_multi_insert;
+		heapnd_methods.index_build_range_scan = heapnd_index_build_range_scan;
+		heapnd_methods.index_validate_scan = heapnd_index_validate_scan;
+		heapnd_methods.relation_toast_am = heapnd_relation_toast_am;
 
-		logam_methods_ready = true;
+		heapnd_methods_ready = true;
 	}
 
-	PG_RETURN_POINTER(&logam_methods);
+	PG_RETURN_POINTER(&heapnd_methods);
 }
 
 /*
@@ -1274,7 +1274,7 @@ logam_tableam_handler(PG_FUNCTION_ARGS)
  * ROLLBACK TO SAVEPOINT even though the top-level transaction id is unchanged, so forget it.
  */
 static void
-logam_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+heapnd_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 					   SubTransactionId parentSubid, void *arg)
 {
 	int			i;
@@ -1289,9 +1289,9 @@ logam_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 	ST_INC(ST_CURSOR_SUBXACT_RESETS);
 }
 
-/* logam_stats(): this backend's placement counters as (name, value) rows. */
+/* heapnd_stats(): this backend's placement counters as (name, value) rows. */
 Datum
-logam_stats_rows(PG_FUNCTION_ARGS)
+heapnd_stats_rows(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	int			i;
@@ -1302,120 +1302,120 @@ logam_stats_rows(PG_FUNCTION_ARGS)
 		Datum		values[2];
 		bool		nulls[2] = {false, false};
 
-		values[0] = CStringGetTextDatum(logam_stat_names[i]);
-		values[1] = Int64GetDatum((int64) logam_st[i]);
+		values[0] = CStringGetTextDatum(heapnd_stat_names[i]);
+		values[1] = Int64GetDatum((int64) heapnd_st[i]);
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 	return (Datum) 0;
 }
 
-/* logam_stats_reset(): zero this backend's counters (handy between benchmark runs). */
+/* heapnd_stats_reset(): zero this backend's counters (handy between benchmark runs). */
 Datum
-logam_stats_reset(PG_FUNCTION_ARGS)
+heapnd_stats_reset(PG_FUNCTION_ARGS)
 {
-	memset(logam_st, 0, sizeof(logam_st));
+	memset(heapnd_st, 0, sizeof(heapnd_st));
 	PG_RETURN_VOID();
 }
 
 void
 _PG_init(void)
 {
-	RegisterSubXactCallback(logam_subxact_callback, NULL);
+	RegisterSubXactCallback(heapnd_subxact_callback, NULL);
 
-	DefineCustomBoolVariable("logam.reuse_free_space",
-							 "Use heap's free space map placement instead of logam's page ranges.",
+	DefineCustomBoolVariable("heapnd.reuse_free_space",
+							 "Use heap's free space map placement instead of heapnd's page ranges.",
 							 "Off (default): inserts follow backend-local page ranges. "
 							 "On: plain heap placement (fills holes anywhere).",
-							 &logam_reuse_free_space,
-							 false, PGC_USERSET, 0, NULL, logam_policy_assign_bool, NULL);
+							 &heapnd_reuse_free_space,
+							 false, PGC_USERSET, 0, NULL, heapnd_policy_assign_bool, NULL);
 
-	DefineCustomIntVariable("logam.extend_pages",
+	DefineCustomIntVariable("heapnd.extend_pages",
 							"Largest number of pages added per range by one relation extension.",
 							"A new cursor starts with 2 and doubles up to this value; 1 disables ranges "
 							"and extends one page at a time. Maximum 64. The extension takes the "
 							"posix_fallocate path (where available) only above 8 pages.",
-							&logam_extend_pages,
-							32, 1, LOGAM_MAX_EXTEND,
-							PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
+							&heapnd_extend_pages,
+							32, 1, HEAPND_MAX_EXTEND,
+							PGC_USERSET, 0, NULL, heapnd_policy_assign_int, NULL);
 
-	DefineCustomIntVariable("logam.recycle_run_pages",
+	DefineCustomIntVariable("heapnd.recycle_run_pages",
 							"Minimum run of consecutive empty pages worth recycling.",
-							"0 disables the search for recycled runs: logam then never goes looking "
+							"0 disables the search for recycled runs: heapnd then never goes looking "
 							"for space VACUUM freed (inherited heap operations may still reuse it). "
 							"Larger runs mean longer sequential rewrites but fewer reusable runs.",
-							&logam_recycle_run_pages,
+							&heapnd_recycle_run_pages,
 							32, 0, 4096,
-							PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
+							PGC_USERSET, 0, NULL, heapnd_policy_assign_int, NULL);
 
-	DefineCustomIntVariable("logam.reuse_min_free_pct",
+	DefineCustomIntVariable("heapnd.reuse_min_free_pct",
 							"Also reuse scattered pages that are at least this percent empty (0 = never).",
 							"A page is admitted when the cursor first reaches it and its real free "
 							"space is at least this percent; it is then filled normally. This is an "
 							"admission threshold, not a bound on the number of times a page is written. "
-							"0 keeps logam to append and contiguous-run recycling; 70 is a starting "
+							"0 keeps heapnd to append and contiguous-run recycling; 70 is a starting "
 							"point for tables with random deletes.",
-							&logam_reuse_min_free_pct,
+							&heapnd_reuse_min_free_pct,
 							0, 0, 100,
-							PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
+							PGC_USERSET, 0, NULL, heapnd_policy_assign_int, NULL);
 
-	DefineCustomBoolVariable("logam.fsm_fallback",
+	DefineCustomBoolVariable("heapnd.fsm_fallback",
 							 "When no recycled run or sparse page is available, let heap use its free space map.",
 							 "Off (default): extend the relation instead. On: trade some sequentiality "
 							 "for space utilization; extension is then left to heap.",
-							 &logam_fsm_fallback,
-							 false, PGC_USERSET, 0, NULL, logam_policy_assign_bool, NULL);
+							 &heapnd_fsm_fallback,
+							 false, PGC_USERSET, 0, NULL, heapnd_policy_assign_bool, NULL);
 
-	DefineCustomEnumVariable("logam.bulk_policy",
+	DefineCustomEnumVariable("heapnd.bulk_policy",
 							 "How COPY and other bulk inserts are placed.",
 							 "range: split batches into page-sized pieces that follow the cursor. "
 							 "native: delegate to heap but still skip the free space map. "
 							 "heap: delegate to heap with its normal free space map placement.",
-							 &logam_bulk_policy,
-							 LOGAM_BULK_RANGE,
-							 logam_bulk_policy_options,
-							 PGC_USERSET, 0, NULL, logam_policy_assign_int, NULL);
+							 &heapnd_bulk_policy,
+							 HEAPND_BULK_RANGE,
+							 heapnd_bulk_policy_options,
+							 PGC_USERSET, 0, NULL, heapnd_policy_assign_int, NULL);
 
-	DefineCustomBoolVariable("logam.align_ranges",
+	DefineCustomBoolVariable("heapnd.align_ranges",
 							 "End extended ranges, and start recycled runs, on power-of-two page boundaries.",
 							 "Off by default: no device benefit has been demonstrated, and alignment makes "
 							 "range sizes variable.",
-							 &logam_align_ranges,
-							 false, PGC_USERSET, 0, NULL, logam_policy_assign_bool, NULL);
+							 &heapnd_align_ranges,
+							 false, PGC_USERSET, 0, NULL, heapnd_policy_assign_bool, NULL);
 
-	DefineCustomIntVariable("logam.idle_reset_ms",
+	DefineCustomIntVariable("heapnd.idle_reset_ms",
 							"Quiet time after which a cursor's range size starts over from the smallest.",
 							"Measured between range extensions of one cursor; 0 disables.",
-							&logam_idle_reset_ms,
+							&heapnd_idle_reset_ms,
 							30000, 0, 3600000,
 							PGC_USERSET, GUC_UNIT_MS, NULL, NULL, NULL);
 
-	DefineCustomIntVariable("logam.warmup_kb",
+	DefineCustomIntVariable("heapnd.warmup_kb",
 							"Tuple volume a backend places like heap does before it starts using page ranges.",
 							"A backend that inserts only a little (one row per connection, say) then shares "
 							"heap's pages instead of stranding a fresh range per connection. 0 starts ranges "
 							"on the first insert. A single insert or COPY batch at least this large starts "
 							"them at once. Counted per backend and table, in 16-byte units, at most 1023 kB.",
-							&logam_warmup_kb,
+							&heapnd_warmup_kb,
 							64, 0, 1023,
 							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
 
-	DefineCustomIntVariable("logam.cursor_slots",
-							"Number of logam tables a backend keeps a page range for.",
+	DefineCustomIntVariable("heapnd.cursor_slots",
+							"Number of heapnd tables a backend keeps a page range for.",
 							"Writing to more tables than this in one session makes ranges thrash. "
 							"Takes effect for new connections.",
-							&logam_cursor_slots,
+							&heapnd_cursor_slots,
 							64, 1, 256,
 							PGC_BACKEND, 0, NULL, NULL, NULL);
 
-	DefineCustomIntVariable("logam.counter_backlog_warn_rows",
+	DefineCustomIntVariable("heapnd.counter_backlog_warn_rows",
 							  "Fold warns when more than this many delta rows remain pending.",
 							  "-1 disables (default). 0 or more: a counter fold that leaves more "
 							  "than this many pending delta rows raises WARNING. Read by the SQL "
 							  "counter functions via current_setting(); needs no restart and does "
 							  "not affect placement policy.",
-							  &logam_backlog_warn_rows,
+							  &heapnd_backlog_warn_rows,
 							  -1, -1, INT_MAX,
 							  PGC_USERSET, 0, NULL, NULL, NULL);
 
-	MarkGUCPrefixReserved("logam");
+	MarkGUCPrefixReserved("heapnd");
 }

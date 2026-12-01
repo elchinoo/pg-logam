@@ -1,4 +1,4 @@
-\echo Use "ALTER EXTENSION logam UPDATE TO '1.1'" to load this file. \quit
+\echo Use "ALTER EXTENSION heapnd UPDATE TO '1.1'" to load this file. \quit
 
 -- ---------------------------------------------------------------------
 -- Delta counters
@@ -11,7 +11,7 @@
 --
 -- Increments are plain INSERTs.  The partition they go to is chosen by the
 -- CLOCK: g = floor(epoch / window) % 2, so the write path reads no shared
--- state at all (no state table, no lock, no sequence).  logam_counter_fold()
+-- state at all (no state table, no lock, no sequence).  heapnd_counter_fold()
 -- folds the partition that is NOT current, so writers are never stalled by a
 -- fold: it locks the retired partition SHARE ROW EXCLUSIVE (waits for its
 -- in-flight writers to commit), adds per-key sums to the base table in key
@@ -27,20 +27,20 @@
 -- Registry of counters.  Metadata lives in a table, not in a comment string
 -- that anyone can edit.  Keyed by (schema, name) of the counter view so it
 -- survives dump/restore (OIDs would not).
-CREATE TABLE @extschema@.logam_counters (
+CREATE TABLE @extschema@.heapnd_counters (
     schema_name    name NOT NULL,
     counter_name   name NOT NULL,
     window_seconds int  NOT NULL CHECK (window_seconds >= 1),
     PRIMARY KEY (schema_name, counter_name)
 );
-SELECT pg_catalog.pg_extension_config_dump('@extschema@.logam_counters', '');
+SELECT pg_catalog.pg_extension_config_dump('@extschema@.heapnd_counters', '');
 
-CREATE FUNCTION logam_counter_create(
+CREATE FUNCTION heapnd_counter_create(
     name           text,
     key_type       regtype DEFAULT 'bigint',
     value_type     regtype DEFAULT 'bigint',
     base_am        name    DEFAULT 'heap',
-    delta_am       name    DEFAULT 'logam',
+    delta_am       name    DEFAULT 'heapnd',
     window_seconds int     DEFAULT 10)
 RETURNS void
 LANGUAGE plpgsql AS $$
@@ -105,24 +105,24 @@ BEGIN
           FULL JOIN (SELECT k, sum(d)::bigint AS d FROM %1$I.%5$I GROUP BY k) s
             ON b.k = s.k
         $v$, sch, name, name || '_base', value_type, name || '_delta');
-    INSERT INTO @extschema@.logam_counters VALUES (sch, name, window_seconds);
+    INSERT INTO @extschema@.heapnd_counters VALUES (sch, name, window_seconds);
 END $$;
 
--- Remove a counter and everything logam_counter_create made for it.
-CREATE FUNCTION logam_counter_drop(counter regclass)
+-- Remove a counter and everything heapnd_counter_create made for it.
+CREATE FUNCTION heapnd_counter_drop(counter regclass)
 RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
 BEGIN
     EXECUTE format('DROP VIEW %I.%I', p.sch, p.rel);
     EXECUTE format('DROP TABLE %s', p.delta);
     EXECUTE format('DROP TABLE %s', p.base);
-    DELETE FROM @extschema@.logam_counters WHERE schema_name = p.sch AND counter_name = p.rel;
+    DELETE FROM @extschema@.heapnd_counters WHERE schema_name = p.sch AND counter_name = p.rel;
 END $$;
 
 -- Resolve the counter's object names from the counter view.
-CREATE FUNCTION logam_counter_parts(counter regclass,
+CREATE FUNCTION heapnd_counter_parts(counter regclass,
     OUT sch text, OUT rel text, OUT base text, OUT delta text,
     OUT value_type text, OUT window_seconds int)
 LANGUAGE plpgsql STABLE AS $$
@@ -132,7 +132,7 @@ BEGIN
       INTO STRICT sch, rel, window_seconds
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      JOIN @extschema@.logam_counters r
+      JOIN @extschema@.heapnd_counters r
         ON r.schema_name = n.nspname AND r.counter_name = c.relname
      WHERE c.oid = counter AND c.relkind = 'v';
     base  := format('%I.%I', sch, rel || '_base');
@@ -141,26 +141,26 @@ BEGIN
       FROM pg_attribute a
      WHERE a.attrelid = to_regclass(base) AND a.attname = 'v';
 EXCEPTION WHEN no_data_found OR undefined_table THEN
-    RAISE EXCEPTION '% is not a logam counter', counter;
+    RAISE EXCEPTION '% is not a heapnd counter', counter;
 END $$;
 
 -- Record one increment (append-only).
-CREATE FUNCTION logam_counter_add(counter regclass, key anyelement, delta bigint DEFAULT 1)
+CREATE FUNCTION heapnd_counter_add(counter regclass, key anyelement, delta bigint DEFAULT 1)
 RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
 BEGIN
     EXECUTE format('INSERT INTO %s (k, d) VALUES ($1, $2)', p.delta) USING key, delta;
 END $$;
 
 -- Record many increments in one statement: one executor run and one parse
 -- instead of one per increment.  deltas defaults to 1 per key.
-CREATE FUNCTION logam_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
+CREATE FUNCTION heapnd_counter_add_many(counter regclass, keys anyarray, deltas bigint[] DEFAULT NULL)
 RETURNS bigint
 LANGUAGE plpgsql AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     n bigint;
 BEGIN
     IF deltas IS NOT NULL AND cardinality(deltas) <> cardinality(keys) THEN
@@ -173,11 +173,11 @@ BEGIN
 END $$;
 
 -- Current value of one key.  Cost is O(pending deltas): keep folding.
-CREATE FUNCTION logam_counter_get(counter regclass, key anyelement)
+CREATE FUNCTION heapnd_counter_get(counter regclass, key anyelement)
 RETURNS bigint
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     r bigint;
 BEGIN
     EXECUTE format($q$
@@ -201,13 +201,13 @@ END $$;
 -- loop, psql) and a failure leaves nothing half done.  It needs READ
 -- COMMITTED: under a snapshot taken before the lock was granted it would
 -- miss rows and then truncate them.
-CREATE FUNCTION logam_counter_fold(counter regclass,
+CREATE FUNCTION heapnd_counter_fold(counter regclass,
                                    lock_wait interval DEFAULT '2 seconds',
                                    force boolean DEFAULT false)
 RETURNS bigint
 LANGUAGE plpgsql AS $$
 DECLARE
-    p record := logam_counter_parts(counter);
+    p record := heapnd_counter_parts(counter);
     cur smallint := (floor(date_part('epoch', now()) / p.window_seconds)::bigint % 2)::smallint;
     part smallint;
     n bigint := 0;
@@ -215,13 +215,13 @@ DECLARE
     old_lock_timeout text := current_setting('lock_timeout');
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'logam_counter_fold requires READ COMMITTED isolation';
+        RAISE EXCEPTION 'heapnd_counter_fold requires READ COMMITTED isolation';
     END IF;
 
     -- One fold per counter at a time.  Two folds that lock the two partitions
     -- and the base rows in different orders can deadlock (shown by test), so
     -- the loser reports "busy" instead of waiting.
-    IF NOT pg_try_advisory_xact_lock(hashtext('logam_counter_fold'), counter::oid::int) THEN
+    IF NOT pg_try_advisory_xact_lock(hashtext('heapnd_counter_fold'), counter::oid::int) THEN
         RETURN -1;
     END IF;
 
@@ -257,7 +257,7 @@ BEGIN
         -- give the caller's transaction its own lock_timeout back
         PERFORM set_config('lock_timeout', old_lock_timeout, true);
     EXCEPTION WHEN lock_not_available THEN
-        RAISE NOTICE 'logam_counter_fold(%): gave up waiting for a lock; nothing changed', counter;
+        RAISE NOTICE 'heapnd_counter_fold(%): gave up waiting for a lock; nothing changed', counter;
         RETURN -1;
     END;
     RETURN n;

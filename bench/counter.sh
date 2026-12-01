@@ -1,21 +1,21 @@
 #!/bin/sh
-# Counter workload: in-place UPDATE (heap, logam) vs delta rows + background fold.
+# Counter workload: in-place UPDATE (heap, heapnd) vs delta rows + background fold.
 # Usage: PGHOST=.. PGPORT=.. bench/counter.sh [dbname] [keys] [seconds] [clients] [fold_interval_s]
-[ "${LOGAM_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set LOGAM_BENCH_UNSAFE=1 to confirm"; exit 2; }
+[ "${HEAPND_BENCH_UNSAFE:-0}" = 1 ] || { echo "this benchmark drops fixed-name tables and may reset GLOBAL I/O statistics (pg_stat_reset_shared); run it only against a disposable cluster and set HEAPND_BENCH_UNSAFE=1 to confirm"; exit 2; }
 DB=${1:-postgres}; KEYS=${2:-10}; SECS=${3:-10}; CLIENTS=${4:-8}; FOLD_EVERY=${5:-1}
 T=$(mktemp -d)
 # RECLAIM=truncate loads the benchmark-only TRUNCATE fold (bench/unsafe_fold.sql); the default is the real, MVCC-safe fold
-FOLD=logam_counter_fold
+FOLD=heapnd_counter_fold
 if [ "${RECLAIM:-delete}" = truncate ]; then FOLD=bench_counter_fold_truncate; psql -X -q -d "$DB" -f "$(dirname "$0")/unsafe_fold.sql" >/dev/null 2>&1; fi
 psql -X -q -d "$DB" <<SQL >/dev/null 2>&1
-CREATE EXTENSION IF NOT EXISTS logam;
+CREATE EXTENSION IF NOT EXISTS heapnd;
 DROP TABLE IF EXISTS cu_heap, cu_logam;
 CREATE TABLE cu_heap  (k int PRIMARY KEY, n bigint) USING heap;
-CREATE TABLE cu_logam (k int PRIMARY KEY, n bigint) USING logam;
+CREATE TABLE cu_logam (k int PRIMARY KEY, n bigint) USING heapnd;
 INSERT INTO cu_heap  SELECT g, 0 FROM generate_series(1, $KEYS) g;
 INSERT INTO cu_logam SELECT g, 0 FROM generate_series(1, $KEYS) g;
-DROP VIEW IF EXISTS cd; DROP TABLE IF EXISTS cd_base, cd_delta; DELETE FROM logam_counters WHERE counter_name = 'cd';
-SELECT logam_counter_create('cd', window_seconds => 2);
+DROP VIEW IF EXISTS cd; DROP TABLE IF EXISTS cd_base, cd_delta; DELETE FROM heapnd_counters WHERE counter_name = 'cd';
+SELECT heapnd_counter_create('cd', window_seconds => 2);
 INSERT INTO cd_base SELECT g, 0 FROM generate_series(1, $KEYS) g;
 SQL
 for t in cu_heap cu_logam; do
@@ -41,7 +41,7 @@ run() { # label script [folder]
 }
 echo "keys=$KEYS clients=$CLIENTS seconds=$SECS"
 run "UPDATE heap"            $T/cu_heap.sql
-run "UPDATE logam"           $T/cu_logam.sql
+run "UPDATE heapnd"           $T/cu_logam.sql
 run "delta insert + fold/${FOLD_EVERY}s" $T/cd.sql fold
 psql -X -At -d "$DB" -c "select $FOLD('cd', force => true) is not null" -c "select 'check: delta view sum='||sum(v) from cd" -c "select 'check: sums match txns? heap='||sum(n) from cu_heap"
 rm -rf $T

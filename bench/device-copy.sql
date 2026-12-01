@@ -1,5 +1,5 @@
 -- device.sh workload "copy": one bulk COPY of 262144 rows (~160 MB) from a server-side file.
--- psql -X -v ON_ERROR_STOP=1 -v am=heap|logam -v datafile=PATH -f bench/device-copy.sql DB
+-- psql -X -v ON_ERROR_STOP=1 -v am=heap|heapnd -v datafile=PATH -f bench/device-copy.sql DB
 CREATE TABLE dev_copy (id bigint, payload text) USING :am;
 CHECKPOINT;
 SELECT pg_current_wal_insert_lsn() AS lsn,
@@ -19,7 +19,7 @@ SELECT 'RESULT', pg_wal_lsn_diff(pg_current_wal_insert_lsn(), :'before_lsn'),
        sum(fsyncs) FILTER (WHERE object = 'wal')    - :before_walfs,
        pg_relation_size('dev_copy')
 FROM pg_stat_io;
-SELECT 'STAT', name, value FROM logam_stats();
+SELECT 'STAT', name, value FROM heapnd_stats();
 DO $$
 BEGIN
     IF (SELECT count(*) FROM dev_copy) <> 262144 THEN

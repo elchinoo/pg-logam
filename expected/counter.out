@@ -1,13 +1,13 @@
 \set VERBOSITY terse
-CREATE EXTENSION IF NOT EXISTS logam;
+CREATE EXTENSION IF NOT EXISTS heapnd;
 -- a one-day window makes "which partition is current" stable for the whole test
-SELECT logam_counter_create('hits', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('hits', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
--- delta partitions and base both default to heap (the counter algorithm does not need the logam AM)
+-- delta partitions and base both default to heap (the counter algorithm does not need the heapnd AM)
 SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
  WHERE c.relname IN ('hits_base', 'hits_delta_0', 'hits_delta_1') ORDER BY 1;
    relname    | amname 
@@ -17,10 +17,10 @@ SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
  hits_delta_1 | heap
 (3 rows)
 
--- logam can be chosen for the delta tables explicitly
-SELECT logam_counter_create('hl', delta_am => 'logam', window_seconds => 86400);
- logam_counter_create 
-----------------------
+-- heapnd can be chosen for the delta tables explicitly
+SELECT heapnd_counter_create('hl', delta_am => 'heapnd', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
@@ -29,32 +29,32 @@ SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
   relname   | amname 
 ------------+--------
  hl_base    | heap
- hl_delta_0 | logam
- hl_delta_1 | logam
+ hl_delta_0 | heapnd
+ hl_delta_1 | heapnd
 (3 rows)
 
-SELECT logam_counter_drop('hl');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('hl');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- increments are appends
-SELECT logam_counter_add('hits', 1::bigint);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('hits', 1::bigint);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
-SELECT logam_counter_add('hits', 1::bigint, 4);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('hits', 1::bigint, 4);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
-SELECT logam_counter_add('hits', 2::bigint, 10);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('hits', 2::bigint, 10);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
@@ -67,7 +67,7 @@ SELECT * FROM hits ORDER BY k;
  3 | 100
 (3 rows)
 
-SELECT logam_counter_get('hits', 1::bigint) AS k1, logam_counter_get('hits', 99::bigint) AS missing;
+SELECT heapnd_counter_get('hits', 1::bigint) AS k1, heapnd_counter_get('hits', 99::bigint) AS missing;
  k1 | missing 
 ----+---------
   5 |       0
@@ -80,19 +80,19 @@ SELECT (SELECT count(*) FROM hits_base) AS base_rows, (SELECT count(*) FROM hits
 (1 row)
 
 -- batch increments: one statement, default delta 1
-SELECT logam_counter_add_many('hits', ARRAY[1, 1, 2, 4]::bigint[]);
- logam_counter_add_many 
-------------------------
-                      4
+SELECT heapnd_counter_add_many('hits', ARRAY[1, 1, 2, 4]::bigint[]);
+ heapnd_counter_add_many 
+-------------------------
+                       4
 (1 row)
 
-SELECT logam_counter_add_many('hits', ARRAY[5, 6]::bigint[], ARRAY[50, 60]::bigint[]);
- logam_counter_add_many 
-------------------------
-                      2
+SELECT heapnd_counter_add_many('hits', ARRAY[5, 6]::bigint[], ARRAY[50, 60]::bigint[]);
+ heapnd_counter_add_many 
+-------------------------
+                       2
 (1 row)
 
-SELECT logam_counter_add_many('hits', ARRAY[1, 2]::bigint[], ARRAY[1]::bigint[]);
+SELECT heapnd_counter_add_many('hits', ARRAY[1, 2]::bigint[], ARRAY[1]::bigint[]);
 ERROR:  keys and deltas must have the same length
 SELECT * FROM hits ORDER BY k;
  k |  v  
@@ -107,7 +107,7 @@ SELECT * FROM hits ORDER BY k;
 
 -- a normal fold only touches the retired partition, so it never waits for writers
 -- of the active one; with everything written in the current window it folds nothing
-SELECT logam_counter_fold('hits') AS keys_folded_unforced;
+SELECT heapnd_counter_fold('hits') AS keys_folded_unforced;
  keys_folded_unforced 
 ----------------------
                     0
@@ -125,7 +125,7 @@ SELECT * FROM hits ORDER BY k;
 (6 rows)
 
 -- force folds everything; the view is unchanged by a fold
-SELECT logam_counter_fold('hits', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('hits', force => true) AS keys_folded;
  keys_folded 
 -------------
            6
@@ -149,22 +149,22 @@ SELECT * FROM hits ORDER BY k;
 (6 rows)
 
 -- fold again on top of existing base rows, plus a new key
-SELECT logam_counter_add('hits', 1::bigint, 5);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_add('hits', 7::bigint, 2);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_fold('hits', force => true);
- logam_counter_fold 
+SELECT heapnd_counter_add('hits', 1::bigint, 5);
+ heapnd_counter_add 
 --------------------
-                  2
+ 
+(1 row)
+
+SELECT heapnd_counter_add('hits', 7::bigint, 2);
+ heapnd_counter_add 
+--------------------
+ 
+(1 row)
+
+SELECT heapnd_counter_fold('hits', force => true);
+ heapnd_counter_fold 
+---------------------
+                   2
 (1 row)
 
 SELECT * FROM hits ORDER BY k;
@@ -180,43 +180,43 @@ SELECT * FROM hits ORDER BY k;
 (7 rows)
 
 -- nothing pending
-SELECT logam_counter_fold('hits', force => true);
- logam_counter_fold 
---------------------
-                  0
+SELECT heapnd_counter_fold('hits', force => true);
+ heapnd_counter_fold 
+---------------------
+                   0
 (1 row)
 
 -- gives up instead of stalling when a reader holds the table: use a second lock holder
 -- (same session cannot conflict with itself, so only check the argument is accepted)
-SELECT logam_counter_fold('hits', '100 ms', true);
- logam_counter_fold 
---------------------
-                  0
+SELECT heapnd_counter_fold('hits', '100 ms', true);
+ heapnd_counter_fold 
+---------------------
+                   0
 (1 row)
 
 -- other key/value types, heap as the delta AM, names that need quoting
-SELECT logam_counter_create('Bytes In', 'text', 'bigint', 'heap', 'heap', 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('Bytes In', 'text', 'bigint', 'heap', 'heap', 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_add('"Bytes In"', 'a'::text, 100);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_add('"Bytes In"', 'a'::text, 23);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_fold('"Bytes In"', force => true);
- logam_counter_fold 
+SELECT heapnd_counter_add('"Bytes In"', 'a'::text, 100);
+ heapnd_counter_add 
 --------------------
-                  1
+ 
+(1 row)
+
+SELECT heapnd_counter_add('"Bytes In"', 'a'::text, 23);
+ heapnd_counter_add 
+--------------------
+ 
+(1 row)
+
+SELECT heapnd_counter_fold('"Bytes In"', force => true);
+ heapnd_counter_fold 
+---------------------
+                   1
 (1 row)
 
 SELECT * FROM "Bytes In";
@@ -227,13 +227,13 @@ SELECT * FROM "Bytes In";
 
 -- metadata is in a registry table, so editing the view's comment cannot break a counter
 COMMENT ON VIEW hits IS 'my own words';
-SELECT logam_counter_get('hits', 1::bigint);
- logam_counter_get 
--------------------
-                12
+SELECT heapnd_counter_get('hits', 1::bigint);
+ heapnd_counter_get 
+--------------------
+                 12
 (1 row)
 
-SELECT schema_name, counter_name, window_seconds FROM logam_counters ORDER BY 2;
+SELECT schema_name, counter_name, window_seconds FROM heapnd_counters ORDER BY 2;
  schema_name | counter_name | window_seconds 
 -------------+--------------+----------------
  public      | Bytes In     |          86400
@@ -243,7 +243,7 @@ SELECT schema_name, counter_name, window_seconds FROM logam_counters ORDER BY 2;
 -- the fold gives the caller's lock_timeout back
 SET lock_timeout = '7s';
 BEGIN;
-SELECT logam_counter_fold('hits', force => true) >= 0 AS folded;
+SELECT heapnd_counter_fold('hits', force => true) >= 0 AS folded;
  folded 
 --------
  t
@@ -259,40 +259,28 @@ COMMIT;
 RESET lock_timeout;
 -- many individually valid integer increments whose SUM exceeds integer must not wedge the
 -- counter: the view and the fold add up in bigint
-SELECT logam_counter_create('ov', 'int', 'integer', 'heap', 'heap', 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('ov', 'int', 'integer', 'heap', 'heap', 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_add('ov', 1, 2000000000);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_add('ov', 1, 2000000000);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_add('ov', 1, 2000000000);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT * FROM ov;
- k |     v      
----+------------
- 1 | 6000000000
-(1 row)
-
-SELECT logam_counter_fold('ov', force => true);
- logam_counter_fold 
+SELECT heapnd_counter_add('ov', 1, 2000000000);
+ heapnd_counter_add 
 --------------------
-                  1
+ 
+(1 row)
+
+SELECT heapnd_counter_add('ov', 1, 2000000000);
+ heapnd_counter_add 
+--------------------
+ 
+(1 row)
+
+SELECT heapnd_counter_add('ov', 1, 2000000000);
+ heapnd_counter_add 
+--------------------
+ 
 (1 row)
 
 SELECT * FROM ov;
@@ -301,9 +289,21 @@ SELECT * FROM ov;
  1 | 6000000000
 (1 row)
 
-SELECT logam_counter_add('ov', 1, 2000000000);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_fold('ov', force => true);
+ heapnd_counter_fold 
+---------------------
+                   1
+(1 row)
+
+SELECT * FROM ov;
+ k |     v      
+---+------------
+ 1 | 6000000000
+(1 row)
+
+SELECT heapnd_counter_add('ov', 1, 2000000000);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
@@ -314,7 +314,7 @@ SELECT * FROM ov;
 (1 row)
 
 -- a single increment that does not fit the declared type is rejected on insert
-SELECT logam_counter_add('ov', 1, 3000000000);
+SELECT heapnd_counter_add('ov', 1, 3000000000);
 ERROR:  integer out of range
 SELECT format_type(atttypid, atttypmod) AS base_total_type FROM pg_attribute
  WHERE attrelid = 'ov_base'::regclass AND attname = 'v';
@@ -323,77 +323,77 @@ SELECT format_type(atttypid, atttypmod) AS base_total_type FROM pg_attribute
  bigint
 (1 row)
 
-SELECT logam_counter_drop('ov');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('ov');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- empty batch is a no-op
-SELECT logam_counter_add_many('hits', ARRAY[]::bigint[]);
- logam_counter_add_many 
-------------------------
-                      0
+SELECT heapnd_counter_add_many('hits', ARRAY[]::bigint[]);
+ heapnd_counter_add_many 
+-------------------------
+                       0
 (1 row)
 
--- logam.cursor_slots is read when a connection starts, not changeable in a session
-SET logam.cursor_slots = 8;
-ERROR:  parameter "logam.cursor_slots" cannot be set after connection start
+-- heapnd.cursor_slots is read when a connection starts, not changeable in a session
+SET heapnd.cursor_slots = 8;
+ERROR:  parameter "heapnd.cursor_slots" cannot be set after connection start
 -- hardening: names that would be silently truncated, NULLs, bad reclaim mode
-SELECT logam_counter_create(repeat('a', 56));
+SELECT heapnd_counter_create(repeat('a', 56));
 ERROR:  counter name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" is too long: at most 55 bytes (generated table names add a suffix)
-SELECT logam_counter_create(NULL);
-ERROR:  logam_counter_create: arguments must not be NULL
-SELECT logam_counter_fold(NULL);
+SELECT heapnd_counter_create(NULL);
+ERROR:  heapnd_counter_create: arguments must not be NULL
+SELECT heapnd_counter_fold(NULL);
 ERROR:  counter must not be NULL
-SELECT logam_counter_fold('hits', lock_wait => NULL);
+SELECT heapnd_counter_fold('hits', lock_wait => NULL);
 ERROR:  lock_wait must be a positive interval (0 would disable the lock timeout)
-SELECT logam_counter_fold('hits', lock_wait => '0 seconds');
+SELECT heapnd_counter_fold('hits', lock_wait => '0 seconds');
 ERROR:  lock_wait must be a positive interval (0 would disable the lock timeout)
-SELECT logam_counter_fold('hits', force => NULL);
+SELECT heapnd_counter_fold('hits', force => NULL);
 ERROR:  force must not be NULL
-SELECT logam_counter_add('hits', NULL::bigint);
+SELECT heapnd_counter_add('hits', NULL::bigint);
 ERROR:  key must not be NULL
-SELECT logam_counter_add('hits', 1::bigint, NULL);
+SELECT heapnd_counter_add('hits', 1::bigint, NULL);
 ERROR:  delta must not be NULL
-SELECT logam_counter_get('hits', NULL::bigint);
+SELECT heapnd_counter_get('hits', NULL::bigint);
 ERROR:  key must not be NULL
-SELECT logam_counter_add_many('hits', NULL::bigint[]);
+SELECT heapnd_counter_add_many('hits', NULL::bigint[]);
 ERROR:  keys must not be NULL
-SELECT logam_counter_add_many('hits', ARRAY[1, NULL]::bigint[]);
+SELECT heapnd_counter_add_many('hits', ARRAY[1, NULL]::bigint[]);
 ERROR:  keys must not contain NULL
-SELECT logam_counter_add_many('hits', ARRAY[1, 2]::bigint[], ARRAY[1, NULL]::bigint[]);
+SELECT heapnd_counter_add_many('hits', ARRAY[1, 2]::bigint[], ARRAY[1, NULL]::bigint[]);
 ERROR:  deltas must not contain NULL
-SELECT logam_counter_create(repeat('b', 55), window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create(repeat('b', 55), window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_drop(repeat('b', 55)::regclass);
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop(repeat('b', 55)::regclass);
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
--- the view and logam_counter_get() add up exactly and check only the final value: increments whose
+-- the view and heapnd_counter_get() add up exactly and check only the final value: increments whose
 -- sum alone exceeds bigint are still read correctly when the total is representable
-SELECT logam_counter_create('wide', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('wide', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
 INSERT INTO wide_base (k, v) VALUES (1, -9000000000000000000);
-SELECT logam_counter_add('wide', 1::bigint, 9000000000000000000);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('wide', 1::bigint, 9000000000000000000);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
-SELECT logam_counter_add('wide', 1::bigint, 9000000000000000000);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('wide', 1::bigint, 9000000000000000000);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
@@ -403,23 +403,23 @@ SELECT * FROM wide;
  1 | 9000000000000000000
 (1 row)
 
-SELECT logam_counter_get('wide', 1::bigint);
-  logam_counter_get  
+SELECT heapnd_counter_get('wide', 1::bigint);
+ heapnd_counter_get  
 ---------------------
  9000000000000000000
 (1 row)
 
-SELECT logam_counter_drop('wide');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('wide');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- the FOLD adds exactly too: a total that is representable can be folded even when a partition's
 -- pending subtotal, or the running sum in the order the partitions are folded, is not
-SELECT logam_counter_create('fw', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('fw', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
@@ -433,7 +433,7 @@ SELECT * FROM fw ORDER BY k;
  2 | 9223372036854775802
 (2 rows)
 
-SELECT logam_counter_fold('fw', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('fw', force => true) AS keys_folded;
  keys_folded 
 -------------
            2
@@ -454,7 +454,7 @@ SELECT (SELECT count(*) FROM fw_delta) AS pending, (SELECT count(*) FROM fw_base
 
 -- a total that really exceeds bigint is an error naming the key, and nothing changes
 INSERT INTO fw_delta (k, d, g) VALUES (1, 1, 0), (2, 1, 1);
-SELECT logam_counter_fold('fw', force => true);
+SELECT heapnd_counter_fold('fw', force => true);
 ERROR:  counter fw: the value for key 1 would exceed bigint; nothing was folded
 SELECT (SELECT count(*) FROM fw_delta) AS pending, (SELECT v FROM fw_base WHERE k = 2) AS k2_base;
  pending |       k2_base       
@@ -463,7 +463,7 @@ SELECT (SELECT count(*) FROM fw_delta) AS pending, (SELECT v FROM fw_base WHERE 
 (1 row)
 
 DELETE FROM fw_delta WHERE k = 1;
-SELECT logam_counter_fold('fw', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('fw', force => true) AS keys_folded;
  keys_folded 
 -------------
            1
@@ -477,84 +477,84 @@ SELECT * FROM fw ORDER BY k;
 (2 rows)
 
 -- lock_wait: submillisecond values are rounded up (0 would switch the timeout off), huge ones rejected
-SELECT logam_counter_fold('fw', lock_wait => interval '100 microseconds', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('fw', lock_wait => interval '100 microseconds', force => true) AS keys_folded;
  keys_folded 
 -------------
            0
 (1 row)
 
-SELECT logam_counter_fold('fw', lock_wait => interval '30 days');
+SELECT heapnd_counter_fold('fw', lock_wait => interval '30 days');
 ERROR:  lock_wait @ 30 days is too large: lock_timeout accepts at most 2147483647 ms (about 24 days)
-SELECT logam_counter_drop('fw');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('fw');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- lifecycle: a counter whose tables were replaced behind its back is refused, not folded or dropped
-SELECT logam_counter_create('tamper', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('tamper', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
 ALTER TABLE tamper_base RENAME TO tamper_base_orig;
-SELECT logam_counter_fold('tamper');
-ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
-SELECT logam_counter_drop('tamper');
-ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+SELECT heapnd_counter_fold('tamper');
+ERROR:  tamper is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
+SELECT heapnd_counter_drop('tamper');
+ERROR:  tamper is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
 CREATE TABLE tamper_base (x int);
-SELECT logam_counter_fold('tamper');
-ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
-SELECT logam_counter_drop('tamper');
-ERROR:  tamper is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+SELECT heapnd_counter_fold('tamper');
+ERROR:  tamper is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
+SELECT heapnd_counter_drop('tamper');
+ERROR:  tamper is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
 DROP TABLE tamper_base;
 ALTER TABLE tamper_base_orig RENAME TO tamper_base;
-SELECT logam_counter_fold('tamper', force => true);       -- works again once the objects are back
- logam_counter_fold 
---------------------
-                  0
+SELECT heapnd_counter_fold('tamper', force => true);       -- works again once the objects are back
+ heapnd_counter_fold 
+---------------------
+                   0
 (1 row)
 
-SELECT logam_counter_drop('tamper');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('tamper');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- structure drift beyond a renamed table: an extra partition (its rows would be in the view but never
 -- folded), a replaced view, a partition with the wrong bounds
-SELECT logam_counter_create('drift', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('drift', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
 CREATE TABLE drift_delta_x PARTITION OF drift_delta FOR VALUES IN (2);
-SELECT logam_counter_fold('drift', force => true);
-ERROR:  drift is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
-SELECT logam_counter_migrate('drift');
-NOTICE:  logam: counter public.drift has missing or changed objects and was not migrated
- logam_counter_migrate 
------------------------
-                     0
+SELECT heapnd_counter_fold('drift', force => true);
+ERROR:  drift is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
+SELECT heapnd_counter_migrate('drift');
+NOTICE:  heapnd: counter public.drift has missing or changed objects and was not migrated
+ heapnd_counter_migrate 
+------------------------
+                      0
 (1 row)
 
 DROP TABLE drift_delta_x;
-SELECT logam_counter_fold('drift', force => true);
- logam_counter_fold 
---------------------
-                  0
+SELECT heapnd_counter_fold('drift', force => true);
+ heapnd_counter_fold 
+---------------------
+                   0
 (1 row)
 
 CREATE OR REPLACE VIEW drift AS SELECT 1::bigint AS k, 1::bigint AS v;   -- a lookalike, not built on the tables
-SELECT logam_counter_fold('drift', force => true);
-ERROR:  drift is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
-SELECT logam_counter_migrate('drift');
-NOTICE:  logam: counter public.drift has missing or changed objects and was not migrated
- logam_counter_migrate 
------------------------
-                     0
+SELECT heapnd_counter_fold('drift', force => true);
+ERROR:  drift is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
+SELECT heapnd_counter_migrate('drift');
+NOTICE:  heapnd: counter public.drift has missing or changed objects and was not migrated
+ heapnd_counter_migrate 
+------------------------
+                      0
 (1 row)
 
 SELECT definition NOT LIKE '%drift_base%' AS lookalike_left_alone FROM pg_views WHERE viewname = 'drift';
@@ -565,42 +565,42 @@ SELECT definition NOT LIKE '%drift_base%' AS lookalike_left_alone FROM pg_views 
 
 DROP VIEW drift;
 CREATE VIEW drift AS SELECT k, v FROM drift_base;                         -- built on the base table only
-SELECT logam_counter_fold('drift', force => true);
-ERROR:  drift is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+SELECT heapnd_counter_fold('drift', force => true);
+ERROR:  drift is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
 DROP VIEW drift;
 DROP TABLE drift_base, drift_delta;
-DELETE FROM logam_counters WHERE counter_name = 'drift';
+DELETE FROM heapnd_counters WHERE counter_name = 'drift';
 -- permissions: an ordinary user needs USAGE/CREATE on the schema and SELECT/INSERT/DELETE on the registry
-DROP ROLE IF EXISTS logam_t_user;
-NOTICE:  role "logam_t_user" does not exist, skipping
-CREATE ROLE logam_t_user;
-GRANT USAGE, CREATE ON SCHEMA public TO logam_t_user;
-SET ROLE logam_t_user;
-SELECT logam_counter_create('perm', window_seconds => 86400);   -- no registry grants yet
-ERROR:  permission denied for table logam_counters
+DROP ROLE IF EXISTS heapnd_t_user;
+NOTICE:  role "heapnd_t_user" does not exist, skipping
+CREATE ROLE heapnd_t_user;
+GRANT USAGE, CREATE ON SCHEMA public TO heapnd_t_user;
+SET ROLE heapnd_t_user;
+SELECT heapnd_counter_create('perm', window_seconds => 86400);   -- no registry grants yet
+ERROR:  permission denied for table heapnd_counters
 RESET ROLE;
-GRANT SELECT, INSERT, DELETE ON logam_counters TO logam_t_user;
-SET ROLE logam_t_user;
-SELECT logam_counter_create('perm', window_seconds => 86400);
- logam_counter_create 
-----------------------
+GRANT SELECT, INSERT, DELETE ON heapnd_counters TO heapnd_t_user;
+SET ROLE heapnd_t_user;
+SELECT heapnd_counter_create('perm', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_add('perm', 1::bigint, 5);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('perm', 1::bigint, 5);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
-SELECT logam_counter_add_many('perm', ARRAY[1, 2]::bigint[]);
- logam_counter_add_many 
-------------------------
-                      2
+SELECT heapnd_counter_add_many('perm', ARRAY[1, 2]::bigint[]);
+ heapnd_counter_add_many 
+-------------------------
+                       2
 (1 row)
 
-SELECT logam_counter_fold('perm', force => true);
-ERROR:  permission denied for table logam_counter_stats
+SELECT heapnd_counter_fold('perm', force => true);
+ERROR:  permission denied for table heapnd_counter_stats
 SELECT * FROM perm ORDER BY k;
  k | v 
 ---+---
@@ -608,71 +608,71 @@ SELECT * FROM perm ORDER BY k;
  2 | 1
 (2 rows)
 
-SELECT logam_counter_migrate('perm');
- logam_counter_migrate 
------------------------
-                     1
+SELECT heapnd_counter_migrate('perm');
+ heapnd_counter_migrate 
+------------------------
+                      1
 (1 row)
 
-SELECT logam_counter_drop('perm');
-ERROR:  permission denied for table logam_counter_stats
+SELECT heapnd_counter_drop('perm');
+ERROR:  permission denied for table heapnd_counter_stats
 RESET ROLE;
 -- another user cannot touch it
-SELECT logam_counter_create('mine', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('mine', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-CREATE ROLE logam_t_other;
-GRANT SELECT, INSERT, DELETE ON logam_counters TO logam_t_other;
-GRANT USAGE ON SCHEMA public TO logam_t_other;
-SET ROLE logam_t_other;
-SELECT logam_counter_add('mine', 1::bigint, 1);
+CREATE ROLE heapnd_t_other;
+GRANT SELECT, INSERT, DELETE ON heapnd_counters TO heapnd_t_other;
+GRANT USAGE ON SCHEMA public TO heapnd_t_other;
+SET ROLE heapnd_t_other;
+SELECT heapnd_counter_add('mine', 1::bigint, 1);
 ERROR:  permission denied for table mine_delta
-SELECT logam_counter_drop('mine');
+SELECT heapnd_counter_drop('mine');
 ERROR:  must be owner of view mine
 RESET ROLE;
-SELECT logam_counter_drop('mine');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('mine');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
-DROP OWNED BY logam_t_other;
-DROP OWNED BY logam_t_user;
-DROP ROLE logam_t_other, logam_t_user;
+DROP OWNED BY heapnd_t_other;
+DROP OWNED BY heapnd_t_user;
+DROP ROLE heapnd_t_other, heapnd_t_user;
 -- misuse
-SELECT logam_counter_create('fl', value_type => 'numeric');
+SELECT heapnd_counter_create('fl', value_type => 'numeric');
 ERROR:  value_type must be smallint, integer or bigint, not numeric
-SELECT logam_counter_create('fl', value_type => 'float8');
+SELECT heapnd_counter_create('fl', value_type => 'float8');
 ERROR:  value_type must be smallint, integer or bigint, not double precision
-SELECT logam_counter_fold('pg_class'::regclass);
-ERROR:  pg_class is not a logam counter
-SELECT logam_counter_add_many('hits', ARRAY[1]::bigint[], ARRAY[1, 2]::bigint[]);
+SELECT heapnd_counter_fold('pg_class'::regclass);
+ERROR:  pg_class is not a heapnd counter
+SELECT heapnd_counter_add_many('hits', ARRAY[1]::bigint[], ARRAY[1, 2]::bigint[]);
 ERROR:  keys and deltas must have the same length
-SELECT logam_counter_create('bad', window_seconds => 0);
+SELECT heapnd_counter_create('bad', window_seconds => 0);
 ERROR:  window_seconds must be >= 1
 BEGIN ISOLATION LEVEL REPEATABLE READ;
-SELECT logam_counter_fold('hits');
-ERROR:  logam_counter_fold requires READ COMMITTED isolation
+SELECT heapnd_counter_fold('hits');
+ERROR:  heapnd_counter_fold requires READ COMMITTED isolation
 ROLLBACK;
 -- physical column order follows type alignment (names, not positions, are the interface)
-SELECT logam_counter_create('al_i', 'int', 'bigint', 'heap', 'heap', 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('al_i', 'int', 'bigint', 'heap', 'heap', 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_create('al_t', 'text', 'bigint', 'heap', 'heap', 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('al_t', 'text', 'bigint', 'heap', 'heap', 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_create('al_b', 'bigint', 'bigint', 'heap', 'heap', 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('al_b', 'bigint', 'bigint', 'heap', 'heap', 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
@@ -688,22 +688,22 @@ SELECT relname, string_agg(attname, ',' ORDER BY attnum) AS physical_order
  al_t_delta | d,g,k
 (5 rows)
 
-SELECT logam_counter_add('al_i', 7, 3);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('al_i', 7, 3);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
-SELECT logam_counter_add('al_t', 'x'::text, 4);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('al_t', 'x'::text, 4);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
-SELECT logam_counter_fold('al_i', force => true), logam_counter_fold('al_t', force => true);
- logam_counter_fold | logam_counter_fold 
---------------------+--------------------
-                  1 |                  1
+SELECT heapnd_counter_fold('al_i', force => true), heapnd_counter_fold('al_t', force => true);
+ heapnd_counter_fold | heapnd_counter_fold 
+---------------------+---------------------
+                   1 |                   1
 (1 row)
 
 SELECT * FROM al_i;
@@ -718,29 +718,29 @@ SELECT * FROM al_t;
  x | 4
 (1 row)
 
-SELECT logam_counter_drop('al_i'), logam_counter_drop('al_t'), logam_counter_drop('al_b');
- logam_counter_drop | logam_counter_drop | logam_counter_drop 
---------------------+--------------------+--------------------
-                    |                    | 
+SELECT heapnd_counter_drop('al_i'), heapnd_counter_drop('al_t'), heapnd_counter_drop('al_b');
+ heapnd_counter_drop | heapnd_counter_drop | heapnd_counter_drop 
+---------------------+---------------------+---------------------
+                     |                     | 
 (1 row)
 
 -- integer value types other than bigint work
-SELECT logam_counter_create('small_c', 'int', 'integer', 'heap', 'heap', 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('small_c', 'int', 'integer', 'heap', 'heap', 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_add('small_c', 1, 5);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_fold('small_c', force => true);
- logam_counter_fold 
+SELECT heapnd_counter_add('small_c', 1, 5);
+ heapnd_counter_add 
 --------------------
-                  1
+ 
+(1 row)
+
+SELECT heapnd_counter_fold('small_c', force => true);
+ heapnd_counter_fold 
+---------------------
+                   1
 (1 row)
 
 SELECT * FROM small_c;
@@ -750,19 +750,19 @@ SELECT * FROM small_c;
 (1 row)
 
 -- 1.4: fold statistics and status functions
-SELECT logam_counter_create('st', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('st', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-SELECT logam_counter_add('st', 1::bigint, 5);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('st', 1::bigint, 5);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
-SELECT logam_counter_fold('st', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('st', force => true) AS keys_folded;
  keys_folded 
 -------------
            1
@@ -770,83 +770,83 @@ SELECT logam_counter_fold('st', force => true) AS keys_folded;
 
 SELECT folds_total, folds_failed_total, keys_folded_total,
        last_fold_ts IS NOT NULL AS has_last_fold, last_fold_ms >= 0 AS has_duration
-  FROM logam_counter_status('st');
+  FROM heapnd_counter_status('st');
  folds_total | folds_failed_total | keys_folded_total | has_last_fold | has_duration 
 -------------+--------------------+-------------------+---------------+--------------
            1 |                  0 |                 1 | t             | t
 (1 row)
 
-SELECT logam_counter_add('st', 2::bigint, 3);
- logam_counter_add 
--------------------
+SELECT heapnd_counter_add('st', 2::bigint, 3);
+ heapnd_counter_add 
+--------------------
  
 (1 row)
 
 SELECT base_rows, pending_rows,
        pending_rows_partition0 + pending_rows_partition1 = pending_rows AS partitions_sum_ok,
        retired_partition BETWEEN 0 AND 1 AS retired_ok
-  FROM logam_counter_status_exact('st');
+  FROM heapnd_counter_status_exact('st');
  base_rows | pending_rows | partitions_sum_ok | retired_ok 
 -----------+--------------+-------------------+------------
          1 |            1 | t                 | t
 (1 row)
 
-SELECT logam_counter_fold('st', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('st', force => true) AS keys_folded;
  keys_folded 
 -------------
            1
 (1 row)
 
-SELECT folds_total, keys_folded_total FROM logam_counter_stats WHERE counter_name = 'st';
+SELECT folds_total, keys_folded_total FROM heapnd_counter_stats WHERE counter_name = 'st';
  folds_total | keys_folded_total 
 -------------+-------------------
            2 |                 2
 (1 row)
 
-SELECT base_rows, pending_rows FROM logam_counter_status_exact('st');
+SELECT base_rows, pending_rows FROM heapnd_counter_status_exact('st');
  base_rows | pending_rows 
 -----------+--------------
          2 |            0
 (1 row)
 
 -- 1.4: backlog warning: an unforced fold leaves the active partition pending (threshold 0)
-SET logam.counter_backlog_warn_rows = '0';
-SELECT logam_counter_add('st', 4::bigint, 1);
- logam_counter_add 
--------------------
- 
-(1 row)
-
-SELECT logam_counter_fold('st');
-WARNING:  counter st: 1 pending delta rows remain after the fold (warning threshold 0); check that folds keep up with ingestion
- logam_counter_fold 
+SET heapnd.counter_backlog_warn_rows = '0';
+SELECT heapnd_counter_add('st', 4::bigint, 1);
+ heapnd_counter_add 
 --------------------
-                  0
-(1 row)
-
-RESET logam.counter_backlog_warn_rows;
-SELECT logam_counter_add('st', 5::bigint, 1);
- logam_counter_add 
--------------------
  
 (1 row)
 
-SELECT logam_counter_fold('st', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('st');
+WARNING:  counter st: 1 pending delta rows remain after the fold (warning threshold 0); check that folds keep up with ingestion
+ heapnd_counter_fold 
+---------------------
+                   0
+(1 row)
+
+RESET heapnd.counter_backlog_warn_rows;
+SELECT heapnd_counter_add('st', 5::bigint, 1);
+ heapnd_counter_add 
+--------------------
+ 
+(1 row)
+
+SELECT heapnd_counter_fold('st', force => true) AS keys_folded;
  keys_folded 
 -------------
            2
 (1 row)
 
-SELECT logam_counter_drop('st');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('st');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- 1.4: partial-fold overflow is a distinct condition, resolved by force => true
-SELECT logam_counter_create('po', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('po', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
@@ -856,16 +856,16 @@ INSERT INTO po_delta (k, d, g)
 SELECT 1, 1, 1 - ((floor(date_part('epoch', clock_timestamp()) / 86400)::bigint % 2)::smallint);
 INSERT INTO po_delta (k, d, g)
 SELECT 1, -1, ((floor(date_part('epoch', clock_timestamp()) / 86400)::bigint % 2)::smallint);
-SELECT logam_counter_fold('po');          -- partial overflow: names the key, advises force
+SELECT heapnd_counter_fold('po');          -- partial overflow: names the key, advises force
 ERROR:  counter po: folding only the retired partition would push key 1 past bigint, but the full pending total fits; retry with force => true; nothing was folded
 -- a raised failure cannot be counted in the stats table (the error aborts the transaction)
-SELECT count(*) AS po_stats_rows FROM logam_counter_stats WHERE counter_name = 'po';
+SELECT count(*) AS po_stats_rows FROM heapnd_counter_stats WHERE counter_name = 'po';
  po_stats_rows 
 ---------------
              0
 (1 row)
 
-SELECT logam_counter_fold('po', force => true) AS keys_folded;
+SELECT heapnd_counter_fold('po', force => true) AS keys_folded;
  keys_folded 
 -------------
            1
@@ -877,23 +877,23 @@ SELECT * FROM po;
  1 | 9223372036854775807
 (1 row)
 
-SELECT logam_counter_drop('po');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('po');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- 1.4: true overflow names a key that exists only in the delta tables (LEFT JOIN diagnostic)
-SELECT logam_counter_create('po2', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('po2', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
 INSERT INTO po2_base VALUES (1, 5);
 INSERT INTO po2_delta (k, d, g) VALUES (1, 10, 0),
                                        (2, 9223372036854775807, 0), (2, 9223372036854775807, 0);
-SELECT logam_counter_fold('po2', force => true);   -- overflows naming key 2 (no base row)
+SELECT heapnd_counter_fold('po2', force => true);   -- overflows naming key 2 (no base row)
 ERROR:  counter po2: the value for key 2 would exceed bigint; nothing was folded
 SELECT count(*) AS pending_after_failed_fold FROM po2_delta;
  pending_after_failed_fold 
@@ -902,66 +902,66 @@ SELECT count(*) AS pending_after_failed_fold FROM po2_delta;
 (1 row)
 
 DELETE FROM po2_delta;
-SELECT logam_counter_drop('po2');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('po2');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
 -- 1.4: the validator fails closed on triggers and row-level security, and recovers once removed
-SELECT logam_counter_create('trig', window_seconds => 86400);
- logam_counter_create 
-----------------------
+SELECT heapnd_counter_create('trig', window_seconds => 86400);
+ heapnd_counter_create 
+-----------------------
  
 (1 row)
 
-CREATE FUNCTION logam_trig_fn() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;';
-CREATE TRIGGER logam_trig_t BEFORE INSERT ON trig_base FOR EACH ROW EXECUTE FUNCTION logam_trig_fn();
-SELECT logam_counter_fold('trig', force => true);      -- refused: live trigger on the base
-ERROR:  trig is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
-DROP TRIGGER logam_trig_t ON trig_base;
-SELECT logam_counter_fold('trig', force => true) >= 0 AS works_after_trigger_drop;
+CREATE FUNCTION heapnd_trig_fn() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;';
+CREATE TRIGGER heapnd_trig_t BEFORE INSERT ON trig_base FOR EACH ROW EXECUTE FUNCTION heapnd_trig_fn();
+SELECT heapnd_counter_fold('trig', force => true);      -- refused: live trigger on the base
+ERROR:  trig is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
+DROP TRIGGER heapnd_trig_t ON trig_base;
+SELECT heapnd_counter_fold('trig', force => true) >= 0 AS works_after_trigger_drop;
  works_after_trigger_drop 
 --------------------------
  t
 (1 row)
 
 ALTER TABLE trig_delta ENABLE ROW LEVEL SECURITY;
-SELECT logam_counter_fold('trig', force => true);      -- refused: row-level security enabled
-ERROR:  trig is registered as a logam counter but its base/delta tables are missing or not what logam_counter_create made
+SELECT heapnd_counter_fold('trig', force => true);      -- refused: row-level security enabled
+ERROR:  trig is registered as a heapnd counter but its base/delta tables are missing or not what heapnd_counter_create made
 ALTER TABLE trig_delta DISABLE ROW LEVEL SECURITY;
-SELECT logam_counter_fold('trig', force => true) >= 0 AS works_after_rls_disable;
+SELECT heapnd_counter_fold('trig', force => true) >= 0 AS works_after_rls_disable;
  works_after_rls_disable 
 -------------------------
  t
 (1 row)
 
-SELECT logam_counter_drop('trig');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('trig');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
-DROP FUNCTION logam_trig_fn();
-SELECT logam_counter_drop('hits');
- logam_counter_drop 
---------------------
+DROP FUNCTION heapnd_trig_fn();
+SELECT heapnd_counter_drop('hits');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
-SELECT logam_counter_drop('"Bytes In"');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('"Bytes In"');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
-SELECT logam_counter_drop('small_c');
- logam_counter_drop 
---------------------
+SELECT heapnd_counter_drop('small_c');
+ heapnd_counter_drop 
+---------------------
  
 (1 row)
 
-SELECT count(*) AS registry_rows, (SELECT count(*) FROM pg_class WHERE relname LIKE 'hits%' OR relname LIKE 'Bytes%' OR relname LIKE 'small_c%') AS leftover_objects FROM logam_counters;
+SELECT count(*) AS registry_rows, (SELECT count(*) FROM pg_class WHERE relname LIKE 'hits%' OR relname LIKE 'Bytes%' OR relname LIKE 'small_c%') AS leftover_objects FROM heapnd_counters;
  registry_rows | leftover_objects 
 ---------------+------------------
              1 |                0
