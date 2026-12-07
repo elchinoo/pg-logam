@@ -1,15 +1,16 @@
---- a/src/backend/access/heap/Makefile
-+++ b/src/backend/access/heap/Makefile
-@@ -18,6 +18,7 @@
- 	heapam_indexscan.o \
- 	heapam_visibility.o \
- 	heapam_xlog.o \
-+	heapnd_coord.o \
- 	heaptoast.o \
- 	hio.o \
- 	pruneheap.o \
---- a/src/backend/access/heap/heapam.c
-+++ b/src/backend/access/heap/heapam.c
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/.gitignore b/.gitignore
+--- a/.gitignore	2026-11-17 04:02:58.000000000 +0800
++++ b/.gitignore	2026-12-07 16:58:22.801100421 +0800
+@@ -43,3 +43,6 @@
+ /Release/
+ /tmp_install/
+ /portlock/
++
++# Keep this file from the release archive in the vendored source tree.
++!src/port/win32ver.rc
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/access/heap/heapam.c b/src/backend/access/heap/heapam.c
+--- a/src/backend/access/heap/heapam.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/access/heap/heapam.c	2026-12-07 16:58:22.798266384 +0800
 @@ -34,6 +34,8 @@
  #include "access/heapam.h"
  #include "access/heaptoast.h"
@@ -27,7 +28,7 @@
  #include "utils/injection_point.h"
  #include "utils/inval.h"
  #include "utils/spccache.h"
-@@ -113,6 +116,223 @@
+@@ -113,6 +116,215 @@
  static HeapTuple ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
  										bool *copy);
  
@@ -226,9 +227,6 @@
 +				heapnd_adapt_window = 1;
 +			heapnd_adapt_updates = 0;
 +			heapnd_adapt_start = clock;
-+			elog(LOG, "heapnd adapt resample: elapsed=%u dhat=%u window=%u clock=%u xmin=%u age=%u start=%u",
-+				 elapsed, dhat, heapnd_adapt_window, clock, xmin,
-+				 (uint32) (clock - xmin), heapnd_adapt_start);
 +		}
 +		window = heapnd_adapt_window != 0 ?
 +			heapnd_adapt_window : (uint32) heapnd_decay_window;
@@ -238,11 +236,6 @@
 +	}
 +	else
 +		decay = (uint32) (clock - xmin) / (uint32) heapnd_decay_window;
-+	if (heapnd_decay_mode == HEAPND_DECAY_ADAPTIVE)
-+		elog(DEBUG1, "heapnd adapt step: clock=%u xmin=%u age=%u window=%u sold=%u",
-+			 clock, xmin, (uint32) (clock - xmin),
-+			 heapnd_adapt_window != 0 ? heapnd_adapt_window : (uint32) heapnd_decay_window,
-+			 sold);
 +	if (decay >= sold)
 +		return 1;
 +	return Min(sold - decay + 1, HEAPND_STAMP_MAX);
@@ -251,7 +244,7 @@
  
  /*
   * This table lists the heavyweight lock mode that corresponds to each tuple
-@@ -2030,13 +2250,40 @@
+@@ -2030,13 +2242,40 @@
  	heaptup = heap_prepare_insert(relation, tup, xid, cid, options);
  
  	/*
@@ -296,7 +289,7 @@
  
  	page = BufferGetPage(buffer);
  
-@@ -2324,6 +2571,8 @@
+@@ -2324,6 +2563,8 @@
  	bool		need_tuple_data = RelationIsLogicallyLogged(relation);
  	bool		need_cids = RelationIsAccessibleInLogicalDecoding(relation);
  	bool		starting_with_empty_page = false;
@@ -305,7 +298,7 @@
  	int			npages = 0;
  	int			npages_used = 0;
  
-@@ -2335,6 +2584,9 @@
+@@ -2335,6 +2576,9 @@
  	needwal = RelationNeedsWAL(relation);
  	saveFreeSpace = RelationGetTargetPageFreeSpace(relation,
  												   HEAP_DEFAULT_FILLFACTOR);
@@ -315,7 +308,7 @@
  
  	/* Toast and set header data in all the slots */
  	heaptuples = palloc(ntuples * sizeof(HeapTuple));
-@@ -2347,6 +2599,8 @@
+@@ -2347,6 +2591,8 @@
  		tuple->t_tableOid = slots[i]->tts_tableOid;
  		heaptuples[i] = heap_prepare_insert(relation, tuple, xid, cid,
  											options);
@@ -324,7 +317,7 @@
  	}
  
  	/*
-@@ -2411,10 +2665,35 @@
+@@ -2411,10 +2657,35 @@
  		 * Also pin visibility map page if COPY FREEZE inserts tuples into an
  		 * empty page. See all_frozen_set below.
  		 */
@@ -364,12 +357,10 @@
  		page = BufferGetPage(buffer);
  
  		starting_with_empty_page = PageGetMaxOffsetNumber(page) == 0;
-@@ -2451,8 +2730,21 @@
+@@ -2451,8 +2722,21 @@
  		for (nthispage = 1; ndone + nthispage < ntuples; nthispage++)
  		{
  			HeapTuple	heaptup = heaptuples[ndone + nthispage];
--
--			if (PageGetHeapFreeSpace(page) < MAXALIGN(heaptup->t_len) + saveFreeSpace)
 +			Size		packsave;
 +
 +			/*
@@ -381,14 +372,15 @@
 +			if (steering_classify &&
 +				heapnd_insert_class(relation, heaptup) != pageclass)
 +				break;
-+
+ 
+-			if (PageGetHeapFreeSpace(page) < MAXALIGN(heaptup->t_len) + saveFreeSpace)
 +			packsave = pageclass >= 0 ?
 +				heapnd_class_savefreespace(pageclass) : saveFreeSpace;
 +			if (PageGetHeapFreeSpace(page) < MAXALIGN(heaptup->t_len) + packsave)
  				break;
  
  			RelationPutHeapTuple(relation, buffer, heaptup, false);
-@@ -3298,6 +3590,7 @@
+@@ -3298,6 +3582,7 @@
  	bool		unlock_vmbuffer = false;
  	bool		unlock_vmbuffer_new = false;
  	bool		need_toast;
@@ -396,7 +388,7 @@
  	Size		newtupsize,
  				pagefree;
  	bool		have_tuple_lock = false;
-@@ -3858,6 +4151,17 @@
+@@ -3858,6 +4143,17 @@
  					  HeapTupleHasExternal(newtup) ||
  					  newtup->t_len > TOAST_TUPLE_THRESHOLD);
  
@@ -414,7 +406,7 @@
  	pagefree = PageGetHeapFreeSpace(page);
  
  	newtupsize = MAXALIGN(newtup->t_len);
-@@ -4017,10 +4321,38 @@
+@@ -4017,10 +4313,38 @@
  			if (newtupsize > pagefree)
  			{
  				/* It doesn't fit, must use RelationGetBufferForTuple. */
@@ -457,11 +449,10 @@
  				/* We're all done. */
  				break;
  			}
-@@ -4055,6 +4387,22 @@
- 		newbuf = buffer;
+@@ -4056,6 +4380,22 @@
  		heaptup = newtup;
  	}
-+
+ 
 +	/*
 +	 * HeapND: heaptup is now the final physical tuple in every path above
 +	 * (post-TOAST where applicable); apply the prospective stamp computed
@@ -477,12 +468,14 @@
 +	if (heapnd_heat)
 +		heapnd_heat_touch(relation->rd_locator, BufferGetBlockNumber(newbuf),
 +						  heapnd_activity_clock_xid());
- 
++
  	newpage = BufferGetPage(newbuf);
  
---- /dev/null
-+++ b/src/backend/access/heap/heapnd_coord.c
-@@ -0,0 +1,780 @@
+ 	/*
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/access/heap/heapnd_coord.c b/src/backend/access/heap/heapnd_coord.c
+--- a/src/backend/access/heap/heapnd_coord.c	1970-01-01 08:00:00.000000000 +0800
++++ b/src/backend/access/heap/heapnd_coord.c	2026-12-07 16:58:22.802312895 +0800
+@@ -0,0 +1,828 @@
 +/*-------------------------------------------------------------------------
 + *
 + * heapnd_coord.c
@@ -617,6 +610,7 @@
 +				entry->regions[l].epoch = 0;
 +				entry->regions[l].flags = 0;
 +			}
++			pg_atomic_write_u64(&entry->truncate_epoch, 0);
 +		}
 +		return entry;
 +	}
@@ -1263,8 +1257,56 @@
 +		heapnd_heat_dump = false;
 +	}
 +}
---- a/src/backend/access/heap/hio.c
-+++ b/src/backend/access/heap/hio.c
++
++/*
++ * heapnd_coord_truncate_notify
++ *
++ * Called from smgrtruncate (research-tree hook, Phase 8.1): bump the
++ * relation's truncate epoch so heapnd's insert guard can detect that batch
++ * reservations may now end beyond EOF without paying an smgr stat syscall
++ * per insert.  No entry creation; a truncate of a never-coordinated
++ * relation needs no tracking.
++ */
++void
++heapnd_coord_truncate_notify(RelFileLocator locator)
++{
++	HeapndRelEntry *entry;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_SHARED);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++		pg_atomic_add_fetch_u64(&entry->truncate_epoch, 1);
++	LWLockRelease(&heapnd_hdr->lock);
++}
++
++/*
++ * heapnd_coord_truncate_epoch
++ *
++ * Read the relation's truncate epoch (0 when the relation has no entry).
++ */
++uint64
++heapnd_coord_truncate_epoch(RelFileLocator locator)
++{
++	HeapndRelEntry *entry;
++	uint64		epoch = 0;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return 0;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_SHARED);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++		epoch = pg_atomic_read_u64(&entry->truncate_epoch);
++	LWLockRelease(&heapnd_hdr->lock);
++
++	return epoch;
++}
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/access/heap/hio.c b/src/backend/access/heap/hio.c
+--- a/src/backend/access/heap/hio.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/access/heap/hio.c	2026-12-07 16:58:22.802533741 +0800
 @@ -18,10 +18,49 @@
  #include "access/heapam.h"
  #include "access/hio.h"
@@ -1315,7 +1357,7 @@
  
  
  /*
-@@ -885,3 +924,429 @@
+@@ -885,3 +924,440 @@
  
  	return buffer;
  }
@@ -1357,6 +1399,7 @@
 +	uint64		rsvid[HEAPND_NUM_CLASSES];	/* my reservation serial per class, 0 = none */
 +	BlockNumber curblk[HEAPND_NUM_CLASSES];		/* current target page per class */
 +	BlockNumber batchend[HEAPND_NUM_CLASSES];	/* last page of the current batch */
++	uint64		truncate_epoch_seen;	/* truncate epoch at last guard validation */
 +} HeapndRelState;
 +
 +#define HEAPND_NUM_RELS 8
@@ -1392,6 +1435,7 @@
 +	}
 +	s->rel = relation->rd_locator;
 +	s->used = true;
++	s->truncate_epoch_seen = 0;
 +	for (i = 0; i < HEAPND_NUM_CLASSES; i++)
 +	{
 +		s->curblk[i] = InvalidBlockNumber;
@@ -1489,20 +1533,29 @@
 +	/*
 +	 * Truncate guard: the cached batch range may extend beyond the current
 +	 * end of the relation — plain VACUUM can truncate the unused tail pages
-+	 * of a batch (they are empty and FSM-recorded).  Validate both bounds
-+	 * against the current relation size: drop a stale target, clamp a stale
-+	 * batch end.  Walking a batch past EOF would read nonexistent blocks.
++	 * of a batch (they are empty and FSM-recorded).  Instead of an smgr
++	 * stat syscall per insert, coordination tracks a per-relation truncate
++	 * epoch bumped by smgrtruncate (Phase 8.1): re-stat only when the epoch
++	 * changed since the last validation.  With coordination off, fall back
++	 * to the stat on every guard pass (correctness first).  Walking a batch
++	 * past EOF would read nonexistent blocks.
 +	 */
 +	if (targetBlock != InvalidBlockNumber ||
 +		state->batchend[oclass] != InvalidBlockNumber)
 +	{
-+		BlockNumber nblocks = RelationGetNumberOfBlocks(relation);
++		uint64		tep = heapnd_coord_truncate_epoch(state->rel);
 +
-+		if (targetBlock != InvalidBlockNumber && targetBlock >= nblocks)
-+			targetBlock = InvalidBlockNumber;
-+		if (state->batchend[oclass] != InvalidBlockNumber &&
-+			state->batchend[oclass] >= nblocks)
-+			state->batchend[oclass] = nblocks > 0 ? nblocks - 1 : InvalidBlockNumber;
++		if (tep != state->truncate_epoch_seen || !heapnd_coord)
++		{
++			BlockNumber nblocks = RelationGetNumberOfBlocks(relation);
++
++			if (targetBlock != InvalidBlockNumber && targetBlock >= nblocks)
++				targetBlock = InvalidBlockNumber;
++			if (state->batchend[oclass] != InvalidBlockNumber &&
++				state->batchend[oclass] >= nblocks)
++				state->batchend[oclass] = nblocks > 0 ? nblocks - 1 : InvalidBlockNumber;
++			state->truncate_epoch_seen = tep;
++		}
 +	}
 +
 +	/* initial target of a fresh class: fall out to extension right away */
@@ -1745,8 +1798,20 @@
 +
 +	return buffer;
 +}
---- a/src/backend/access/heap/rewriteheap.c
-+++ b/src/backend/access/heap/rewriteheap.c
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/access/heap/Makefile b/src/backend/access/heap/Makefile
+--- a/src/backend/access/heap/Makefile	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/access/heap/Makefile	2026-12-07 16:58:22.778564342 +0800
+@@ -18,6 +18,7 @@
+ 	heapam_indexscan.o \
+ 	heapam_visibility.o \
+ 	heapam_xlog.o \
++	heapnd_coord.o \
+ 	heaptoast.o \
+ 	hio.o \
+ 	pruneheap.o \
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/access/heap/rewriteheap.c b/src/backend/access/heap/rewriteheap.c
+--- a/src/backend/access/heap/rewriteheap.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/access/heap/rewriteheap.c	2026-12-07 16:58:22.772163328 +0800
 @@ -107,6 +107,7 @@
  #include "access/heapam.h"
  #include "access/heapam_xlog.h"
@@ -1770,8 +1835,9 @@
  	len = MAXALIGN(heaptup->t_len); /* be conservative */
  
  	/*
---- a/src/backend/access/transam/xlog.c
-+++ b/src/backend/access/transam/xlog.c
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
+--- a/src/backend/access/transam/xlog.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/access/transam/xlog.c	2026-12-07 16:58:22.785175016 +0800
 @@ -87,6 +87,7 @@
  #include "storage/bufmgr.h"
  #include "storage/fd.h"
@@ -1792,39 +1858,29 @@
  
  	/*
  	 * Initialize an empty (all zeroes) segment.  NOTE: it is possible that
-@@ -3300,6 +3305,9 @@
- 		ereport(ERROR,
+@@ -3301,6 +3306,9 @@
  				(errcode_for_file_access(),
  				 errmsg("could not create file \"%s\": %m", tmppath)));
-+
+ 
 +	/* advisory write-lifetime hint (HeapND-FDP) on new WAL segment */
 +	pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, tmppath);
- 
++
  	/* Measure I/O timing when initializing segment */
  	io_start = pgstat_prepare_io_time(track_wal_io_timing);
-@@ -3687,6 +3695,9 @@
- 		ereport(PANIC,
+ 
+@@ -3688,6 +3696,9 @@
  				(errcode_for_file_access(),
  				 errmsg("could not open file \"%s\": %m", path)));
-+
+ 
 +	/* advisory write-lifetime hint (HeapND-FDP) on WAL segment */
 +	pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, path);
- 
++
  	return fd;
  }
---- a/src/backend/storage/file/Makefile
-+++ b/src/backend/storage/file/Makefile
-@@ -18,6 +18,7 @@
- 	fd.o \
- 	fileset.o \
- 	reinit.o \
--	sharedfileset.o
-+	sharedfileset.o \
-+	write_placement.o
  
- include $(top_srcdir)/src/backend/common.mk
---- a/src/backend/storage/file/fd.c
-+++ b/src/backend/storage/file/fd.c
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/storage/file/fd.c b/src/backend/storage/file/fd.c
+--- a/src/backend/storage/file/fd.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/storage/file/fd.c	2026-12-07 16:58:22.786154856 +0800
 @@ -97,6 +97,7 @@
  #include "storage/aio.h"
  #include "storage/fd.h"
@@ -1855,21 +1911,34 @@
   * Open a file with PathNameOpenFilePerm() and pass default file mode for the
   * fileMode parameter.
   */
-@@ -1831,6 +1847,11 @@
- 			elog(ERROR, "could not create temporary file \"%s\": %m",
+@@ -1832,6 +1848,11 @@
  				 tempfilepath);
  	}
-+
+ 
 +	/* advisory write-lifetime hint (HeapND-FDP): temp files are transient */
 +	if (file > 0)
 +		pg_apply_write_lifetime(FileGetOSFd(file), PG_WRITECAT_TEMP,
 +								tempfilepath);
- 
++
  	return file;
  }
---- /dev/null
-+++ b/src/backend/storage/file/write_placement.c
-@@ -0,0 +1,185 @@
+ 
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/storage/file/Makefile b/src/backend/storage/file/Makefile
+--- a/src/backend/storage/file/Makefile	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/storage/file/Makefile	2026-12-07 16:58:22.786611607 +0800
+@@ -18,6 +18,7 @@
+ 	fd.o \
+ 	fileset.o \
+ 	reinit.o \
+-	sharedfileset.o
++	sharedfileset.o \
++	write_placement.o
+ 
+ include $(top_srcdir)/src/backend/common.mk
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/storage/file/write_placement.c b/src/backend/storage/file/write_placement.c
+--- a/src/backend/storage/file/write_placement.c	1970-01-01 08:00:00.000000000 +0800
++++ b/src/backend/storage/file/write_placement.c	2026-12-07 16:58:22.804472732 +0800
+@@ -0,0 +1,257 @@
 +/*-------------------------------------------------------------------------
 + *
 + * write_placement.c
@@ -1885,6 +1954,10 @@
 + *   accepted.  Placement propagation is a separate qualification gate.
 + * - Failure is never propagated: hinting is advisory.  The first failure
 + *   per category per process is logged (trace), subsequent ones silent.
++ * - FDP-4 adds a backend-local per-relation override map: the relcache
++ *   registers a lifetime per relkind, and md.c's main-fork open/create
++ *   applies it in place of the fork default.  The map is linear and bounded
++ *   (PG_WRITE_REL_POLICY_MAX); full map replaces the oldest entry.
 + *
 + * src/backend/storage/file/write_placement.c
 + *
@@ -1922,6 +1995,9 @@
 +int			heapnd_fdp_temp_lifetime = PG_WRITE_LIFE_SHORT;
 +int			heapnd_fdp_main_lifetime = PG_WRITE_LIFE_LONG;
 +int			heapnd_fdp_meta_lifetime = PG_WRITE_LIFE_DEFAULT;
++int			heapnd_fdp_index_lifetime = PG_WRITE_LIFE_LONG;
++int			heapnd_fdp_toast_lifetime = PG_WRITE_LIFE_LONG;
++int			heapnd_fdp_catalog_lifetime = PG_WRITE_LIFE_MEDIUM;
 +bool		heapnd_fdp_trace = false;
 +
 +const struct config_enum_entry heapnd_fdp_lifetime_options[] = {
@@ -1934,7 +2010,10 @@
 +};
 +
 +/* first-failure flags per category (process-local; trace only) */
-+static bool heapnd_fdp_failed[PG_WRITECAT_OTHER + 1];
++static bool heapnd_fdp_failed[PG_WRITECAT_OTHER + 2];
++
++/* index for the per-relation override path in the failed-flags array */
++#define HEAPND_FDP_REL_INDEX	(PG_WRITECAT_OTHER + 1)
 +
 +static const char *
 +heapnd_fdp_category_name(PgWriteCategory cat)
@@ -1990,21 +2069,20 @@
 +	}
 +}
 +
-+void
-+pg_apply_write_lifetime(int fd, PgWriteCategory cat, const char *what)
++/*
++ * Shared hint-apply body: apply lifetime `life` to fd, with category label
++ * `label` and first-failure flag `failidx`.  Advisory only; never fails I/O.
++ */
++static void
++heapnd_fdp_do_hint(int fd, int life, int failidx, const char *label,
++				   const char *what)
 +{
-+	int			life;
 +#ifdef F_SET_RW_HINT
 +	uint64		hint;
-+#endif
 +
-+	if (!heapnd_fdp_enabled)
-+		return;
-+	life = heapnd_fdp_category_lifetime(cat);
-+	if (life == PG_WRITE_LIFE_DEFAULT)
++	if (!heapnd_fdp_enabled || life == PG_WRITE_LIFE_DEFAULT)
 +		return;
 +
-+#ifdef F_SET_RW_HINT
 +	switch (life)
 +	{
 +		case PG_WRITE_LIFE_SHORT:
@@ -2029,34 +2107,98 @@
 +		if (heapnd_fdp_trace)
 +			ereport(LOG,
 +					(errmsg("heapnd fdp: hint %s applied to %s file (%s)",
-+							heapnd_fdp_lifetime_name(life),
-+							heapnd_fdp_category_name(cat), what)));
++							heapnd_fdp_lifetime_name(life), label, what)));
 +		return;
 +	}
 +
-+	/* advisory: report once per category per process, never fail the I/O */
-+	if (!heapnd_fdp_failed[cat])
++	/* advisory: report once per label per process, never fail the I/O */
++	if (!heapnd_fdp_failed[failidx])
 +	{
 +		int			save_errno = errno;
 +
-+		heapnd_fdp_failed[cat] = true;
++		heapnd_fdp_failed[failidx] = true;
 +		ereport(LOG,
 +				(errmsg("heapnd fdp: write-lifetime hint not applied to %s file (%s): %m",
-+						heapnd_fdp_category_name(cat), what)));
++						label, what)));
 +		errno = save_errno;
 +	}
 +#else							/* !F_SET_RW_HINT */
-+	if (!heapnd_fdp_failed[cat])
++	if (!heapnd_fdp_failed[failidx])
 +	{
-+		heapnd_fdp_failed[cat] = true;
++		heapnd_fdp_failed[failidx] = true;
 +		ereport(LOG,
 +				(errmsg("heapnd fdp: write-lifetime hints unsupported by this build (%s file, %s)",
-+						heapnd_fdp_category_name(cat), what)));
++						label, what)));
 +	}
 +#endif
 +}
---- a/src/backend/storage/smgr/md.c
-+++ b/src/backend/storage/smgr/md.c
++
++void
++pg_apply_write_lifetime(int fd, PgWriteCategory cat, const char *what)
++{
++	heapnd_fdp_do_hint(fd, heapnd_fdp_category_lifetime(cat), (int) cat,
++					   heapnd_fdp_category_name(cat), what);
++}
++
++void
++pg_apply_write_lifetime_direct(int fd, int life, const char *what)
++{
++	heapnd_fdp_do_hint(fd, life, HEAPND_FDP_REL_INDEX, "rel", what);
++}
++
++/*
++ * FDP-4 backend-local per-relation override map.  Linear, bounded; full map
++ * replaces the oldest entry.  Policies derive from relkind, which is
++ * identical in every backend, so no cross-backend conflict.
++ */
++#define PG_WRITE_REL_POLICY_MAX	256
++
++typedef struct PgWriteRelPolicy
++{
++	RelFileLocator locator;
++	int			life;
++} PgWriteRelPolicy;
++
++static PgWriteRelPolicy pg_write_rel_policy[PG_WRITE_REL_POLICY_MAX];
++static int	pg_write_rel_policy_count = 0;
++
++void
++pg_set_relation_write_lifetime(RelFileLocator locator, int life)
++{
++	int			i;
++
++	if (!heapnd_fdp_enabled)
++		return;
++
++	for (i = 0; i < pg_write_rel_policy_count; i++)
++	{
++		if (RelFileLocatorEquals(pg_write_rel_policy[i].locator, locator))
++		{
++			pg_write_rel_policy[i].life = life;
++			return;
++		}
++	}
++	if (pg_write_rel_policy_count < PG_WRITE_REL_POLICY_MAX)
++		pg_write_rel_policy[pg_write_rel_policy_count++] =
++			(PgWriteRelPolicy) {locator, life};
++	else
++		pg_write_rel_policy[0] = (PgWriteRelPolicy) {locator, life};	/* replace oldest */
++}
++
++int
++pg_get_relation_write_lifetime(RelFileLocator locator)
++{
++	int			i;
++
++	for (i = 0; i < pg_write_rel_policy_count; i++)
++		if (RelFileLocatorEquals(pg_write_rel_policy[i].locator, locator))
++			return pg_write_rel_policy[i].life;
++
++	return PG_WRITE_LIFE_DEFAULT;
++}
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/storage/smgr/md.c b/src/backend/storage/smgr/md.c
+--- a/src/backend/storage/smgr/md.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/storage/smgr/md.c	2026-12-07 16:58:22.806016038 +0800
 @@ -36,6 +36,7 @@
  #include "storage/bufmgr.h"
  #include "storage/fd.h"
@@ -2065,37 +2207,146 @@
  #include "storage/relfilelocator.h"
  #include "storage/smgr.h"
  #include "storage/sync.h"
-@@ -268,6 +269,13 @@
- 	mdfd = &reln->md_seg_fds[forknum][0];
+@@ -269,6 +270,22 @@
  	mdfd->mdfd_vfd = fd;
  	mdfd->mdfd_segno = 0;
-+
+ 
 +	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
 +	if (FileGetOSFd(fd) >= 0)
-+		pg_apply_write_lifetime(FileGetOSFd(fd),
-+								forknum == MAIN_FORKNUM ?
-+								PG_WRITECAT_MAIN : PG_WRITECAT_META,
-+								path.str);
- 
++		{
++			int			rel_life = PG_WRITE_LIFE_DEFAULT;
++
++			if (forknum == MAIN_FORKNUM)
++				rel_life = pg_get_relation_write_lifetime(reln->smgr_rlocator.locator);
++			if (rel_life != PG_WRITE_LIFE_DEFAULT)
++				pg_apply_write_lifetime_direct(FileGetOSFd(fd), rel_life, path.str);
++			else
++				pg_apply_write_lifetime(FileGetOSFd(fd),
++										forknum == MAIN_FORKNUM ?
++										PG_WRITECAT_MAIN : PG_WRITECAT_META,
++										path.str);
++		}
++
  	if (!SmgrIsTemp(reln))
  		register_dirty_segment(reln, forknum, mdfd);
-@@ -701,6 +709,13 @@
- 	mdfd = &reln->md_seg_fds[forknum][0];
+ }
+@@ -702,6 +719,22 @@
  	mdfd->mdfd_vfd = fd;
  	mdfd->mdfd_segno = 0;
-+
+ 
 +	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
 +	if (FileGetOSFd(fd) >= 0)
-+		pg_apply_write_lifetime(FileGetOSFd(fd),
-+								forknum == MAIN_FORKNUM ?
-+								PG_WRITECAT_MAIN : PG_WRITECAT_META,
-+								path.str);
- 
++		{
++			int			rel_life = PG_WRITE_LIFE_DEFAULT;
++
++			if (forknum == MAIN_FORKNUM)
++				rel_life = pg_get_relation_write_lifetime(reln->smgr_rlocator.locator);
++			if (rel_life != PG_WRITE_LIFE_DEFAULT)
++				pg_apply_write_lifetime_direct(FileGetOSFd(fd), rel_life, path.str);
++			else
++				pg_apply_write_lifetime(FileGetOSFd(fd),
++										forknum == MAIN_FORKNUM ?
++										PG_WRITECAT_MAIN : PG_WRITECAT_META,
++										path.str);
++		}
++
  	Assert(_mdnblocks(reln, forknum, mdfd) <= ((BlockNumber) RELSEG_SIZE));
  
---- a/src/backend/utils/misc/guc_parameters.dat
-+++ b/src/backend/utils/misc/guc_parameters.dat
-@@ -1233,6 +1233,194 @@
+ 	return mdfd;
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/storage/smgr/smgr.c b/src/backend/storage/smgr/smgr.c
+--- a/src/backend/storage/smgr/smgr.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/storage/smgr/smgr.c	2026-12-07 16:58:22.802971205 +0800
+@@ -70,6 +70,7 @@
+ #include "storage/bufmgr.h"
+ #include "storage/ipc.h"
+ #include "storage/md.h"
++#include "access/heapnd_coord.h"	/* HeapND: truncate notify (research tree) */
+ #include "storage/smgr.h"
+ #include "utils/hsearch.h"
+ #include "utils/inval.h"
+@@ -922,6 +923,14 @@
+ 		reln->smgr_cached_nblocks[forknum[i]] =
+ 			nblocks[i] > old_nblocks[i] ? old_nblocks[i] : nblocks[i];
+ 	}
++
++	/*
++	 * HeapND (research tree): bump the relation's truncate epoch so the
++	 * heapnd insert guard can revalidate batch reservations lazily
++	 * instead of paying an smgr stat syscall per insert.  No-op when
++	 * coordination is off or the relation has no coordination entry.
++	 */
++	heapnd_coord_truncate_notify(reln->smgr_rlocator.locator);
+ }
+ 
+ /*
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/utils/cache/relcache.c b/src/backend/utils/cache/relcache.c
+--- a/src/backend/utils/cache/relcache.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/utils/cache/relcache.c	2026-12-07 16:58:22.805365143 +0800
+@@ -42,6 +42,7 @@
+ #include "catalog/binary_upgrade.h"
+ #include "catalog/catalog.h"
+ #include "catalog/heap.h"
++#include "storage/write_placement.h" /* HeapND FDP-4: per-relation lifetime (research tree) */
+ #include "catalog/indexing.h"
+ #include "catalog/namespace.h"
+ #include "catalog/partition.h"
+@@ -1332,6 +1333,26 @@
+ 	relation->rd_smgr = NULL;
+ 
+ 	/*
++	 * HeapND FDP-4 (research tree): register this relation's write-lifetime
++	 * override from its relkind, so md.c's main-fork open/create applies a
++	 * per-relation hint instead of the fork default.  relkind is identical
++	 * in every backend, so policies are consistent cluster-wide.
++	 */
++	if (heapnd_fdp_enabled)
++	{
++		int			lcat = PG_WRITE_LIFE_DEFAULT;
++
++		if (relation->rd_rel->relnamespace == PG_CATALOG_NAMESPACE)
++			lcat = heapnd_fdp_catalog_lifetime;
++		else if (relation->rd_rel->relkind == RELKIND_INDEX)
++			lcat = heapnd_fdp_index_lifetime;
++		else if (relation->rd_rel->relkind == RELKIND_TOASTVALUE)
++			lcat = heapnd_fdp_toast_lifetime;
++		if (lcat != PG_WRITE_LIFE_DEFAULT)
++			pg_set_relation_write_lifetime(relation->rd_locator, lcat);
++	}
++
++	/*
+ 	 * now we can free the memory allocated for pg_class_tuple
+ 	 */
+ 	heap_freetuple(pg_class_tuple);
+@@ -3797,6 +3818,25 @@
+ 	rel->rd_isvalid = true;
+ 
+ 	/*
++	 * HeapND FDP-4 (research tree): same per-relation write-lifetime
++	 * registration as in RelationBuildDesc, for the CREATE path.  relkind is
++	 * identical in every backend, so policies are consistent cluster-wide.
++	 */
++	if (heapnd_fdp_enabled)
++	{
++		int			lcat = PG_WRITE_LIFE_DEFAULT;
++
++		if (rel->rd_rel->relnamespace == PG_CATALOG_NAMESPACE)
++			lcat = heapnd_fdp_catalog_lifetime;
++		else if (rel->rd_rel->relkind == RELKIND_INDEX)
++			lcat = heapnd_fdp_index_lifetime;
++		else if (rel->rd_rel->relkind == RELKIND_TOASTVALUE)
++			lcat = heapnd_fdp_toast_lifetime;
++		if (lcat != PG_WRITE_LIFE_DEFAULT)
++			pg_set_relation_write_lifetime(rel->rd_locator, lcat);
++	}
++
++	/*
+ 	 * Caller expects us to pin the returned entry.
+ 	 */
+ 	RelationIncrementReferenceCount(rel);
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/utils/misc/guc_parameters.dat b/src/backend/utils/misc/guc_parameters.dat
+--- a/src/backend/utils/misc/guc_parameters.dat	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/utils/misc/guc_parameters.dat	2026-12-07 16:58:22.806592464 +0800
+@@ -1233,6 +1233,215 @@
    boot_val => 'NULL',
  },
  
@@ -2171,10 +2422,24 @@
 +  boot_val => 'false',
 +},
 +
++{ name => 'heapnd.fdp_catalog_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for catalog relation main-fork files (FDP-4 per-relation override).',
++  variable => 'heapnd_fdp_catalog_lifetime',
++  boot_val => 'PG_WRITE_LIFE_MEDIUM',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
 +{ name => 'heapnd.fdp_enabled', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
 +  short_desc => 'Enable advisory storage write-lifetime hints (HeapND-FDP prototype).',
 +  variable => 'heapnd_fdp_enabled',
 +  boot_val => 'false',
++},
++
++{ name => 'heapnd.fdp_index_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for index relation main-fork files (FDP-4 per-relation override).',
++  variable => 'heapnd_fdp_index_lifetime',
++  boot_val => 'PG_WRITE_LIFE_LONG',
++  options => 'heapnd_fdp_lifetime_options',
 +},
 +
 +{ name => 'heapnd.fdp_main_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
@@ -2195,6 +2460,13 @@
 +  short_desc => 'Write-lifetime class for executor temporary files.',
 +  variable => 'heapnd_fdp_temp_lifetime',
 +  boot_val => 'PG_WRITE_LIFE_SHORT',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.fdp_toast_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for TOAST relation main-fork files (FDP-4 per-relation override).',
++  variable => 'heapnd_fdp_toast_lifetime',
++  boot_val => 'PG_WRITE_LIFE_LONG',
 +  options => 'heapnd_fdp_lifetime_options',
 +},
 +
@@ -2290,13 +2562,14 @@
  { name => 'hosts_file', type => 'string', context => 'PGC_POSTMASTER', group => 'FILE_LOCATIONS',
    short_desc => 'Sets the server\'s "hosts" configuration file.',
    flags => 'GUC_SUPERUSER_ONLY',
-@@ -3673,3 +3861,4 @@
+@@ -3673,3 +3882,4 @@
  },
  
  ]
 +
---- a/src/backend/utils/misc/guc_tables.c
-+++ b/src/backend/utils/misc/guc_tables.c
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/backend/utils/misc/guc_tables.c b/src/backend/utils/misc/guc_tables.c
+--- a/src/backend/utils/misc/guc_tables.c	2026-11-17 04:02:58.000000000 +0800
++++ b/src/backend/utils/misc/guc_tables.c	2026-12-07 16:58:22.806288481 +0800
 @@ -32,6 +32,8 @@
  #include "access/commit_ts.h"
  #include "access/gin.h"
@@ -2306,7 +2579,7 @@
  #include "access/slru.h"
  #include "access/toast_compression.h"
  #include "access/twophase.h"
-@@ -107,6 +109,41 @@
+@@ -107,6 +109,44 @@
  #include "utils/rls.h"
  #include "utils/xml.h"
  
@@ -2342,15 +2615,19 @@
 +extern int heapnd_fdp_temp_lifetime;
 +extern int heapnd_fdp_main_lifetime;
 +extern int heapnd_fdp_meta_lifetime;
++extern int heapnd_fdp_index_lifetime;
++extern int heapnd_fdp_toast_lifetime;
++extern int heapnd_fdp_catalog_lifetime;
 +extern bool heapnd_fdp_trace;
 +extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
 +
  #ifdef TRACE_SYNCSCAN
  #include "access/syncscan.h"
  #endif
---- /dev/null
-+++ b/src/include/access/heapnd_coord.h
-@@ -0,0 +1,192 @@
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/include/access/heapnd_coord.h b/src/include/access/heapnd_coord.h
+--- a/src/include/access/heapnd_coord.h	1970-01-01 08:00:00.000000000 +0800
++++ b/src/include/access/heapnd_coord.h	2026-12-07 16:58:22.802103831 +0800
+@@ -0,0 +1,203 @@
 +/*-------------------------------------------------------------------------
 + *
 + * heapnd_coord.h
@@ -2465,6 +2742,7 @@
 +{
 +	RelFileLocator locator;		/* hash key = generation identity */
 +	uint64		epoch;			/* create/evict epoch (ABA guard) */
++	pg_atomic_uint64 truncate_epoch;	/* bumped by smgrtruncate's notify (Phase 8.1) */
 +	HeapndLane	lanes[HEAPND_NUM_CLASSES][HEAPND_COORD_MAX_LANES];
 +	HeapndRegion regions[HEAPND_REGIONS_PER_REL];	/* L1 telemetry */
 +} HeapndRelEntry;
@@ -2537,14 +2815,25 @@
 + */
 +extern void heapnd_heat_touch(RelFileLocator locator, BlockNumber block,
 +							  uint32 epoch_clock);
++
++/*
++ * Truncate-aware batch validation (Phase 8.1): smgrtruncate calls
++ * heapnd_coord_truncate_notify() to bump the relation's truncate epoch;
++ * the heapnd insert guard reads it and re-stats only when it changed.
++ * Both are cheap no-ops when coordination is off or the relation has no
++ * entry (then the insert path falls back to the legacy smgr stat).
++ */
++extern void heapnd_coord_truncate_notify(RelFileLocator locator);
++extern uint64 heapnd_coord_truncate_epoch(RelFileLocator locator);
 +/* dump every tracked region of every relation as structured LOG lines */
 +extern void heapnd_heat_dump_all(void);
 +/* heapnd.heat_dump assign hook: dump then reset to off */
 +extern void heapnd_heat_dump_assign(bool newval, void *extra);
 +
 +#endif							/* HEAPND_COORD_H */
---- /dev/null
-+++ b/src/include/access/heapnd_stamp.h
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/include/access/heapnd_stamp.h b/src/include/access/heapnd_stamp.h
+--- a/src/include/access/heapnd_stamp.h	1970-01-01 08:00:00.000000000 +0800
++++ b/src/include/access/heapnd_stamp.h	2026-12-07 16:58:22.794737449 +0800
 @@ -0,0 +1,82 @@
 +/*-------------------------------------------------------------------------
 + *
@@ -2628,8 +2917,9 @@
 +}
 +
 +#endif							/* HEAPND_STAMP_H */
---- a/src/include/access/hio.h
-+++ b/src/include/access/hio.h
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/include/access/hio.h b/src/include/access/hio.h
+--- a/src/include/access/hio.h	2026-11-17 04:02:58.000000000 +0800
++++ b/src/include/access/hio.h	2026-12-07 16:58:22.791045847 +0800
 @@ -58,5 +58,23 @@
  										BulkInsertStateData *bistate,
  										Buffer *vmbuffer, Buffer *vmbuffer_other,
@@ -2654,8 +2944,9 @@
 +extern int	heapnd_decay_window;
  
  #endif							/* HIO_H */
---- a/src/include/storage/fd.h
-+++ b/src/include/storage/fd.h
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/include/storage/fd.h b/src/include/storage/fd.h
+--- a/src/include/storage/fd.h	2026-11-17 04:02:58.000000000 +0800
++++ b/src/include/storage/fd.h	2026-12-07 16:58:22.787175039 +0800
 @@ -132,6 +132,7 @@
  /* Operations on virtual Files --- equivalent to Unix kernel file ops */
  extern File PathNameOpenFile(const char *fileName, int fileFlags);
@@ -2664,8 +2955,9 @@
  extern File OpenTemporaryFile(bool interXact);
  extern void FileClose(File file);
  extern int	FilePrefetch(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info);
---- a/src/include/storage/subsystemlist.h
-+++ b/src/include/storage/subsystemlist.h
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/include/storage/subsystemlist.h b/src/include/storage/subsystemlist.h
+--- a/src/include/storage/subsystemlist.h	2026-11-17 04:02:58.000000000 +0800
++++ b/src/include/storage/subsystemlist.h	2026-12-07 16:58:22.778968473 +0800
 @@ -87,3 +87,6 @@
  
  /* AIO subsystem. This delegates to the method-specific callbacks */
@@ -2673,9 +2965,10 @@
 +
 +/* HeapND research prototype coordination pool */
 +PG_SHMEM_SUBSYSTEM(HeapndShmemCallbacks)
---- /dev/null
-+++ b/src/include/storage/write_placement.h
-@@ -0,0 +1,62 @@
+diff -uNr '--exclude=*.o' '--exclude=guc_tables.inc.c' '--exclude=config.log' '--exclude=config.status' '--exclude=tmp_install' '--exclude=probes.h' '--exclude=wait_event*' '--exclude=pgstat_wait_event.c' '--exclude=ecpg_config.h' '--exclude=stamp-h' '--exclude=Makefile.global' '--exclude=Makefile.port' a/src/include/storage/write_placement.h b/src/include/storage/write_placement.h
+--- a/src/include/storage/write_placement.h	1970-01-01 08:00:00.000000000 +0800
++++ b/src/include/storage/write_placement.h	2026-12-07 16:58:22.804230446 +0800
+@@ -0,0 +1,78 @@
 +/*-------------------------------------------------------------------------
 + *
 + * write_placement.h
@@ -2704,6 +2997,7 @@
 +#define WRITE_PLACEMENT_H
 +
 +#include "utils/guc.h"
++#include "storage/relfilelocator.h"
 +
 +/* PostgreSQL file categories eligible for a lifetime-hint policy */
 +typedef enum PgWriteCategory
@@ -2730,20 +3024,26 @@
 +extern int	heapnd_fdp_temp_lifetime;
 +extern int	heapnd_fdp_main_lifetime;
 +extern int	heapnd_fdp_meta_lifetime;
++extern int	heapnd_fdp_index_lifetime;
++extern int	heapnd_fdp_toast_lifetime;
++extern int	heapnd_fdp_catalog_lifetime;
 +extern bool heapnd_fdp_trace;
 +extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
 +
 +/* apply the category's configured hint to an open descriptor (advisory) */
 +extern void pg_apply_write_lifetime(int fd, PgWriteCategory cat,
 +									const char *what);
++/* apply an explicit lifetime to an open descriptor (advisory, FDP-4) */
++extern void pg_apply_write_lifetime_direct(int fd, int life, const char *what);
++
++/*
++ * FDP-4 per-relation overrides (backend-local, bounded): the relcache
++ * learns each relation's relkind and registers a policy; md.c's main-fork
++ * open/create applies it instead of the fork default.  Policies derive from
++ * relkind, which is identical in every backend, so no two sessions can
++ * fight over the same inode's value.
++ */
++extern void pg_set_relation_write_lifetime(RelFileLocator locator, int life);
++extern int	pg_get_relation_write_lifetime(RelFileLocator locator);
 +
 +#endif							/* WRITE_PLACEMENT_H */
---- a/.gitignore
-+++ b/.gitignore
-@@ -43,3 +43,6 @@
- /Release/
- /tmp_install/
- /portlock/
-+
-+# Keep this file from the release archive in the vendored source tree.
-+!src/port/win32ver.rc
