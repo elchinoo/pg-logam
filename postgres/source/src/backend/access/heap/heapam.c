@@ -310,7 +310,8 @@ heapnd_stamp_compute_next(const HeapTupleHeaderData *oldhdr)
 			if (heapnd_adapt_window == 0)
 				heapnd_adapt_window = 1;
 			heapnd_adapt_updates = 0;
-			heapnd_adapt_start = clock;		}
+			heapnd_adapt_start = clock;
+		}
 		window = heapnd_adapt_window != 0 ?
 			heapnd_adapt_window : (uint32) heapnd_decay_window;
 		if (window == 0)
@@ -318,7 +319,8 @@ heapnd_stamp_compute_next(const HeapTupleHeaderData *oldhdr)
 		decay = (uint32) (clock - xmin) / window;
 	}
 	else
-		decay = (uint32) (clock - xmin) / (uint32) heapnd_decay_window;	if (decay >= sold)
+		decay = (uint32) (clock - xmin) / (uint32) heapnd_decay_window;
+	if (decay >= sold)
 		return 1;
 	return Min(sold - decay + 1, HEAPND_STAMP_MAX);
 }

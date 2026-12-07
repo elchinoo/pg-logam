@@ -272,10 +272,19 @@ mdcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
 
 	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
 	if (FileGetOSFd(fd) >= 0)
-		pg_apply_write_lifetime(FileGetOSFd(fd),
-								forknum == MAIN_FORKNUM ?
-								PG_WRITECAT_MAIN : PG_WRITECAT_META,
-								path.str);
+		{
+			int			rel_life = PG_WRITE_LIFE_DEFAULT;
+
+			if (forknum == MAIN_FORKNUM)
+				rel_life = pg_get_relation_write_lifetime(reln->smgr_rlocator.locator);
+			if (rel_life != PG_WRITE_LIFE_DEFAULT)
+				pg_apply_write_lifetime_direct(FileGetOSFd(fd), rel_life, path.str);
+			else
+				pg_apply_write_lifetime(FileGetOSFd(fd),
+										forknum == MAIN_FORKNUM ?
+										PG_WRITECAT_MAIN : PG_WRITECAT_META,
+										path.str);
+		}
 
 	if (!SmgrIsTemp(reln))
 		register_dirty_segment(reln, forknum, mdfd);
@@ -712,10 +721,19 @@ mdopenfork(SMgrRelation reln, ForkNumber forknum, int behavior)
 
 	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
 	if (FileGetOSFd(fd) >= 0)
-		pg_apply_write_lifetime(FileGetOSFd(fd),
-								forknum == MAIN_FORKNUM ?
-								PG_WRITECAT_MAIN : PG_WRITECAT_META,
-								path.str);
+		{
+			int			rel_life = PG_WRITE_LIFE_DEFAULT;
+
+			if (forknum == MAIN_FORKNUM)
+				rel_life = pg_get_relation_write_lifetime(reln->smgr_rlocator.locator);
+			if (rel_life != PG_WRITE_LIFE_DEFAULT)
+				pg_apply_write_lifetime_direct(FileGetOSFd(fd), rel_life, path.str);
+			else
+				pg_apply_write_lifetime(FileGetOSFd(fd),
+										forknum == MAIN_FORKNUM ?
+										PG_WRITECAT_MAIN : PG_WRITECAT_META,
+										path.str);
+		}
 
 	Assert(_mdnblocks(reln, forknum, mdfd) <= ((BlockNumber) RELSEG_SIZE));
 

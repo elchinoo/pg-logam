@@ -70,6 +70,7 @@
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
 #include "storage/md.h"
+#include "access/heapnd_coord.h"	/* HeapND: truncate notify (research tree) */
 #include "storage/smgr.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
@@ -922,6 +923,14 @@ smgrtruncate(SMgrRelation reln, ForkNumber *forknum, int nforks,
 		reln->smgr_cached_nblocks[forknum[i]] =
 			nblocks[i] > old_nblocks[i] ? old_nblocks[i] : nblocks[i];
 	}
+
+	/*
+	 * HeapND (research tree): bump the relation's truncate epoch so the
+	 * heapnd insert guard can revalidate batch reservations lazily
+	 * instead of paying an smgr stat syscall per insert.  No-op when
+	 * coordination is off or the relation has no coordination entry.
+	 */
+	heapnd_coord_truncate_notify(reln->smgr_rlocator.locator);
 }
 
 /*

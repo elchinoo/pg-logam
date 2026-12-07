@@ -42,6 +42,7 @@
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
+#include "storage/write_placement.h" /* HeapND FDP-4: per-relation lifetime (research tree) */
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
@@ -1330,6 +1331,26 @@ retry:
 
 	/* make sure relation is marked as having no open file yet */
 	relation->rd_smgr = NULL;
+
+	/*
+	 * HeapND FDP-4 (research tree): register this relation's write-lifetime
+	 * override from its relkind, so md.c's main-fork open/create applies a
+	 * per-relation hint instead of the fork default.  relkind is identical
+	 * in every backend, so policies are consistent cluster-wide.
+	 */
+	if (heapnd_fdp_enabled)
+	{
+		int			lcat = PG_WRITE_LIFE_DEFAULT;
+
+		if (relation->rd_rel->relnamespace == PG_CATALOG_NAMESPACE)
+			lcat = heapnd_fdp_catalog_lifetime;
+		else if (relation->rd_rel->relkind == RELKIND_INDEX)
+			lcat = heapnd_fdp_index_lifetime;
+		else if (relation->rd_rel->relkind == RELKIND_TOASTVALUE)
+			lcat = heapnd_fdp_toast_lifetime;
+		if (lcat != PG_WRITE_LIFE_DEFAULT)
+			pg_set_relation_write_lifetime(relation->rd_locator, lcat);
+	}
 
 	/*
 	 * now we can free the memory allocated for pg_class_tuple
@@ -3795,6 +3816,25 @@ RelationBuildLocalRelation(const char *relname,
 
 	/* It's fully valid */
 	rel->rd_isvalid = true;
+
+	/*
+	 * HeapND FDP-4 (research tree): same per-relation write-lifetime
+	 * registration as in RelationBuildDesc, for the CREATE path.  relkind is
+	 * identical in every backend, so policies are consistent cluster-wide.
+	 */
+	if (heapnd_fdp_enabled)
+	{
+		int			lcat = PG_WRITE_LIFE_DEFAULT;
+
+		if (rel->rd_rel->relnamespace == PG_CATALOG_NAMESPACE)
+			lcat = heapnd_fdp_catalog_lifetime;
+		else if (rel->rd_rel->relkind == RELKIND_INDEX)
+			lcat = heapnd_fdp_index_lifetime;
+		else if (rel->rd_rel->relkind == RELKIND_TOASTVALUE)
+			lcat = heapnd_fdp_toast_lifetime;
+		if (lcat != PG_WRITE_LIFE_DEFAULT)
+			pg_set_relation_write_lifetime(rel->rd_locator, lcat);
+	}
 
 	/*
 	 * Caller expects us to pin the returned entry.

@@ -132,6 +132,7 @@ heapnd_entry_lookup(RelFileLocator locator, bool create, bool *evicted)
 				entry->regions[l].epoch = 0;
 				entry->regions[l].flags = 0;
 			}
+			pg_atomic_write_u64(&entry->truncate_epoch, 0);
 		}
 		return entry;
 	}
@@ -777,4 +778,51 @@ heapnd_heat_dump_assign(bool newval, void *extra)
 		heapnd_heat_dump_all();
 		heapnd_heat_dump = false;
 	}
+}
+
+/*
+ * heapnd_coord_truncate_notify
+ *
+ * Called from smgrtruncate (research-tree hook, Phase 8.1): bump the
+ * relation's truncate epoch so heapnd's insert guard can detect that batch
+ * reservations may now end beyond EOF without paying an smgr stat syscall
+ * per insert.  No entry creation; a truncate of a never-coordinated
+ * relation needs no tracking.
+ */
+void
+heapnd_coord_truncate_notify(RelFileLocator locator)
+{
+	HeapndRelEntry *entry;
+
+	if (!heapnd_coord || !heapnd_hdr)
+		return;
+
+	LWLockAcquire(&heapnd_hdr->lock, LW_SHARED);
+	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
+	if (entry)
+		pg_atomic_add_fetch_u64(&entry->truncate_epoch, 1);
+	LWLockRelease(&heapnd_hdr->lock);
+}
+
+/*
+ * heapnd_coord_truncate_epoch
+ *
+ * Read the relation's truncate epoch (0 when the relation has no entry).
+ */
+uint64
+heapnd_coord_truncate_epoch(RelFileLocator locator)
+{
+	HeapndRelEntry *entry;
+	uint64		epoch = 0;
+
+	if (!heapnd_coord || !heapnd_hdr)
+		return 0;
+
+	LWLockAcquire(&heapnd_hdr->lock, LW_SHARED);
+	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
+	if (entry)
+		epoch = pg_atomic_read_u64(&entry->truncate_epoch);
+	LWLockRelease(&heapnd_hdr->lock);
+
+	return epoch;
 }

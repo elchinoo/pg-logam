@@ -1305,10 +1305,24 @@
   boot_val => 'false',
 },
 
+{ name => 'heapnd.fdp_catalog_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Write-lifetime class for catalog relation main-fork files (FDP-4 per-relation override).',
+  variable => 'heapnd_fdp_catalog_lifetime',
+  boot_val => 'PG_WRITE_LIFE_MEDIUM',
+  options => 'heapnd_fdp_lifetime_options',
+},
+
 { name => 'heapnd.fdp_enabled', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
   short_desc => 'Enable advisory storage write-lifetime hints (HeapND-FDP prototype).',
   variable => 'heapnd_fdp_enabled',
   boot_val => 'false',
+},
+
+{ name => 'heapnd.fdp_index_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Write-lifetime class for index relation main-fork files (FDP-4 per-relation override).',
+  variable => 'heapnd_fdp_index_lifetime',
+  boot_val => 'PG_WRITE_LIFE_LONG',
+  options => 'heapnd_fdp_lifetime_options',
 },
 
 { name => 'heapnd.fdp_main_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
@@ -1329,6 +1343,13 @@
   short_desc => 'Write-lifetime class for executor temporary files.',
   variable => 'heapnd_fdp_temp_lifetime',
   boot_val => 'PG_WRITE_LIFE_SHORT',
+  options => 'heapnd_fdp_lifetime_options',
+},
+
+{ name => 'heapnd.fdp_toast_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Write-lifetime class for TOAST relation main-fork files (FDP-4 per-relation override).',
+  variable => 'heapnd_fdp_toast_lifetime',
+  boot_val => 'PG_WRITE_LIFE_LONG',
   options => 'heapnd_fdp_lifetime_options',
 },
 

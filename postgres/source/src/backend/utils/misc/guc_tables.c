@@ -141,6 +141,9 @@ extern int heapnd_fdp_wal_lifetime;
 extern int heapnd_fdp_temp_lifetime;
 extern int heapnd_fdp_main_lifetime;
 extern int heapnd_fdp_meta_lifetime;
+extern int heapnd_fdp_index_lifetime;
+extern int heapnd_fdp_toast_lifetime;
+extern int heapnd_fdp_catalog_lifetime;
 extern bool heapnd_fdp_trace;
 extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
 

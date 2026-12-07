@@ -1,0 +1,372 @@
+--- pg19-heapnd-p12/src/include/storage/write_placement.h	2026-12-07 16:40:54.405427920 +0800
++++ pg19-heapnd-src/src/include/storage/write_placement.h	2026-12-07 16:23:39.296174692 +0800
+@@ -26,6 +26,7 @@
+ #define WRITE_PLACEMENT_H
+ 
+ #include "utils/guc.h"
++#include "storage/relfilelocator.h"
+ 
+ /* PostgreSQL file categories eligible for a lifetime-hint policy */
+ typedef enum PgWriteCategory
+@@ -52,11 +53,26 @@
+ extern int	heapnd_fdp_temp_lifetime;
+ extern int	heapnd_fdp_main_lifetime;
+ extern int	heapnd_fdp_meta_lifetime;
++extern int	heapnd_fdp_index_lifetime;
++extern int	heapnd_fdp_toast_lifetime;
++extern int	heapnd_fdp_catalog_lifetime;
+ extern bool heapnd_fdp_trace;
+ extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
+ 
+ /* apply the category's configured hint to an open descriptor (advisory) */
+ extern void pg_apply_write_lifetime(int fd, PgWriteCategory cat,
+ 									const char *what);
++/* apply an explicit lifetime to an open descriptor (advisory, FDP-4) */
++extern void pg_apply_write_lifetime_direct(int fd, int life, const char *what);
++
++/*
++ * FDP-4 per-relation overrides (backend-local, bounded): the relcache
++ * learns each relation's relkind and registers a policy; md.c's main-fork
++ * open/create applies it instead of the fork default.  Policies derive from
++ * relkind, which is identical in every backend, so no two sessions can
++ * fight over the same inode's value.
++ */
++extern void pg_set_relation_write_lifetime(RelFileLocator locator, int life);
++extern int	pg_get_relation_write_lifetime(RelFileLocator locator);
+ 
+ #endif							/* WRITE_PLACEMENT_H */
+--- pg19-heapnd-p12/src/backend/storage/file/write_placement.c	2026-12-07 16:48:08.945899732 +0800
++++ pg19-heapnd-src/src/backend/storage/file/write_placement.c	2026-12-07 16:24:42.489299247 +0800
+@@ -13,6 +13,10 @@
+  *   accepted.  Placement propagation is a separate qualification gate.
+  * - Failure is never propagated: hinting is advisory.  The first failure
+  *   per category per process is logged (trace), subsequent ones silent.
++ * - FDP-4 adds a backend-local per-relation override map: the relcache
++ *   registers a lifetime per relkind, and md.c's main-fork open/create
++ *   applies it in place of the fork default.  The map is linear and bounded
++ *   (PG_WRITE_REL_POLICY_MAX); full map replaces the oldest entry.
+  *
+  * src/backend/storage/file/write_placement.c
+  *
+@@ -50,6 +54,9 @@
+ int			heapnd_fdp_temp_lifetime = PG_WRITE_LIFE_SHORT;
+ int			heapnd_fdp_main_lifetime = PG_WRITE_LIFE_LONG;
+ int			heapnd_fdp_meta_lifetime = PG_WRITE_LIFE_DEFAULT;
++int			heapnd_fdp_index_lifetime = PG_WRITE_LIFE_LONG;
++int			heapnd_fdp_toast_lifetime = PG_WRITE_LIFE_LONG;
++int			heapnd_fdp_catalog_lifetime = PG_WRITE_LIFE_MEDIUM;
+ bool		heapnd_fdp_trace = false;
+ 
+ const struct config_enum_entry heapnd_fdp_lifetime_options[] = {
+@@ -62,7 +69,10 @@
+ };
+ 
+ /* first-failure flags per category (process-local; trace only) */
+-static bool heapnd_fdp_failed[PG_WRITECAT_OTHER + 1];
++static bool heapnd_fdp_failed[PG_WRITECAT_OTHER + 2];
++
++/* index for the per-relation override path in the failed-flags array */
++#define HEAPND_FDP_REL_INDEX	(PG_WRITECAT_OTHER + 1)
+ 
+ static const char *
+ heapnd_fdp_category_name(PgWriteCategory cat)
+@@ -118,21 +128,20 @@
+ 	}
+ }
+ 
+-void
+-pg_apply_write_lifetime(int fd, PgWriteCategory cat, const char *what)
++/*
++ * Shared hint-apply body: apply lifetime `life` to fd, with category label
++ * `label` and first-failure flag `failidx`.  Advisory only; never fails I/O.
++ */
++static void
++heapnd_fdp_do_hint(int fd, int life, int failidx, const char *label,
++				   const char *what)
+ {
+-	int			life;
+ #ifdef F_SET_RW_HINT
+ 	uint64		hint;
+-#endif
+ 
+-	if (!heapnd_fdp_enabled)
+-		return;
+-	life = heapnd_fdp_category_lifetime(cat);
+-	if (life == PG_WRITE_LIFE_DEFAULT)
++	if (!heapnd_fdp_enabled || life == PG_WRITE_LIFE_DEFAULT)
+ 		return;
+ 
+-#ifdef F_SET_RW_HINT
+ 	switch (life)
+ 	{
+ 		case PG_WRITE_LIFE_SHORT:
+@@ -157,29 +166,92 @@
+ 		if (heapnd_fdp_trace)
+ 			ereport(LOG,
+ 					(errmsg("heapnd fdp: hint %s applied to %s file (%s)",
+-							heapnd_fdp_lifetime_name(life),
+-							heapnd_fdp_category_name(cat), what)));
++							heapnd_fdp_lifetime_name(life), label, what)));
+ 		return;
+ 	}
+ 
+-	/* advisory: report once per category per process, never fail the I/O */
+-	if (!heapnd_fdp_failed[cat])
++	/* advisory: report once per label per process, never fail the I/O */
++	if (!heapnd_fdp_failed[failidx])
+ 	{
+ 		int			save_errno = errno;
+ 
+-		heapnd_fdp_failed[cat] = true;
++		heapnd_fdp_failed[failidx] = true;
+ 		ereport(LOG,
+ 				(errmsg("heapnd fdp: write-lifetime hint not applied to %s file (%s): %m",
+-						heapnd_fdp_category_name(cat), what)));
++						label, what)));
+ 		errno = save_errno;
+ 	}
+ #else							/* !F_SET_RW_HINT */
+-	if (!heapnd_fdp_failed[cat])
++	if (!heapnd_fdp_failed[failidx])
+ 	{
+-		heapnd_fdp_failed[cat] = true;
++		heapnd_fdp_failed[failidx] = true;
+ 		ereport(LOG,
+ 				(errmsg("heapnd fdp: write-lifetime hints unsupported by this build (%s file, %s)",
+-						heapnd_fdp_category_name(cat), what)));
++						label, what)));
+ 	}
+ #endif
+ }
++
++void
++pg_apply_write_lifetime(int fd, PgWriteCategory cat, const char *what)
++{
++	heapnd_fdp_do_hint(fd, heapnd_fdp_category_lifetime(cat), (int) cat,
++					   heapnd_fdp_category_name(cat), what);
++}
++
++void
++pg_apply_write_lifetime_direct(int fd, int life, const char *what)
++{
++	heapnd_fdp_do_hint(fd, life, HEAPND_FDP_REL_INDEX, "rel", what);
++}
++
++/*
++ * FDP-4 backend-local per-relation override map.  Linear, bounded; full map
++ * replaces the oldest entry.  Policies derive from relkind, which is
++ * identical in every backend, so no cross-backend conflict.
++ */
++#define PG_WRITE_REL_POLICY_MAX	256
++
++typedef struct PgWriteRelPolicy
++{
++	RelFileLocator locator;
++	int			life;
++} PgWriteRelPolicy;
++
++static PgWriteRelPolicy pg_write_rel_policy[PG_WRITE_REL_POLICY_MAX];
++static int	pg_write_rel_policy_count = 0;
++
++void
++pg_set_relation_write_lifetime(RelFileLocator locator, int life)
++{
++	int			i;
++
++	if (!heapnd_fdp_enabled)
++		return;
++
++	for (i = 0; i < pg_write_rel_policy_count; i++)
++	{
++		if (RelFileLocatorEquals(pg_write_rel_policy[i].locator, locator))
++		{
++			pg_write_rel_policy[i].life = life;
++			return;
++		}
++	}
++	if (pg_write_rel_policy_count < PG_WRITE_REL_POLICY_MAX)
++		pg_write_rel_policy[pg_write_rel_policy_count++] =
++			(PgWriteRelPolicy) {locator, life};
++	else
++		pg_write_rel_policy[0] = (PgWriteRelPolicy) {locator, life};	/* replace oldest */
++}
++
++int
++pg_get_relation_write_lifetime(RelFileLocator locator)
++{
++	int			i;
++
++	for (i = 0; i < pg_write_rel_policy_count; i++)
++		if (RelFileLocatorEquals(pg_write_rel_policy[i].locator, locator))
++			return pg_write_rel_policy[i].life;
++
++	return PG_WRITE_LIFE_DEFAULT;
++}
+--- pg19-heapnd-p12/src/backend/utils/cache/relcache.c	2026-12-07 16:40:54.406830711 +0800
++++ pg19-heapnd-src/src/backend/utils/cache/relcache.c	2026-12-07 16:39:26.260710830 +0800
+@@ -42,6 +42,7 @@
+ #include "catalog/binary_upgrade.h"
+ #include "catalog/catalog.h"
+ #include "catalog/heap.h"
++#include "storage/write_placement.h" /* HeapND FDP-4: per-relation lifetime (research tree) */
+ #include "catalog/indexing.h"
+ #include "catalog/namespace.h"
+ #include "catalog/partition.h"
+@@ -1332,6 +1333,26 @@
+ 	relation->rd_smgr = NULL;
+ 
+ 	/*
++	 * HeapND FDP-4 (research tree): register this relation's write-lifetime
++	 * override from its relkind, so md.c's main-fork open/create applies a
++	 * per-relation hint instead of the fork default.  relkind is identical
++	 * in every backend, so policies are consistent cluster-wide.
++	 */
++	if (heapnd_fdp_enabled)
++	{
++		int			lcat = PG_WRITE_LIFE_DEFAULT;
++
++		if (relation->rd_rel->relnamespace == PG_CATALOG_NAMESPACE)
++			lcat = heapnd_fdp_catalog_lifetime;
++		else if (relation->rd_rel->relkind == RELKIND_INDEX)
++			lcat = heapnd_fdp_index_lifetime;
++		else if (relation->rd_rel->relkind == RELKIND_TOASTVALUE)
++			lcat = heapnd_fdp_toast_lifetime;
++		if (lcat != PG_WRITE_LIFE_DEFAULT)
++			pg_set_relation_write_lifetime(relation->rd_locator, lcat);
++	}
++
++	/*
+ 	 * now we can free the memory allocated for pg_class_tuple
+ 	 */
+ 	heap_freetuple(pg_class_tuple);
+@@ -3797,6 +3818,25 @@
+ 	rel->rd_isvalid = true;
+ 
+ 	/*
++	 * HeapND FDP-4 (research tree): same per-relation write-lifetime
++	 * registration as in RelationBuildDesc, for the CREATE path.  relkind is
++	 * identical in every backend, so policies are consistent cluster-wide.
++	 */
++	if (heapnd_fdp_enabled)
++	{
++		int			lcat = PG_WRITE_LIFE_DEFAULT;
++
++		if (rel->rd_rel->relnamespace == PG_CATALOG_NAMESPACE)
++			lcat = heapnd_fdp_catalog_lifetime;
++		else if (rel->rd_rel->relkind == RELKIND_INDEX)
++			lcat = heapnd_fdp_index_lifetime;
++		else if (rel->rd_rel->relkind == RELKIND_TOASTVALUE)
++			lcat = heapnd_fdp_toast_lifetime;
++		if (lcat != PG_WRITE_LIFE_DEFAULT)
++			pg_set_relation_write_lifetime(rel->rd_locator, lcat);
++	}
++
++	/*
+ 	 * Caller expects us to pin the returned entry.
+ 	 */
+ 	RelationIncrementReferenceCount(rel);
+--- pg19-heapnd-p12/src/backend/storage/smgr/md.c	2026-12-07 16:40:54.407539224 +0800
++++ pg19-heapnd-src/src/backend/storage/smgr/md.c	2026-12-07 16:27:38.945300957 +0800
+@@ -272,10 +272,19 @@
+ 
+ 	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
+ 	if (FileGetOSFd(fd) >= 0)
+-		pg_apply_write_lifetime(FileGetOSFd(fd),
+-								forknum == MAIN_FORKNUM ?
+-								PG_WRITECAT_MAIN : PG_WRITECAT_META,
+-								path.str);
++		{
++			int			rel_life = PG_WRITE_LIFE_DEFAULT;
++
++			if (forknum == MAIN_FORKNUM)
++				rel_life = pg_get_relation_write_lifetime(reln->smgr_rlocator.locator);
++			if (rel_life != PG_WRITE_LIFE_DEFAULT)
++				pg_apply_write_lifetime_direct(FileGetOSFd(fd), rel_life, path.str);
++			else
++				pg_apply_write_lifetime(FileGetOSFd(fd),
++										forknum == MAIN_FORKNUM ?
++										PG_WRITECAT_MAIN : PG_WRITECAT_META,
++										path.str);
++		}
+ 
+ 	if (!SmgrIsTemp(reln))
+ 		register_dirty_segment(reln, forknum, mdfd);
+@@ -712,10 +721,19 @@
+ 
+ 	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
+ 	if (FileGetOSFd(fd) >= 0)
+-		pg_apply_write_lifetime(FileGetOSFd(fd),
+-								forknum == MAIN_FORKNUM ?
+-								PG_WRITECAT_MAIN : PG_WRITECAT_META,
+-								path.str);
++		{
++			int			rel_life = PG_WRITE_LIFE_DEFAULT;
++
++			if (forknum == MAIN_FORKNUM)
++				rel_life = pg_get_relation_write_lifetime(reln->smgr_rlocator.locator);
++			if (rel_life != PG_WRITE_LIFE_DEFAULT)
++				pg_apply_write_lifetime_direct(FileGetOSFd(fd), rel_life, path.str);
++			else
++				pg_apply_write_lifetime(FileGetOSFd(fd),
++										forknum == MAIN_FORKNUM ?
++										PG_WRITECAT_MAIN : PG_WRITECAT_META,
++										path.str);
++		}
+ 
+ 	Assert(_mdnblocks(reln, forknum, mdfd) <= ((BlockNumber) RELSEG_SIZE));
+ 
+--- pg19-heapnd-p12/src/backend/utils/misc/guc_tables.c	2026-12-07 16:40:54.407972727 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_tables.c	2026-12-07 16:28:00.574898155 +0800
+@@ -141,6 +141,9 @@
+ extern int heapnd_fdp_temp_lifetime;
+ extern int heapnd_fdp_main_lifetime;
+ extern int heapnd_fdp_meta_lifetime;
++extern int heapnd_fdp_index_lifetime;
++extern int heapnd_fdp_toast_lifetime;
++extern int heapnd_fdp_catalog_lifetime;
+ extern bool heapnd_fdp_trace;
+ extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
+ 
+--- pg19-heapnd-p12/src/backend/utils/misc/guc_parameters.dat	2026-12-07 16:40:54.408750602 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_parameters.dat	2026-12-07 16:34:43.951712159 +0800
+@@ -1305,12 +1305,26 @@
+   boot_val => 'false',
+ },
+ 
++{ name => 'heapnd.fdp_catalog_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for catalog relation main-fork files (FDP-4 per-relation override).',
++  variable => 'heapnd_fdp_catalog_lifetime',
++  boot_val => 'PG_WRITE_LIFE_MEDIUM',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
+ { name => 'heapnd.fdp_enabled', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Enable advisory storage write-lifetime hints (HeapND-FDP prototype).',
+   variable => 'heapnd_fdp_enabled',
+   boot_val => 'false',
+ },
+ 
++{ name => 'heapnd.fdp_index_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for index relation main-fork files (FDP-4 per-relation override).',
++  variable => 'heapnd_fdp_index_lifetime',
++  boot_val => 'PG_WRITE_LIFE_LONG',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
+ { name => 'heapnd.fdp_main_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Write-lifetime class for relation main-fork files.',
+   variable => 'heapnd_fdp_main_lifetime',
+@@ -1332,6 +1346,13 @@
+   options => 'heapnd_fdp_lifetime_options',
+ },
+ 
++{ name => 'heapnd.fdp_toast_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for TOAST relation main-fork files (FDP-4 per-relation override).',
++  variable => 'heapnd_fdp_toast_lifetime',
++  boot_val => 'PG_WRITE_LIFE_LONG',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
+ { name => 'heapnd.fdp_trace', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Emit write-lifetime hint application lines to the server log.',
+   variable => 'heapnd_fdp_trace',

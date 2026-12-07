@@ -112,6 +112,7 @@ typedef struct HeapndRelEntry
 {
 	RelFileLocator locator;		/* hash key = generation identity */
 	uint64		epoch;			/* create/evict epoch (ABA guard) */
+	pg_atomic_uint64 truncate_epoch;	/* bumped by smgrtruncate's notify (Phase 8.1) */
 	HeapndLane	lanes[HEAPND_NUM_CLASSES][HEAPND_COORD_MAX_LANES];
 	HeapndRegion regions[HEAPND_REGIONS_PER_REL];	/* L1 telemetry */
 } HeapndRelEntry;
@@ -184,6 +185,16 @@ extern bool heapnd_coord_validate(RelFileLocator locator, int oclass,
  */
 extern void heapnd_heat_touch(RelFileLocator locator, BlockNumber block,
 							  uint32 epoch_clock);
+
+/*
+ * Truncate-aware batch validation (Phase 8.1): smgrtruncate calls
+ * heapnd_coord_truncate_notify() to bump the relation's truncate epoch;
+ * the heapnd insert guard reads it and re-stats only when it changed.
+ * Both are cheap no-ops when coordination is off or the relation has no
+ * entry (then the insert path falls back to the legacy smgr stat).
+ */
+extern void heapnd_coord_truncate_notify(RelFileLocator locator);
+extern uint64 heapnd_coord_truncate_epoch(RelFileLocator locator);
 /* dump every tracked region of every relation as structured LOG lines */
 extern void heapnd_heat_dump_all(void);
 /* heapnd.heat_dump assign hook: dump then reset to off */

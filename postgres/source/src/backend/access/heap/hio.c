@@ -962,6 +962,7 @@ typedef struct HeapndRelState
 	uint64		rsvid[HEAPND_NUM_CLASSES];	/* my reservation serial per class, 0 = none */
 	BlockNumber curblk[HEAPND_NUM_CLASSES];		/* current target page per class */
 	BlockNumber batchend[HEAPND_NUM_CLASSES];	/* last page of the current batch */
+	uint64		truncate_epoch_seen;	/* truncate epoch at last guard validation */
 } HeapndRelState;
 
 #define HEAPND_NUM_RELS 8
@@ -997,6 +998,7 @@ heapnd_get_state(Relation relation)
 	}
 	s->rel = relation->rd_locator;
 	s->used = true;
+	s->truncate_epoch_seen = 0;
 	for (i = 0; i < HEAPND_NUM_CLASSES; i++)
 	{
 		s->curblk[i] = InvalidBlockNumber;
@@ -1094,20 +1096,29 @@ RelationGetBufferForTupleClass(Relation relation, Size len,
 	/*
 	 * Truncate guard: the cached batch range may extend beyond the current
 	 * end of the relation — plain VACUUM can truncate the unused tail pages
-	 * of a batch (they are empty and FSM-recorded).  Validate both bounds
-	 * against the current relation size: drop a stale target, clamp a stale
-	 * batch end.  Walking a batch past EOF would read nonexistent blocks.
+	 * of a batch (they are empty and FSM-recorded).  Instead of an smgr
+	 * stat syscall per insert, coordination tracks a per-relation truncate
+	 * epoch bumped by smgrtruncate (Phase 8.1): re-stat only when the epoch
+	 * changed since the last validation.  With coordination off, fall back
+	 * to the stat on every guard pass (correctness first).  Walking a batch
+	 * past EOF would read nonexistent blocks.
 	 */
 	if (targetBlock != InvalidBlockNumber ||
 		state->batchend[oclass] != InvalidBlockNumber)
 	{
-		BlockNumber nblocks = RelationGetNumberOfBlocks(relation);
+		uint64		tep = heapnd_coord_truncate_epoch(state->rel);
 
-		if (targetBlock != InvalidBlockNumber && targetBlock >= nblocks)
-			targetBlock = InvalidBlockNumber;
-		if (state->batchend[oclass] != InvalidBlockNumber &&
-			state->batchend[oclass] >= nblocks)
-			state->batchend[oclass] = nblocks > 0 ? nblocks - 1 : InvalidBlockNumber;
+		if (tep != state->truncate_epoch_seen || !heapnd_coord)
+		{
+			BlockNumber nblocks = RelationGetNumberOfBlocks(relation);
+
+			if (targetBlock != InvalidBlockNumber && targetBlock >= nblocks)
+				targetBlock = InvalidBlockNumber;
+			if (state->batchend[oclass] != InvalidBlockNumber &&
+				state->batchend[oclass] >= nblocks)
+				state->batchend[oclass] = nblocks > 0 ? nblocks - 1 : InvalidBlockNumber;
+			state->truncate_epoch_seen = tep;
+		}
 	}
 
 	/* initial target of a fresh class: fall out to extension right away */

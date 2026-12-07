@@ -60,7 +60,7 @@
 +	LWLockAcquire(&heapnd_hdr->lock, LW_SHARED);
 +	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
 +	if (entry)
-+		pg_atomic_add_u64(&entry->truncate_epoch, 1);
++		pg_atomic_add_fetch_u64(&entry->truncate_epoch, 1);
 +	LWLockRelease(&heapnd_hdr->lock);
 +}
 +
