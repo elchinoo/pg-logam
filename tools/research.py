@@ -17,7 +17,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 CORE_CHECKS = tuple(
     ("sh", f"test/core/{name}-test.sh")
-    for name in ("stamp", "coord", "bulk", "dir", "fdp", "isolation", "crash")
+    for name in ("stamp", "coord", "bulk", "dir", "fdp", "isolation", "crash", "truncate-guard")
 ) + (("sh", "test/core/bounds-report.sh"),)
 LEGACY = ("baseline", "bulk", "churn", "churn_diag", "counter", "hintbits", "hotrow",
           "insert_scale", "io", "ttl")

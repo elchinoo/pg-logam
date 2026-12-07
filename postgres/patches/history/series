@@ -9,3 +9,4 @@ heapnd-ttl.patch
 heapnd-adapt.patch
 heapnd-heat.patch
 heapnd-import-tail.patch
+heapnd-harden.patch
