@@ -1,0 +1,27 @@
+{
+  "source": "supplied committed trace",
+  "trace_sha256": "5445d1c0b8aab6115102bf501d1ea215fb6e274d49fa567559e6b17348334d53",
+  "seed": null,
+  "updates": 20000,
+  "window": 500,
+  "key_budget": 200,
+  "first_test_window": 24,
+  "partial_tail_excluded": 0,
+  "averages_by_policy": {
+    "decayed_count": {
+      "precision": 0.2196875,
+      "recall": 0.09947293621822824,
+      "covered_updates": 0.1005
+    },
+    "last_window": {
+      "precision": 0.2203125,
+      "recall": 0.09969562477224439,
+      "covered_updates": 0.099375
+    },
+    "learned_recurrence": {
+      "precision": 0.225625,
+      "recall": 0.10206238644700043,
+      "covered_updates": 0.10225
+    }
+  }
+}

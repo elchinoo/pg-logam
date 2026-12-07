@@ -1,0 +1,152 @@
+# --- T7a: GUC defaults and accepted values
+PASS default stamp_mode off
+PASS default decay_mode xid
+PASS default decay_window 100000
+PASS default stamp_hot_threshold 2
+# --- T1: stamp-zero matrix (mode=observation)
+PASS t_hot row stamped after 3 updates
+PASS INSERT: stamps zero
+PASS INSERT SELECT from stamped table: zero
+PASS CTAS: zero
+PASS COPY: zero
+PASS COPY FREEZE: zero
+PASS composite insert: zero
+PASS TOAST insert: zero
+PASS TOAST actually out-of-line
+PASS TOAST-path update: stamp survives post-TOAST tuple
+PASS speculative insert: zero
+PASS partition row movement: new lineage zero
+# --- T2: propagation, HOT and non-HOT, saturation
+PASS first update: stamp 1
+PASS second update: stamp 2
+PASS third update: stamp 3
+PASS fourth update: saturates at 3
+PASS updates stayed on one page (HOT)
+PASS non-HOT update propagates stamp
+PASS single update never exceeds stamp 1
+# --- T3: decay (xid mode, small window)
+PASS decay window 20, age 51: 3 -> 2
+PASS decay window 20, age 101: 2 -> 1
+PASS decay_mode none: saturates, never decays
+# --- T4: freeze restarts at stamp 1
+PASS frozen tuple update: stamp 1
+# --- T5: rewrite resets stamps
+PASS VACUUM FULL resets stamps
+PASS CLUSTER resets stamps
+# --- T6: physical WAL replay reproduces stamps
+PASS standby caught up
+PASS standby stamp histogram matches primary
+PASS standby histogram is non-trivial (0/1/2 present)
+# --- T7b: kill-switch transitions
+PASS mode off: updates leave stamp 0
+PASS off -> observation: writes resume at 1
+PASS observation -> off: new version stamped 0
+PASS full mode: stamps written (2)
+PASS full mode: tuple still readable
+# --- done: 37 passed, 0 failed
+# T1 single-backend lifecycle
+PASS T1 claim/publish traces present (9 claims, 9 publishes)
+PASS T1 drop on batch exhaustion (1 drops)
+# T2 concurrent lanes (6 backends, 4 lanes)
+PASS T2 lanes used <= 4 (4 distinct lane indexes)
+PASS T2 all published ranges pairwise disjoint
+PASS T2 lane_miss observable under overflow (2 misses)
+PASS T2 data integrity under concurrency (count=200000)
+# T3 exit cleanup releases owner lane
+PASS T3 exit cleanup fired on backend exit
+# T4 ERROR survival (lane survives statement error)
+PASS T4 same reservation reused after ERROR (claims=1)
+# T5 budget exhaustion (max_reserved_pages=64)
+PASS T5 budget_miss observable (1), fallback works (count=1200)
+# T6 entry exhaustion (coord_max_relations=8)
+PASS T6 rel_miss observable (8), fallback works (count=20)
+# T7 TRUNCATE + reextend
+PASS T7 fresh locator generation after TRUNCATE (7 generations), no past-EOF reads (count=50)
+# T8 kill switch (heapnd.coord=off)
+PASS T8 coord off: no reservations (claims=0), steering intact (hot blocks=5)
+# --- done: 12 passed, 0 failed
+# T1 interleaved COPY: zero mixed blocks
+PASS T1 zero mixed blocks, all rows present (mixed=0 hot=6)
+# T2 reserve packing (hot FF65 vs cold FF100)
+PASS T2 reserve preserved (hot/cold rows-per-page ratio=0.607)
+# T3 COPY FREEZE
+PASS T3 COPY FREEZE ok (rows=5000, all tuples frozen, mixed=0)
+# T4 kill switch: steering off packs stock
+PASS T4 steering off: stock packing mixes classes (mixed=1)
+# T5 extension cap (claims never exceed batch_pages=32)
+PASS T5 all claims capped at batch_pages (16 claims)
+# T6 stamp full mode bulk: all cold, stamps zero
+PASS T6 full-mode bulk all cold (c0=1 c1=0), stamps zero (0)
+# --- done: 6 passed, 0 failed
+# T1 rediscovery: abandoned batch activated by later backend
+PASS T1 abandoned candidate activated (activate=1), rows=150 packed in-range (maxblk=7)
+# T2 coalescing: adjacent abandoned ranges merge
+PASS T2 adjacent ranges coalesced to one logical range (range [0,64))
+# T3 TRUNCATE + reextend: old candidates unreachable, no past-EOF reads
+PASS T3 fresh generation after TRUNCATE (rows=50, firstblk=0), no lost candidates
+# T4 kill switch: coord=off -> no activation, steering intact
+PASS T4 no candidate activation (activate=0), steering intact (hot blocks=5)
+# T5 class purity: candidates never cross classes
+PASS T5 zero mixed blocks (hot candidates never used by cold rows)
+# T6 pool full of candidates -> rel_miss fallback
+PASS T6 rel_miss with candidate history (8), fallback works (count=20)
+# --- done: 6 passed, 0 failed
+# T1 default off: no hint activity
+PASS T1 no hints when disabled (applies=0, rows=50000)
+# T2 enabled: category lifetimes applied, zero failures
+PASS T2 main=long (89), wal=short (5), temp=short (2), no failures
+# T3 policy change flips main to medium
+PASS T3 main=medium (76), no long hints
+# T4 kill switch at runtime
+PASS T4 backend kill switch effective (before=45, post-disable hints for t4b=0), data ok (100000)
+# T5 durability unchanged (clean restart)
+PASS T5 clean restart: data consistent (rows=50000 payload=t)
+# --- done: 5 passed, 0 failed
+# T1 alternating hot/cold extensions
+PASS T1 alternating extensions: zero mixed blocks (hot and cold ranges never coalesced/cross-contaminated)
+# T2 slot-reuse ABA: reservation serials strictly increasing
+PASS T2 all 10 reservation serials unique (ABA-free)
+# T3 eviction during lookup (pool of free-lane entries)
+PASS T3 eviction/exhaustion safe (count=10, trace events=29)
+# T4 decay window change reinterpretation
+PASS T4 reinterpretation: same stamp history yields 2 (window 100) vs 1 (window 50)
+# T5 old tuple updated again after heavy unrelated XID activity
+PASS T5 old xmin vs horizon: stamp decayed to 1 (no persistent promotion)
+# T6 hysteresis cooling + increment
+PASS T6 hysteresis: 3 -> 1 (cooled by 3 windows) -> 3 (re-climbed in 2 updates)
+# --- done: 6 passed, 0 failed
+# Gate B bounds (config: rels=256 lanes=4 batch=32 maxrp=8192 blksz=8192)
+#   coord metadata pool     : 265728 bytes (0 MiB)
+#   reservation budget      : 64 MiB (heapnd.max_reserved_pages)
+#   per-relation reservation: 2 MiB nominal (2 classes x lanes x batch)
+#   allocation attempts     : 8 (HEAPND_COORD_MAX_ATTEMPTS)
+PASS reservation budget 64 MiB <= 64 MiB plan bound
+PASS coord metadata 0 MiB <= 64 MiB plan bound
+PASS lanes per class 4 <= 4 plan bound
+PASS batch pages 32 <= 64 plan bound
+# --- done: 4 passed, 0 failed
+# 0B staged runner: workloads=[wl-hotspot-1] treatments=[heap:100] reps=1
+# rows=6000 steady_ops=1000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.ZGXF5R
+# summary (median of 1 reps; per-op values = totals / ops)
+workload           treatment  logical_KB     WAL_B/op    writes/op    sect_B/op   WALdrain_B  sectdrain_B   avgrow_B hot_ratio newpage/op
+wl-hotspot-1       heap:100          195          403            0          442        10760       659456        292     0.40       0.60
+# done
+# stock wl-insert fp=8ab59fc908f9cb3a3d4bcb3c14d49029|1000 vh=t
+# stock wl-upd-uni fp=c9b9bb6c8a4a5187b018fcbd59de8ef5|5000 vh=t
+# stock wl-hotspot-1 fp=6361ae564bd9a78352092083ebb627bb|5000 vh=t
+# stock wl-bulk fp=288f5d349776f79065b1ec98df7bb0de|5000 vh=t
+# stock wl-queue fp=c3d75596ec084cf1b8121ae415bcf252|1000 vh=t
+# heapnd wl-insert fp=8ab59fc908f9cb3a3d4bcb3c14d49029|1000 vh=t
+# heapnd wl-upd-uni fp=212dab1dba032048eac72276134afd2b|5000 vh=t
+# heapnd wl-hotspot-1 fp=6361ae564bd9a78352092083ebb627bb|5000 vh=t
+# heapnd wl-bulk fp=288f5d349776f79065b1ec98df7bb0de|5000 vh=t
+# heapnd wl-queue fp=c3d75596ec084cf1b8121ae415bcf252|1000 vh=t
+# == differential comparison ==
+workload           fp-equal count-eq verify_heap
+wl-insert              PASS     PASS        PASS
+wl-upd-uni             FAIL     PASS        PASS
+wl-hotspot-1           PASS     PASS        PASS
+wl-bulk                PASS     PASS        PASS
+wl-queue               PASS     PASS        PASS
+FAIL differential: mismatch or verification failure
+# raw: /proj/pgsql/pg-logam/build/validation/differential/raw.csv

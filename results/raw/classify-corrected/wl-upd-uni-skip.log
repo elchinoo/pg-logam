@@ -1,0 +1,12 @@
+# 0B staged runner: workloads=[wl-upd-uni] treatments=[heap:100 heap:95 heap:90 heap:85 heap:75 heap:65 heap:50] reps=3
+# rows=200000 steady_ops=20000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.nRpdCc
+# summary (median of 3 reps; per-op values = totals / ops)
+workload           treatment  logical_KB     WAL_B/op    writes/op    sect_B/op   WALdrain_B  sectdrain_B   avgrow_B hot_ratio newpage/op
+wl-upd-uni         heap:100         3906         3067            0         3069        10784     58665642        273     0.18       0.82
+wl-upd-uni         heap:95          3906         3000            0         3002        10776     58742101        275     0.59       0.41
+wl-upd-uni         heap:90          3906         2961            0         2963        10792     59245909        279     0.78       0.22
+wl-upd-uni         heap:85          3906         2828            0         2830        10778     59647317        293     0.97       0.03
+wl-upd-uni         heap:75          3906         2677            0         2679        10776     62761642        327     1.00       0.00
+wl-upd-uni         heap:65          3906         2602            0         2604        10768     72103253        390     1.00       0.00
+wl-upd-uni         heap:50          3906         2452            0         2454        10784     87965696        512     1.00       0.00
+# done

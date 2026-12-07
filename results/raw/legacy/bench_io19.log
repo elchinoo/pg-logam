@@ -1,0 +1,11 @@
+shared_buffers=16MB reclaim=delete
+== A. churn: delete half + VACUUM + CHECKPOINT, then insert 400k rows (table ~170MB) ==
+NOTICE:  table "io_churn_heap" does not exist, skipping
+heap   108 MB written + 0 MB extended = 108 MB
+NOTICE:  table "io_churn_logam" does not exist, skipping
+logam  54 MB written + 54 MB extended = 108 MB
+== B. random-key counters: 2M keys (~150MB with PK), 8 clients, 15s ==
+NOTICE:  table "io_cu" does not exist, skipping
+update       txns=223559   1818 MB written + 1 MB extended = 1819 MB
+delta/heap   txns=224964   144 MB written + 11 MB extended = 155 MB
+delta/logam  txns=224785   144 MB written + 13 MB extended = 157 MB

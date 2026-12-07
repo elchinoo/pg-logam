@@ -4,7 +4,7 @@
 *.so
 *.bc
 # regression test output
-results/
+/extension/results/
 regression.diffs
 regression.out
 log/
@@ -16,4 +16,7 @@ heapnd--1.1.sql
 heapnd--1.2.sql
 heapnd--1.3.sql
 heapnd--1.4.sql
+heapnd--1.5.sql
 __pycache__/
+
+/build/

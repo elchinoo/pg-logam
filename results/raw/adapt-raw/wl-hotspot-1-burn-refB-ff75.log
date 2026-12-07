@@ -1,0 +1,9 @@
+# 0B staged runner: workloads=[wl-hotspot-1-burn] treatments=[heap:100] reps=3
+# rows=200000 steady_ops=20000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.Jcy3wK
+# reference: enabled hot_threshold=2000 hot_ff=75 cold_ff=100 batch=32 guc=
+# concentration wl-hotspot-1-burn heap:100 rep1
+#   f|6000|198000
+#   t|275|2000
+# concentration wl-hotspot-1-burn heap:100 rep2
+#   f|6000|198000
+#   t|273|2000

@@ -9,7 +9,8 @@
 # per treatment: steady-state bytes per committed op, and total bytes including the drain.
 set -u
 
-PGC=${PG_CONFIG:-pg_config}
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+PGC=${PG_CONFIG:-"$ROOT/build/install/stock/bin/pg_config"}
 B="$("$PGC" --bindir)"
 PATH="$B:$PATH"; export PATH
 PGUSER=${PGUSER:-postgres}; export PGUSER

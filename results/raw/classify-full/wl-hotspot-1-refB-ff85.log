@@ -1,0 +1,16 @@
+# 0B staged runner: workloads=[wl-hotspot-1] treatments=[heap:100] reps=3
+# rows=200000 steady_ops=20000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.8s5AdD
+# reference: enabled hot_threshold=2000 hot_ff=85 cold_ff=100 batch=32 guc=
+# concentration wl-hotspot-1 heap:100 rep1
+#   f|6000|198000
+#   t|273|2000
+# concentration wl-hotspot-1 heap:100 rep2
+#   f|6000|198000
+#   t|259|2000
+# concentration wl-hotspot-1 heap:100 rep3
+#   f|6000|198000
+#   t|265|2000
+# summary (median of 3 reps; per-op values = totals / ops)
+workload           treatment  logical_KB     WAL_B/op    writes/op    sect_B/op   WALdrain_B  sectdrain_B   avgrow_B hot_ratio newpage/op
+wl-hotspot-1       heap:100         3906          390            0          454          672      6056618        276     0.32       0.68
+# done

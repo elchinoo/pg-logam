@@ -1,0 +1,10 @@
+# perf-test: rows=200000 ops=20000 latops=4000 reps=5 out=/proj/pgsql/pg-logam/build/research/20261202T102415-performance-4fb99de3/artifacts
+# == summary (median) ==
+metric                 stock      heapnd   ratio   verdict
+TPS upd              85699       78401   0.915      FAIL
+TPS ins             186889      165159   0.884      FAIL
+TPS sel             155170      159733   1.029      PASS
+p50                       11          10   0.909      PASS
+p95                       18          17   0.944      PASS
+p99                       27          24   0.889      PASS
+# raw: /proj/pgsql/pg-logam/build/research/20261202T102415-performance-4fb99de3/artifacts/raw.csv

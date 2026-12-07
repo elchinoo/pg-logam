@@ -1,0 +1,44 @@
+--- a/src/backend/access/heap/heapam.c
++++ b/src/backend/access/heap/heapam.c
+@@ -311,6 +311,9 @@
+ 				heapnd_adapt_window = 1;
+ 			heapnd_adapt_updates = 0;
+ 			heapnd_adapt_start = clock;
++			elog(LOG, "heapnd adapt resample: elapsed=%u dhat=%u window=%u clock=%u xmin=%u age=%u start=%u",
++				 elapsed, dhat, heapnd_adapt_window, clock, xmin,
++				 (uint32) (clock - xmin), heapnd_adapt_start);
+ 		}
+ 		window = heapnd_adapt_window != 0 ?
+ 			heapnd_adapt_window : (uint32) heapnd_decay_window;
+@@ -320,6 +323,11 @@
+ 	}
+ 	else
+ 		decay = (uint32) (clock - xmin) / (uint32) heapnd_decay_window;
++	if (heapnd_decay_mode == HEAPND_DECAY_ADAPTIVE)
++		elog(DEBUG1, "heapnd adapt step: clock=%u xmin=%u age=%u window=%u sold=%u",
++			 clock, xmin, (uint32) (clock - xmin),
++			 heapnd_adapt_window != 0 ? heapnd_adapt_window : (uint32) heapnd_decay_window,
++			 sold);
+ 	if (decay >= sold)
+ 		return 1;
+ 	return Min(sold - decay + 1, HEAPND_STAMP_MAX);
+--- a/src/backend/access/heap/heapnd_coord.c
++++ b/src/backend/access/heap/heapnd_coord.c
+@@ -109,7 +109,7 @@
+ 	{
+ 		if (!found)
+ 		{
+-			/* fresh entry: make lane state explicit (freelist reuse) */
++			/* fresh entry: make lane and region state explicit */
+ 			int			c;
+ 			int			l;
+ 
+--- a/.gitignore
++++ b/.gitignore
+@@ -43,3 +43,6 @@
+ /Release/
+ /tmp_install/
+ /portlock/
++
++# Keep this file from the release archive in the vendored source tree.
++!src/port/win32ver.rc

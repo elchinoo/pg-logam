@@ -1,0 +1,1265 @@
+workload|phase|wal_bytes|obj|backend|writes|write_bytes|extends|extend_bytes|fsyncs
+wl-insert|steady|wal|client backend|init|1|16777216|||1
+wl-insert|steady|wal|client backend|normal|160|5513216|||3
+wl-insert|steady|relation|client backend|bulkread|0|0|||
+wl-insert|steady|relation|client backend|normal|0|0|611|5021696|0
+wl-insert|steady|relation|client backend|vacuum|0|0|0|0|
+wl-insert|steady|temp relation|client backend|normal|0|0|0|0|
+wl-insert|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-insert|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-insert|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-insert|steady|wal|autovacuum launcher|init|0|0|||0
+wl-insert|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-insert|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-insert|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-insert|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-insert|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-insert|steady|wal|autovacuum worker|init|0|0|||0
+wl-insert|steady|wal|autovacuum worker|normal|0|0|||0
+wl-insert|steady|relation|background worker|bulkread|0|0|||
+wl-insert|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-insert|steady|relation|background worker|init|0|0|0|0|0
+wl-insert|steady|relation|background worker|normal|0|0|0|0|0
+wl-insert|steady|relation|background worker|vacuum|0|0|0|0|
+wl-insert|steady|temp relation|background worker|normal|0|0|0|0|
+wl-insert|steady|wal|background worker|init|0|0|||0
+wl-insert|steady|wal|background worker|normal|0|0|||0
+wl-insert|steady|relation|walsender|bulkread|0|0|||
+wl-insert|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-insert|steady|relation|walsender|init|0|0|0|0|0
+wl-insert|steady|relation|walsender|normal|0|0|0|0|0
+wl-insert|steady|relation|walsender|vacuum|0|0|0|0|
+wl-insert|steady|temp relation|walsender|normal|0|0|0|0|
+wl-insert|steady|wal|walsender|init|0|0|||0
+wl-insert|steady|wal|walsender|normal|0|0|||0
+wl-insert|steady|relation|slotsync worker|bulkread|0|0|||
+wl-insert|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-insert|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-insert|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-insert|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-insert|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-insert|steady|wal|slotsync worker|init|0|0|||0
+wl-insert|steady|wal|slotsync worker|normal|0|0|||0
+wl-insert|steady|relation|standalone backend|bulkread|0|0|||
+wl-insert|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-insert|steady|relation|standalone backend|init|0|0|0|0|0
+wl-insert|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-insert|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-insert|steady|wal|standalone backend|init|0|0|||0
+wl-insert|steady|wal|standalone backend|normal|0|0|||0
+wl-insert|steady|relation|background writer|init|0|0|||0
+wl-insert|steady|relation|background writer|normal|0|0|||0
+wl-insert|steady|wal|background writer|init|0|0|||0
+wl-insert|steady|wal|background writer|normal|0|0|||0
+wl-insert|steady|relation|checkpointer|init|0|0|||0
+wl-insert|steady|relation|checkpointer|normal|0|0|||0
+wl-insert|steady|wal|checkpointer|init|0|0|||0
+wl-insert|steady|wal|checkpointer|normal|0|0|||0
+wl-insert|steady|relation|io worker|bulkread|0|0|||
+wl-insert|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-insert|steady|relation|io worker|init|0|0|0|0|0
+wl-insert|steady|relation|io worker|normal|0|0|0|0|0
+wl-insert|steady|relation|io worker|vacuum|0|0|0|0|
+wl-insert|steady|temp relation|io worker|normal|0|0|0|0|
+wl-insert|steady|wal|io worker|init|0|0|||0
+wl-insert|steady|wal|io worker|normal|0|0|||0
+wl-insert|steady|relation|startup|bulkread|0|0|||
+wl-insert|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-insert|steady|relation|startup|init|0|0|0|0|0
+wl-insert|steady|relation|startup|normal|0|0|0|0|0
+wl-insert|steady|relation|startup|vacuum|0|0|0|0|
+wl-insert|steady|wal|startup|init|0|0|||0
+wl-insert|steady|wal|startup|normal|0|0|||0
+wl-insert|steady|wal|walreceiver|init|0|0|||0
+wl-insert|steady|wal|walreceiver|normal|0|0|||0
+wl-insert|steady|wal|walsummarizer|init|0|0|||0
+wl-insert|steady|wal|walsummarizer|normal|0|0|||0
+wl-insert|steady|wal|walwriter|init|0|0|||0
+wl-insert|steady|wal|walwriter|normal|0|0|||0
+wl-insert|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-insert|steady|relation|client backend|init|0|0|0|0|0
+wl-insert|drain|relation|checkpointer|normal|618|5062656|||9
+wl-insert|drain|wal|client backend|normal|1|24576|||1
+wl-insert|drain|wal|checkpointer|normal|1|8192|||1
+wl-insert|drain|relation|client backend|bulkread|0|0|||
+wl-insert|drain|relation|client backend|init|0|0|0|0|0
+wl-insert|drain|temp relation|client backend|normal|0|0|0|0|
+wl-insert|drain|wal|client backend|init|0|0|||0
+wl-insert|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-insert|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-insert|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-insert|drain|wal|autovacuum launcher|init|0|0|||0
+wl-insert|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-insert|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-insert|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-insert|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-insert|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-insert|drain|wal|autovacuum worker|init|0|0|||0
+wl-insert|drain|wal|autovacuum worker|normal|0|0|||0
+wl-insert|drain|relation|background worker|bulkread|0|0|||
+wl-insert|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-insert|drain|relation|background worker|init|0|0|0|0|0
+wl-insert|drain|relation|background worker|normal|0|0|0|0|0
+wl-insert|drain|relation|background worker|vacuum|0|0|0|0|
+wl-insert|drain|temp relation|background worker|normal|0|0|0|0|
+wl-insert|drain|wal|background worker|init|0|0|||0
+wl-insert|drain|wal|background worker|normal|0|0|||0
+wl-insert|drain|relation|walsender|bulkread|0|0|||
+wl-insert|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-insert|drain|relation|walsender|init|0|0|0|0|0
+wl-insert|drain|relation|walsender|normal|0|0|0|0|0
+wl-insert|drain|relation|walsender|vacuum|0|0|0|0|
+wl-insert|drain|temp relation|walsender|normal|0|0|0|0|
+wl-insert|drain|wal|walsender|init|0|0|||0
+wl-insert|drain|wal|walsender|normal|0|0|||0
+wl-insert|drain|relation|slotsync worker|bulkread|0|0|||
+wl-insert|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-insert|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-insert|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-insert|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-insert|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-insert|drain|wal|slotsync worker|init|0|0|||0
+wl-insert|drain|wal|slotsync worker|normal|0|0|||0
+wl-insert|drain|relation|standalone backend|bulkread|0|0|||
+wl-insert|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-insert|drain|relation|standalone backend|init|0|0|0|0|0
+wl-insert|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-insert|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-insert|drain|wal|standalone backend|init|0|0|||0
+wl-insert|drain|wal|standalone backend|normal|0|0|||0
+wl-insert|drain|relation|background writer|init|0|0|||0
+wl-insert|drain|relation|background writer|normal|0|0|||0
+wl-insert|drain|wal|background writer|init|0|0|||0
+wl-insert|drain|wal|background writer|normal|0|0|||0
+wl-insert|drain|relation|checkpointer|init|0|0|||0
+wl-insert|drain|wal|checkpointer|init|0|0|||0
+wl-insert|drain|relation|io worker|bulkread|0|0|||
+wl-insert|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-insert|drain|relation|io worker|init|0|0|0|0|0
+wl-insert|drain|relation|io worker|normal|0|0|0|0|0
+wl-insert|drain|relation|io worker|vacuum|0|0|0|0|
+wl-insert|drain|temp relation|io worker|normal|0|0|0|0|
+wl-insert|drain|wal|io worker|init|0|0|||0
+wl-insert|drain|wal|io worker|normal|0|0|||0
+wl-insert|drain|relation|startup|bulkread|0|0|||
+wl-insert|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-insert|drain|relation|startup|init|0|0|0|0|0
+wl-insert|drain|relation|startup|normal|0|0|0|0|0
+wl-insert|drain|relation|startup|vacuum|0|0|0|0|
+wl-insert|drain|wal|startup|init|0|0|||0
+wl-insert|drain|wal|startup|normal|0|0|||0
+wl-insert|drain|wal|walreceiver|init|0|0|||0
+wl-insert|drain|wal|walreceiver|normal|0|0|||0
+wl-insert|drain|wal|walsummarizer|init|0|0|||0
+wl-insert|drain|wal|walsummarizer|normal|0|0|||0
+wl-insert|drain|wal|walwriter|init|0|0|||0
+wl-insert|drain|wal|walwriter|normal|0|0|||0
+wl-insert|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-insert|drain|relation|client backend|normal|0|0|2|32768|0
+wl-insert|drain|relation|client backend|vacuum|0|0|0|0|
+wl-upd-uni|steady|wal|walwriter|normal|1240|40591360|||1240
+wl-upd-uni|steady|wal|client backend|normal|2520|20692992|||3
+wl-upd-uni|steady|relation|client backend|bulkread|0|0|||
+wl-upd-uni|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-upd-uni|steady|relation|client backend|vacuum|0|0|0|0|
+wl-upd-uni|steady|temp relation|client backend|normal|0|0|0|0|
+wl-upd-uni|steady|wal|client backend|init|0|0|||0
+wl-upd-uni|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-upd-uni|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-upd-uni|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-upd-uni|steady|wal|autovacuum launcher|init|0|0|||0
+wl-upd-uni|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-upd-uni|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-upd-uni|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-upd-uni|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-upd-uni|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-upd-uni|steady|wal|autovacuum worker|init|0|0|||0
+wl-upd-uni|steady|wal|autovacuum worker|normal|0|0|||0
+wl-upd-uni|steady|relation|background worker|bulkread|0|0|||
+wl-upd-uni|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-upd-uni|steady|relation|background worker|init|0|0|0|0|0
+wl-upd-uni|steady|relation|background worker|normal|0|0|0|0|0
+wl-upd-uni|steady|relation|background worker|vacuum|0|0|0|0|
+wl-upd-uni|steady|temp relation|background worker|normal|0|0|0|0|
+wl-upd-uni|steady|wal|background worker|init|0|0|||0
+wl-upd-uni|steady|wal|background worker|normal|0|0|||0
+wl-upd-uni|steady|relation|walsender|bulkread|0|0|||
+wl-upd-uni|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-upd-uni|steady|relation|walsender|init|0|0|0|0|0
+wl-upd-uni|steady|relation|walsender|normal|0|0|0|0|0
+wl-upd-uni|steady|relation|walsender|vacuum|0|0|0|0|
+wl-upd-uni|steady|temp relation|walsender|normal|0|0|0|0|
+wl-upd-uni|steady|wal|walsender|init|0|0|||0
+wl-upd-uni|steady|wal|walsender|normal|0|0|||0
+wl-upd-uni|steady|relation|slotsync worker|bulkread|0|0|||
+wl-upd-uni|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-upd-uni|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-upd-uni|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-upd-uni|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-upd-uni|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-upd-uni|steady|wal|slotsync worker|init|0|0|||0
+wl-upd-uni|steady|wal|slotsync worker|normal|0|0|||0
+wl-upd-uni|steady|relation|standalone backend|bulkread|0|0|||
+wl-upd-uni|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-upd-uni|steady|relation|standalone backend|init|0|0|0|0|0
+wl-upd-uni|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-upd-uni|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-upd-uni|steady|wal|standalone backend|init|0|0|||0
+wl-upd-uni|steady|wal|standalone backend|normal|0|0|||0
+wl-upd-uni|steady|relation|background writer|init|0|0|||0
+wl-upd-uni|steady|relation|background writer|normal|0|0|||0
+wl-upd-uni|steady|wal|background writer|init|0|0|||0
+wl-upd-uni|steady|wal|background writer|normal|0|0|||0
+wl-upd-uni|steady|relation|checkpointer|init|0|0|||0
+wl-upd-uni|steady|relation|checkpointer|normal|0|0|||0
+wl-upd-uni|steady|wal|checkpointer|init|0|0|||0
+wl-upd-uni|steady|wal|checkpointer|normal|0|0|||0
+wl-upd-uni|steady|relation|io worker|bulkread|0|0|||
+wl-upd-uni|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-upd-uni|steady|relation|io worker|init|0|0|0|0|0
+wl-upd-uni|steady|relation|io worker|normal|0|0|0|0|0
+wl-upd-uni|steady|relation|io worker|vacuum|0|0|0|0|
+wl-upd-uni|steady|temp relation|io worker|normal|0|0|0|0|
+wl-upd-uni|steady|wal|io worker|init|0|0|||0
+wl-upd-uni|steady|wal|io worker|normal|0|0|||0
+wl-upd-uni|steady|relation|startup|bulkread|0|0|||
+wl-upd-uni|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-upd-uni|steady|relation|startup|init|0|0|0|0|0
+wl-upd-uni|steady|relation|startup|normal|0|0|0|0|0
+wl-upd-uni|steady|relation|startup|vacuum|0|0|0|0|
+wl-upd-uni|steady|wal|startup|init|0|0|||0
+wl-upd-uni|steady|wal|startup|normal|0|0|||0
+wl-upd-uni|steady|wal|walreceiver|init|0|0|||0
+wl-upd-uni|steady|wal|walreceiver|normal|0|0|||0
+wl-upd-uni|steady|wal|walsummarizer|init|0|0|||0
+wl-upd-uni|steady|wal|walsummarizer|normal|0|0|||0
+wl-upd-uni|steady|wal|walwriter|init|0|0|||0
+wl-upd-uni|steady|relation|client backend|normal|0|0|505|4136960|0
+wl-upd-uni|steady|relation|client backend|init|0|0|0|0|0
+wl-upd-uni|drain|relation|checkpointer|normal|7101|58171392|||11
+wl-upd-uni|drain|wal|client backend|normal|1|16384|||1
+wl-upd-uni|drain|wal|checkpointer|normal|1|8192|||1
+wl-upd-uni|drain|relation|client backend|bulkread|0|0|||
+wl-upd-uni|drain|relation|client backend|init|0|0|0|0|0
+wl-upd-uni|drain|temp relation|client backend|normal|0|0|0|0|
+wl-upd-uni|drain|wal|client backend|init|0|0|||0
+wl-upd-uni|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-upd-uni|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-upd-uni|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-upd-uni|drain|wal|autovacuum launcher|init|0|0|||0
+wl-upd-uni|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-upd-uni|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-upd-uni|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-upd-uni|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-upd-uni|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-upd-uni|drain|wal|autovacuum worker|init|0|0|||0
+wl-upd-uni|drain|wal|autovacuum worker|normal|0|0|||0
+wl-upd-uni|drain|relation|background worker|bulkread|0|0|||
+wl-upd-uni|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-upd-uni|drain|relation|background worker|init|0|0|0|0|0
+wl-upd-uni|drain|relation|background worker|normal|0|0|0|0|0
+wl-upd-uni|drain|relation|background worker|vacuum|0|0|0|0|
+wl-upd-uni|drain|temp relation|background worker|normal|0|0|0|0|
+wl-upd-uni|drain|wal|background worker|init|0|0|||0
+wl-upd-uni|drain|wal|background worker|normal|0|0|||0
+wl-upd-uni|drain|relation|walsender|bulkread|0|0|||
+wl-upd-uni|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-upd-uni|drain|relation|walsender|init|0|0|0|0|0
+wl-upd-uni|drain|relation|walsender|normal|0|0|0|0|0
+wl-upd-uni|drain|relation|walsender|vacuum|0|0|0|0|
+wl-upd-uni|drain|temp relation|walsender|normal|0|0|0|0|
+wl-upd-uni|drain|wal|walsender|init|0|0|||0
+wl-upd-uni|drain|wal|walsender|normal|0|0|||0
+wl-upd-uni|drain|relation|slotsync worker|bulkread|0|0|||
+wl-upd-uni|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-upd-uni|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-upd-uni|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-upd-uni|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-upd-uni|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-upd-uni|drain|wal|slotsync worker|init|0|0|||0
+wl-upd-uni|drain|wal|slotsync worker|normal|0|0|||0
+wl-upd-uni|drain|relation|standalone backend|bulkread|0|0|||
+wl-upd-uni|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-upd-uni|drain|relation|standalone backend|init|0|0|0|0|0
+wl-upd-uni|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-upd-uni|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-upd-uni|drain|wal|standalone backend|init|0|0|||0
+wl-upd-uni|drain|wal|standalone backend|normal|0|0|||0
+wl-upd-uni|drain|relation|background writer|init|0|0|||0
+wl-upd-uni|drain|relation|background writer|normal|0|0|||0
+wl-upd-uni|drain|wal|background writer|init|0|0|||0
+wl-upd-uni|drain|wal|background writer|normal|0|0|||0
+wl-upd-uni|drain|relation|checkpointer|init|0|0|||0
+wl-upd-uni|drain|wal|checkpointer|init|0|0|||0
+wl-upd-uni|drain|relation|io worker|bulkread|0|0|||
+wl-upd-uni|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-upd-uni|drain|relation|io worker|init|0|0|0|0|0
+wl-upd-uni|drain|relation|io worker|normal|0|0|0|0|0
+wl-upd-uni|drain|relation|io worker|vacuum|0|0|0|0|
+wl-upd-uni|drain|temp relation|io worker|normal|0|0|0|0|
+wl-upd-uni|drain|wal|io worker|init|0|0|||0
+wl-upd-uni|drain|wal|io worker|normal|0|0|||0
+wl-upd-uni|drain|relation|startup|bulkread|0|0|||
+wl-upd-uni|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-upd-uni|drain|relation|startup|init|0|0|0|0|0
+wl-upd-uni|drain|relation|startup|normal|0|0|0|0|0
+wl-upd-uni|drain|relation|startup|vacuum|0|0|0|0|
+wl-upd-uni|drain|wal|startup|init|0|0|||0
+wl-upd-uni|drain|wal|startup|normal|0|0|||0
+wl-upd-uni|drain|wal|walreceiver|init|0|0|||0
+wl-upd-uni|drain|wal|walreceiver|normal|0|0|||0
+wl-upd-uni|drain|wal|walsummarizer|init|0|0|||0
+wl-upd-uni|drain|wal|walsummarizer|normal|0|0|||0
+wl-upd-uni|drain|wal|walwriter|init|0|0|||0
+wl-upd-uni|drain|wal|walwriter|normal|0|0|||0
+wl-upd-uni|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-upd-uni|drain|relation|client backend|normal|0|0|2|32768|0
+wl-upd-uni|drain|relation|client backend|vacuum|0|0|0|0|
+wl-upd-idx|steady|wal|walwriter|normal|1264|41902080|||1264
+wl-upd-idx|steady|wal|client backend|normal|2555|20987904|||3
+wl-upd-idx|steady|relation|client backend|bulkread|0|0|||
+wl-upd-idx|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-upd-idx|steady|relation|client backend|vacuum|0|0|0|0|
+wl-upd-idx|steady|temp relation|client backend|normal|0|0|0|0|
+wl-upd-idx|steady|wal|client backend|init|0|0|||0
+wl-upd-idx|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-upd-idx|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-upd-idx|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-upd-idx|steady|wal|autovacuum launcher|init|0|0|||0
+wl-upd-idx|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-upd-idx|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-upd-idx|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-upd-idx|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-upd-idx|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-upd-idx|steady|wal|autovacuum worker|init|0|0|||0
+wl-upd-idx|steady|wal|autovacuum worker|normal|0|0|||0
+wl-upd-idx|steady|relation|background worker|bulkread|0|0|||
+wl-upd-idx|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-upd-idx|steady|relation|background worker|init|0|0|0|0|0
+wl-upd-idx|steady|relation|background worker|normal|0|0|0|0|0
+wl-upd-idx|steady|relation|background worker|vacuum|0|0|0|0|
+wl-upd-idx|steady|temp relation|background worker|normal|0|0|0|0|
+wl-upd-idx|steady|wal|background worker|init|0|0|||0
+wl-upd-idx|steady|wal|background worker|normal|0|0|||0
+wl-upd-idx|steady|relation|walsender|bulkread|0|0|||
+wl-upd-idx|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-upd-idx|steady|relation|walsender|init|0|0|0|0|0
+wl-upd-idx|steady|relation|walsender|normal|0|0|0|0|0
+wl-upd-idx|steady|relation|walsender|vacuum|0|0|0|0|
+wl-upd-idx|steady|temp relation|walsender|normal|0|0|0|0|
+wl-upd-idx|steady|wal|walsender|init|0|0|||0
+wl-upd-idx|steady|wal|walsender|normal|0|0|||0
+wl-upd-idx|steady|relation|slotsync worker|bulkread|0|0|||
+wl-upd-idx|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-upd-idx|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-upd-idx|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-upd-idx|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-upd-idx|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-upd-idx|steady|wal|slotsync worker|init|0|0|||0
+wl-upd-idx|steady|wal|slotsync worker|normal|0|0|||0
+wl-upd-idx|steady|relation|standalone backend|bulkread|0|0|||
+wl-upd-idx|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-upd-idx|steady|relation|standalone backend|init|0|0|0|0|0
+wl-upd-idx|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-upd-idx|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-upd-idx|steady|wal|standalone backend|init|0|0|||0
+wl-upd-idx|steady|wal|standalone backend|normal|0|0|||0
+wl-upd-idx|steady|relation|background writer|init|0|0|||0
+wl-upd-idx|steady|relation|background writer|normal|0|0|||0
+wl-upd-idx|steady|wal|background writer|init|0|0|||0
+wl-upd-idx|steady|wal|background writer|normal|0|0|||0
+wl-upd-idx|steady|relation|checkpointer|init|0|0|||0
+wl-upd-idx|steady|relation|checkpointer|normal|0|0|||0
+wl-upd-idx|steady|wal|checkpointer|init|0|0|||0
+wl-upd-idx|steady|wal|checkpointer|normal|0|0|||0
+wl-upd-idx|steady|relation|io worker|bulkread|0|0|||
+wl-upd-idx|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-upd-idx|steady|relation|io worker|init|0|0|0|0|0
+wl-upd-idx|steady|relation|io worker|normal|0|0|0|0|0
+wl-upd-idx|steady|relation|io worker|vacuum|0|0|0|0|
+wl-upd-idx|steady|temp relation|io worker|normal|0|0|0|0|
+wl-upd-idx|steady|wal|io worker|init|0|0|||0
+wl-upd-idx|steady|wal|io worker|normal|0|0|||0
+wl-upd-idx|steady|relation|startup|bulkread|0|0|||
+wl-upd-idx|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-upd-idx|steady|relation|startup|init|0|0|0|0|0
+wl-upd-idx|steady|relation|startup|normal|0|0|0|0|0
+wl-upd-idx|steady|relation|startup|vacuum|0|0|0|0|
+wl-upd-idx|steady|wal|startup|init|0|0|||0
+wl-upd-idx|steady|wal|startup|normal|0|0|||0
+wl-upd-idx|steady|wal|walreceiver|init|0|0|||0
+wl-upd-idx|steady|wal|walreceiver|normal|0|0|||0
+wl-upd-idx|steady|wal|walsummarizer|init|0|0|||0
+wl-upd-idx|steady|wal|walsummarizer|normal|0|0|||0
+wl-upd-idx|steady|wal|walwriter|init|0|0|||0
+wl-upd-idx|steady|relation|client backend|normal|0|0|590|4833280|0
+wl-upd-idx|steady|relation|client backend|init|0|0|0|0|0
+wl-upd-idx|drain|relation|checkpointer|normal|7236|59277312|||12
+wl-upd-idx|drain|wal|client backend|normal|1|16384|||1
+wl-upd-idx|drain|wal|checkpointer|normal|1|8192|||1
+wl-upd-idx|drain|relation|client backend|bulkread|0|0|||
+wl-upd-idx|drain|relation|client backend|init|0|0|0|0|0
+wl-upd-idx|drain|temp relation|client backend|normal|0|0|0|0|
+wl-upd-idx|drain|wal|client backend|init|0|0|||0
+wl-upd-idx|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-upd-idx|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-upd-idx|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-upd-idx|drain|wal|autovacuum launcher|init|0|0|||0
+wl-upd-idx|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-upd-idx|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-upd-idx|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-upd-idx|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-upd-idx|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-upd-idx|drain|wal|autovacuum worker|init|0|0|||0
+wl-upd-idx|drain|wal|autovacuum worker|normal|0|0|||0
+wl-upd-idx|drain|relation|background worker|bulkread|0|0|||
+wl-upd-idx|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-upd-idx|drain|relation|background worker|init|0|0|0|0|0
+wl-upd-idx|drain|relation|background worker|normal|0|0|0|0|0
+wl-upd-idx|drain|relation|background worker|vacuum|0|0|0|0|
+wl-upd-idx|drain|temp relation|background worker|normal|0|0|0|0|
+wl-upd-idx|drain|wal|background worker|init|0|0|||0
+wl-upd-idx|drain|wal|background worker|normal|0|0|||0
+wl-upd-idx|drain|relation|walsender|bulkread|0|0|||
+wl-upd-idx|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-upd-idx|drain|relation|walsender|init|0|0|0|0|0
+wl-upd-idx|drain|relation|walsender|normal|0|0|0|0|0
+wl-upd-idx|drain|relation|walsender|vacuum|0|0|0|0|
+wl-upd-idx|drain|temp relation|walsender|normal|0|0|0|0|
+wl-upd-idx|drain|wal|walsender|init|0|0|||0
+wl-upd-idx|drain|wal|walsender|normal|0|0|||0
+wl-upd-idx|drain|relation|slotsync worker|bulkread|0|0|||
+wl-upd-idx|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-upd-idx|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-upd-idx|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-upd-idx|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-upd-idx|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-upd-idx|drain|wal|slotsync worker|init|0|0|||0
+wl-upd-idx|drain|wal|slotsync worker|normal|0|0|||0
+wl-upd-idx|drain|relation|standalone backend|bulkread|0|0|||
+wl-upd-idx|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-upd-idx|drain|relation|standalone backend|init|0|0|0|0|0
+wl-upd-idx|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-upd-idx|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-upd-idx|drain|wal|standalone backend|init|0|0|||0
+wl-upd-idx|drain|wal|standalone backend|normal|0|0|||0
+wl-upd-idx|drain|relation|background writer|init|0|0|||0
+wl-upd-idx|drain|relation|background writer|normal|0|0|||0
+wl-upd-idx|drain|wal|background writer|init|0|0|||0
+wl-upd-idx|drain|wal|background writer|normal|0|0|||0
+wl-upd-idx|drain|relation|checkpointer|init|0|0|||0
+wl-upd-idx|drain|wal|checkpointer|init|0|0|||0
+wl-upd-idx|drain|relation|io worker|bulkread|0|0|||
+wl-upd-idx|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-upd-idx|drain|relation|io worker|init|0|0|0|0|0
+wl-upd-idx|drain|relation|io worker|normal|0|0|0|0|0
+wl-upd-idx|drain|relation|io worker|vacuum|0|0|0|0|
+wl-upd-idx|drain|temp relation|io worker|normal|0|0|0|0|
+wl-upd-idx|drain|wal|io worker|init|0|0|||0
+wl-upd-idx|drain|wal|io worker|normal|0|0|||0
+wl-upd-idx|drain|relation|startup|bulkread|0|0|||
+wl-upd-idx|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-upd-idx|drain|relation|startup|init|0|0|0|0|0
+wl-upd-idx|drain|relation|startup|normal|0|0|0|0|0
+wl-upd-idx|drain|relation|startup|vacuum|0|0|0|0|
+wl-upd-idx|drain|wal|startup|init|0|0|||0
+wl-upd-idx|drain|wal|startup|normal|0|0|||0
+wl-upd-idx|drain|wal|walreceiver|init|0|0|||0
+wl-upd-idx|drain|wal|walreceiver|normal|0|0|||0
+wl-upd-idx|drain|wal|walsummarizer|init|0|0|||0
+wl-upd-idx|drain|wal|walsummarizer|normal|0|0|||0
+wl-upd-idx|drain|wal|walwriter|init|0|0|||0
+wl-upd-idx|drain|wal|walwriter|normal|0|0|||0
+wl-upd-idx|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-upd-idx|drain|relation|client backend|normal|0|0|2|32768|0
+wl-upd-idx|drain|relation|client backend|vacuum|0|0|0|0|
+wl-hotspot-1|steady|wal|walwriter|normal|857|8757248|||857
+wl-hotspot-1|steady|wal|client backend|normal|2|57344|||2
+wl-hotspot-1|steady|relation|client backend|bulkread|0|0|||
+wl-hotspot-1|steady|relation|client backend|normal|0|0|507|4153344|0
+wl-hotspot-1|steady|relation|client backend|vacuum|0|0|0|0|
+wl-hotspot-1|steady|temp relation|client backend|normal|0|0|0|0|
+wl-hotspot-1|steady|wal|client backend|init|0|0|||0
+wl-hotspot-1|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-hotspot-1|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-hotspot-1|steady|wal|autovacuum launcher|init|0|0|||0
+wl-hotspot-1|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-hotspot-1|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-hotspot-1|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-hotspot-1|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-hotspot-1|steady|wal|autovacuum worker|init|0|0|||0
+wl-hotspot-1|steady|wal|autovacuum worker|normal|0|0|||0
+wl-hotspot-1|steady|relation|background worker|bulkread|0|0|||
+wl-hotspot-1|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-hotspot-1|steady|relation|background worker|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|background worker|normal|0|0|0|0|0
+wl-hotspot-1|steady|relation|background worker|vacuum|0|0|0|0|
+wl-hotspot-1|steady|temp relation|background worker|normal|0|0|0|0|
+wl-hotspot-1|steady|wal|background worker|init|0|0|||0
+wl-hotspot-1|steady|wal|background worker|normal|0|0|||0
+wl-hotspot-1|steady|relation|walsender|bulkread|0|0|||
+wl-hotspot-1|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-hotspot-1|steady|relation|walsender|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|walsender|normal|0|0|0|0|0
+wl-hotspot-1|steady|relation|walsender|vacuum|0|0|0|0|
+wl-hotspot-1|steady|temp relation|walsender|normal|0|0|0|0|
+wl-hotspot-1|steady|wal|walsender|init|0|0|||0
+wl-hotspot-1|steady|wal|walsender|normal|0|0|||0
+wl-hotspot-1|steady|relation|slotsync worker|bulkread|0|0|||
+wl-hotspot-1|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-hotspot-1|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-hotspot-1|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-hotspot-1|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-hotspot-1|steady|wal|slotsync worker|init|0|0|||0
+wl-hotspot-1|steady|wal|slotsync worker|normal|0|0|||0
+wl-hotspot-1|steady|relation|standalone backend|bulkread|0|0|||
+wl-hotspot-1|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-hotspot-1|steady|relation|standalone backend|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-hotspot-1|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-hotspot-1|steady|wal|standalone backend|init|0|0|||0
+wl-hotspot-1|steady|wal|standalone backend|normal|0|0|||0
+wl-hotspot-1|steady|relation|background writer|init|0|0|||0
+wl-hotspot-1|steady|relation|background writer|normal|0|0|||0
+wl-hotspot-1|steady|wal|background writer|init|0|0|||0
+wl-hotspot-1|steady|wal|background writer|normal|0|0|||0
+wl-hotspot-1|steady|relation|checkpointer|init|0|0|||0
+wl-hotspot-1|steady|relation|checkpointer|normal|0|0|||0
+wl-hotspot-1|steady|wal|checkpointer|init|0|0|||0
+wl-hotspot-1|steady|wal|checkpointer|normal|0|0|||0
+wl-hotspot-1|steady|relation|io worker|bulkread|0|0|||
+wl-hotspot-1|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-hotspot-1|steady|relation|io worker|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|io worker|normal|0|0|0|0|0
+wl-hotspot-1|steady|relation|io worker|vacuum|0|0|0|0|
+wl-hotspot-1|steady|temp relation|io worker|normal|0|0|0|0|
+wl-hotspot-1|steady|wal|io worker|init|0|0|||0
+wl-hotspot-1|steady|wal|io worker|normal|0|0|||0
+wl-hotspot-1|steady|relation|startup|bulkread|0|0|||
+wl-hotspot-1|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-hotspot-1|steady|relation|startup|init|0|0|0|0|0
+wl-hotspot-1|steady|relation|startup|normal|0|0|0|0|0
+wl-hotspot-1|steady|relation|startup|vacuum|0|0|0|0|
+wl-hotspot-1|steady|wal|startup|init|0|0|||0
+wl-hotspot-1|steady|wal|startup|normal|0|0|||0
+wl-hotspot-1|steady|wal|walreceiver|init|0|0|||0
+wl-hotspot-1|steady|wal|walreceiver|normal|0|0|||0
+wl-hotspot-1|steady|wal|walsummarizer|init|0|0|||0
+wl-hotspot-1|steady|wal|walsummarizer|normal|0|0|||0
+wl-hotspot-1|steady|wal|walwriter|init|0|0|||0
+wl-hotspot-1|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-hotspot-1|steady|relation|client backend|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|checkpointer|normal|714|5849088|||11
+wl-hotspot-1|drain|wal|client backend|normal|1|16384|||1
+wl-hotspot-1|drain|wal|checkpointer|normal|1|8192|||1
+wl-hotspot-1|drain|relation|client backend|bulkread|0|0|||
+wl-hotspot-1|drain|relation|client backend|init|0|0|0|0|0
+wl-hotspot-1|drain|temp relation|client backend|normal|0|0|0|0|
+wl-hotspot-1|drain|wal|client backend|init|0|0|||0
+wl-hotspot-1|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-hotspot-1|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-hotspot-1|drain|wal|autovacuum launcher|init|0|0|||0
+wl-hotspot-1|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-hotspot-1|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-hotspot-1|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-hotspot-1|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-hotspot-1|drain|wal|autovacuum worker|init|0|0|||0
+wl-hotspot-1|drain|wal|autovacuum worker|normal|0|0|||0
+wl-hotspot-1|drain|relation|background worker|bulkread|0|0|||
+wl-hotspot-1|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-hotspot-1|drain|relation|background worker|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|background worker|normal|0|0|0|0|0
+wl-hotspot-1|drain|relation|background worker|vacuum|0|0|0|0|
+wl-hotspot-1|drain|temp relation|background worker|normal|0|0|0|0|
+wl-hotspot-1|drain|wal|background worker|init|0|0|||0
+wl-hotspot-1|drain|wal|background worker|normal|0|0|||0
+wl-hotspot-1|drain|relation|walsender|bulkread|0|0|||
+wl-hotspot-1|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-hotspot-1|drain|relation|walsender|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|walsender|normal|0|0|0|0|0
+wl-hotspot-1|drain|relation|walsender|vacuum|0|0|0|0|
+wl-hotspot-1|drain|temp relation|walsender|normal|0|0|0|0|
+wl-hotspot-1|drain|wal|walsender|init|0|0|||0
+wl-hotspot-1|drain|wal|walsender|normal|0|0|||0
+wl-hotspot-1|drain|relation|slotsync worker|bulkread|0|0|||
+wl-hotspot-1|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-hotspot-1|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-hotspot-1|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-hotspot-1|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-hotspot-1|drain|wal|slotsync worker|init|0|0|||0
+wl-hotspot-1|drain|wal|slotsync worker|normal|0|0|||0
+wl-hotspot-1|drain|relation|standalone backend|bulkread|0|0|||
+wl-hotspot-1|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-hotspot-1|drain|relation|standalone backend|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-hotspot-1|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-hotspot-1|drain|wal|standalone backend|init|0|0|||0
+wl-hotspot-1|drain|wal|standalone backend|normal|0|0|||0
+wl-hotspot-1|drain|relation|background writer|init|0|0|||0
+wl-hotspot-1|drain|relation|background writer|normal|0|0|||0
+wl-hotspot-1|drain|wal|background writer|init|0|0|||0
+wl-hotspot-1|drain|wal|background writer|normal|0|0|||0
+wl-hotspot-1|drain|relation|checkpointer|init|0|0|||0
+wl-hotspot-1|drain|wal|checkpointer|init|0|0|||0
+wl-hotspot-1|drain|relation|io worker|bulkread|0|0|||
+wl-hotspot-1|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-hotspot-1|drain|relation|io worker|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|io worker|normal|0|0|0|0|0
+wl-hotspot-1|drain|relation|io worker|vacuum|0|0|0|0|
+wl-hotspot-1|drain|temp relation|io worker|normal|0|0|0|0|
+wl-hotspot-1|drain|wal|io worker|init|0|0|||0
+wl-hotspot-1|drain|wal|io worker|normal|0|0|||0
+wl-hotspot-1|drain|relation|startup|bulkread|0|0|||
+wl-hotspot-1|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-hotspot-1|drain|relation|startup|init|0|0|0|0|0
+wl-hotspot-1|drain|relation|startup|normal|0|0|0|0|0
+wl-hotspot-1|drain|relation|startup|vacuum|0|0|0|0|
+wl-hotspot-1|drain|wal|startup|init|0|0|||0
+wl-hotspot-1|drain|wal|startup|normal|0|0|||0
+wl-hotspot-1|drain|wal|walreceiver|init|0|0|||0
+wl-hotspot-1|drain|wal|walreceiver|normal|0|0|||0
+wl-hotspot-1|drain|wal|walsummarizer|init|0|0|||0
+wl-hotspot-1|drain|wal|walsummarizer|normal|0|0|||0
+wl-hotspot-1|drain|wal|walwriter|init|0|0|||0
+wl-hotspot-1|drain|wal|walwriter|normal|0|0|||0
+wl-hotspot-1|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-hotspot-1|drain|relation|client backend|normal|0|0|2|32768|0
+wl-hotspot-1|drain|relation|client backend|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|wal|walwriter|normal|1220|40443904|||1220
+wl-hotspot-moving|steady|wal|client backend|normal|2579|21168128|||3
+wl-hotspot-moving|steady|relation|client backend|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-hotspot-moving|steady|relation|client backend|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|temp relation|client backend|normal|0|0|0|0|
+wl-hotspot-moving|steady|wal|client backend|init|0|0|||0
+wl-hotspot-moving|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-hotspot-moving|steady|wal|autovacuum launcher|init|0|0|||0
+wl-hotspot-moving|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-hotspot-moving|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-hotspot-moving|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|wal|autovacuum worker|init|0|0|||0
+wl-hotspot-moving|steady|wal|autovacuum worker|normal|0|0|||0
+wl-hotspot-moving|steady|relation|background worker|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-hotspot-moving|steady|relation|background worker|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|background worker|normal|0|0|0|0|0
+wl-hotspot-moving|steady|relation|background worker|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|temp relation|background worker|normal|0|0|0|0|
+wl-hotspot-moving|steady|wal|background worker|init|0|0|||0
+wl-hotspot-moving|steady|wal|background worker|normal|0|0|||0
+wl-hotspot-moving|steady|relation|walsender|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-hotspot-moving|steady|relation|walsender|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|walsender|normal|0|0|0|0|0
+wl-hotspot-moving|steady|relation|walsender|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|temp relation|walsender|normal|0|0|0|0|
+wl-hotspot-moving|steady|wal|walsender|init|0|0|||0
+wl-hotspot-moving|steady|wal|walsender|normal|0|0|||0
+wl-hotspot-moving|steady|relation|slotsync worker|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-hotspot-moving|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-hotspot-moving|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-hotspot-moving|steady|wal|slotsync worker|init|0|0|||0
+wl-hotspot-moving|steady|wal|slotsync worker|normal|0|0|||0
+wl-hotspot-moving|steady|relation|standalone backend|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-hotspot-moving|steady|relation|standalone backend|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-hotspot-moving|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|wal|standalone backend|init|0|0|||0
+wl-hotspot-moving|steady|wal|standalone backend|normal|0|0|||0
+wl-hotspot-moving|steady|relation|background writer|init|0|0|||0
+wl-hotspot-moving|steady|relation|background writer|normal|0|0|||0
+wl-hotspot-moving|steady|wal|background writer|init|0|0|||0
+wl-hotspot-moving|steady|wal|background writer|normal|0|0|||0
+wl-hotspot-moving|steady|relation|checkpointer|init|0|0|||0
+wl-hotspot-moving|steady|relation|checkpointer|normal|0|0|||0
+wl-hotspot-moving|steady|wal|checkpointer|init|0|0|||0
+wl-hotspot-moving|steady|wal|checkpointer|normal|0|0|||0
+wl-hotspot-moving|steady|relation|io worker|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-hotspot-moving|steady|relation|io worker|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|io worker|normal|0|0|0|0|0
+wl-hotspot-moving|steady|relation|io worker|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|temp relation|io worker|normal|0|0|0|0|
+wl-hotspot-moving|steady|wal|io worker|init|0|0|||0
+wl-hotspot-moving|steady|wal|io worker|normal|0|0|||0
+wl-hotspot-moving|steady|relation|startup|bulkread|0|0|||
+wl-hotspot-moving|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-hotspot-moving|steady|relation|startup|init|0|0|0|0|0
+wl-hotspot-moving|steady|relation|startup|normal|0|0|0|0|0
+wl-hotspot-moving|steady|relation|startup|vacuum|0|0|0|0|
+wl-hotspot-moving|steady|wal|startup|init|0|0|||0
+wl-hotspot-moving|steady|wal|startup|normal|0|0|||0
+wl-hotspot-moving|steady|wal|walreceiver|init|0|0|||0
+wl-hotspot-moving|steady|wal|walreceiver|normal|0|0|||0
+wl-hotspot-moving|steady|wal|walsummarizer|init|0|0|||0
+wl-hotspot-moving|steady|wal|walsummarizer|normal|0|0|||0
+wl-hotspot-moving|steady|wal|walwriter|init|0|0|||0
+wl-hotspot-moving|steady|relation|client backend|normal|0|0|511|4186112|0
+wl-hotspot-moving|steady|relation|client backend|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|checkpointer|normal|7138|58474496|||11
+wl-hotspot-moving|drain|wal|client backend|normal|1|16384|||1
+wl-hotspot-moving|drain|wal|checkpointer|normal|1|8192|||1
+wl-hotspot-moving|drain|relation|client backend|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|client backend|init|0|0|0|0|0
+wl-hotspot-moving|drain|temp relation|client backend|normal|0|0|0|0|
+wl-hotspot-moving|drain|wal|client backend|init|0|0|||0
+wl-hotspot-moving|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-hotspot-moving|drain|wal|autovacuum launcher|init|0|0|||0
+wl-hotspot-moving|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-hotspot-moving|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-hotspot-moving|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-hotspot-moving|drain|wal|autovacuum worker|init|0|0|||0
+wl-hotspot-moving|drain|wal|autovacuum worker|normal|0|0|||0
+wl-hotspot-moving|drain|relation|background worker|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-hotspot-moving|drain|relation|background worker|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|background worker|normal|0|0|0|0|0
+wl-hotspot-moving|drain|relation|background worker|vacuum|0|0|0|0|
+wl-hotspot-moving|drain|temp relation|background worker|normal|0|0|0|0|
+wl-hotspot-moving|drain|wal|background worker|init|0|0|||0
+wl-hotspot-moving|drain|wal|background worker|normal|0|0|||0
+wl-hotspot-moving|drain|relation|walsender|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-hotspot-moving|drain|relation|walsender|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|walsender|normal|0|0|0|0|0
+wl-hotspot-moving|drain|relation|walsender|vacuum|0|0|0|0|
+wl-hotspot-moving|drain|temp relation|walsender|normal|0|0|0|0|
+wl-hotspot-moving|drain|wal|walsender|init|0|0|||0
+wl-hotspot-moving|drain|wal|walsender|normal|0|0|||0
+wl-hotspot-moving|drain|relation|slotsync worker|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-hotspot-moving|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-hotspot-moving|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-hotspot-moving|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-hotspot-moving|drain|wal|slotsync worker|init|0|0|||0
+wl-hotspot-moving|drain|wal|slotsync worker|normal|0|0|||0
+wl-hotspot-moving|drain|relation|standalone backend|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-hotspot-moving|drain|relation|standalone backend|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-hotspot-moving|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-hotspot-moving|drain|wal|standalone backend|init|0|0|||0
+wl-hotspot-moving|drain|wal|standalone backend|normal|0|0|||0
+wl-hotspot-moving|drain|relation|background writer|init|0|0|||0
+wl-hotspot-moving|drain|relation|background writer|normal|0|0|||0
+wl-hotspot-moving|drain|wal|background writer|init|0|0|||0
+wl-hotspot-moving|drain|wal|background writer|normal|0|0|||0
+wl-hotspot-moving|drain|relation|checkpointer|init|0|0|||0
+wl-hotspot-moving|drain|wal|checkpointer|init|0|0|||0
+wl-hotspot-moving|drain|relation|io worker|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-hotspot-moving|drain|relation|io worker|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|io worker|normal|0|0|0|0|0
+wl-hotspot-moving|drain|relation|io worker|vacuum|0|0|0|0|
+wl-hotspot-moving|drain|temp relation|io worker|normal|0|0|0|0|
+wl-hotspot-moving|drain|wal|io worker|init|0|0|||0
+wl-hotspot-moving|drain|wal|io worker|normal|0|0|||0
+wl-hotspot-moving|drain|relation|startup|bulkread|0|0|||
+wl-hotspot-moving|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-hotspot-moving|drain|relation|startup|init|0|0|0|0|0
+wl-hotspot-moving|drain|relation|startup|normal|0|0|0|0|0
+wl-hotspot-moving|drain|relation|startup|vacuum|0|0|0|0|
+wl-hotspot-moving|drain|wal|startup|init|0|0|||0
+wl-hotspot-moving|drain|wal|startup|normal|0|0|||0
+wl-hotspot-moving|drain|wal|walreceiver|init|0|0|||0
+wl-hotspot-moving|drain|wal|walreceiver|normal|0|0|||0
+wl-hotspot-moving|drain|wal|walsummarizer|init|0|0|||0
+wl-hotspot-moving|drain|wal|walsummarizer|normal|0|0|||0
+wl-hotspot-moving|drain|wal|walwriter|init|0|0|||0
+wl-hotspot-moving|drain|wal|walwriter|normal|0|0|||0
+wl-hotspot-moving|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-hotspot-moving|drain|relation|client backend|normal|0|0|2|32768|0
+wl-hotspot-moving|drain|relation|client backend|vacuum|0|0|0|0|
+wl-bulk|steady|wal|client backend|normal|14563|121200640|||9
+wl-bulk|steady|wal|client backend|init|3|50331648|||3
+wl-bulk|steady|wal|walwriter|normal|6|17178624|||6
+wl-bulk|steady|relation|client backend|bulkread|0|0|||
+wl-bulk|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-bulk|steady|relation|client backend|init|0|0|0|0|0
+wl-bulk|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-bulk|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-bulk|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-bulk|steady|wal|autovacuum launcher|init|0|0|||0
+wl-bulk|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-bulk|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-bulk|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-bulk|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-bulk|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-bulk|steady|wal|autovacuum worker|init|0|0|||0
+wl-bulk|steady|wal|autovacuum worker|normal|0|0|||0
+wl-bulk|steady|relation|background worker|bulkread|0|0|||
+wl-bulk|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-bulk|steady|relation|background worker|init|0|0|0|0|0
+wl-bulk|steady|relation|background worker|normal|0|0|0|0|0
+wl-bulk|steady|relation|background worker|vacuum|0|0|0|0|
+wl-bulk|steady|temp relation|background worker|normal|0|0|0|0|
+wl-bulk|steady|wal|background worker|init|0|0|||0
+wl-bulk|steady|wal|background worker|normal|0|0|||0
+wl-bulk|steady|relation|walsender|bulkread|0|0|||
+wl-bulk|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-bulk|steady|relation|walsender|init|0|0|0|0|0
+wl-bulk|steady|relation|walsender|normal|0|0|0|0|0
+wl-bulk|steady|relation|walsender|vacuum|0|0|0|0|
+wl-bulk|steady|temp relation|walsender|normal|0|0|0|0|
+wl-bulk|steady|wal|walsender|init|0|0|||0
+wl-bulk|steady|wal|walsender|normal|0|0|||0
+wl-bulk|steady|relation|slotsync worker|bulkread|0|0|||
+wl-bulk|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-bulk|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-bulk|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-bulk|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-bulk|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-bulk|steady|wal|slotsync worker|init|0|0|||0
+wl-bulk|steady|wal|slotsync worker|normal|0|0|||0
+wl-bulk|steady|relation|standalone backend|bulkread|0|0|||
+wl-bulk|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-bulk|steady|relation|standalone backend|init|0|0|0|0|0
+wl-bulk|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-bulk|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-bulk|steady|wal|standalone backend|init|0|0|||0
+wl-bulk|steady|wal|standalone backend|normal|0|0|||0
+wl-bulk|steady|relation|background writer|init|0|0|||0
+wl-bulk|steady|relation|background writer|normal|0|0|||0
+wl-bulk|steady|wal|background writer|init|0|0|||0
+wl-bulk|steady|wal|background writer|normal|0|0|||0
+wl-bulk|steady|relation|checkpointer|init|0|0|||0
+wl-bulk|steady|relation|checkpointer|normal|0|0|||0
+wl-bulk|steady|wal|checkpointer|init|0|0|||0
+wl-bulk|steady|wal|checkpointer|normal|0|0|||0
+wl-bulk|steady|relation|io worker|bulkread|0|0|||
+wl-bulk|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-bulk|steady|relation|io worker|init|0|0|0|0|0
+wl-bulk|steady|relation|io worker|normal|0|0|0|0|0
+wl-bulk|steady|relation|io worker|vacuum|0|0|0|0|
+wl-bulk|steady|temp relation|io worker|normal|0|0|0|0|
+wl-bulk|steady|wal|io worker|init|0|0|||0
+wl-bulk|steady|wal|io worker|normal|0|0|||0
+wl-bulk|steady|relation|startup|bulkread|0|0|||
+wl-bulk|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-bulk|steady|relation|startup|init|0|0|0|0|0
+wl-bulk|steady|relation|startup|normal|0|0|0|0|0
+wl-bulk|steady|relation|startup|vacuum|0|0|0|0|
+wl-bulk|steady|wal|startup|init|0|0|||0
+wl-bulk|steady|wal|startup|normal|0|0|||0
+wl-bulk|steady|wal|walreceiver|init|0|0|||0
+wl-bulk|steady|wal|walreceiver|normal|0|0|||0
+wl-bulk|steady|wal|walsummarizer|init|0|0|||0
+wl-bulk|steady|wal|walsummarizer|normal|0|0|||0
+wl-bulk|steady|wal|walwriter|init|0|0|||0
+wl-bulk|steady|relation|client backend|vacuum|0|0|0|0|
+wl-bulk|steady|relation|client backend|normal|0|0|6614|54181888|0
+wl-bulk|steady|temp relation|client backend|normal|0|0|0|0|
+wl-bulk|drain|relation|checkpointer|normal|13239|108453888|||15
+wl-bulk|drain|wal|client backend|normal|1|16384|||1
+wl-bulk|drain|wal|checkpointer|normal|1|8192|||1
+wl-bulk|drain|relation|client backend|bulkread|0|0|||
+wl-bulk|drain|relation|client backend|init|0|0|0|0|0
+wl-bulk|drain|temp relation|client backend|normal|0|0|0|0|
+wl-bulk|drain|wal|client backend|init|0|0|||0
+wl-bulk|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-bulk|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-bulk|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-bulk|drain|wal|autovacuum launcher|init|0|0|||0
+wl-bulk|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-bulk|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-bulk|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-bulk|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-bulk|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-bulk|drain|wal|autovacuum worker|init|0|0|||0
+wl-bulk|drain|wal|autovacuum worker|normal|0|0|||0
+wl-bulk|drain|relation|background worker|bulkread|0|0|||
+wl-bulk|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-bulk|drain|relation|background worker|init|0|0|0|0|0
+wl-bulk|drain|relation|background worker|normal|0|0|0|0|0
+wl-bulk|drain|relation|background worker|vacuum|0|0|0|0|
+wl-bulk|drain|temp relation|background worker|normal|0|0|0|0|
+wl-bulk|drain|wal|background worker|init|0|0|||0
+wl-bulk|drain|wal|background worker|normal|0|0|||0
+wl-bulk|drain|relation|walsender|bulkread|0|0|||
+wl-bulk|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-bulk|drain|relation|walsender|init|0|0|0|0|0
+wl-bulk|drain|relation|walsender|normal|0|0|0|0|0
+wl-bulk|drain|relation|walsender|vacuum|0|0|0|0|
+wl-bulk|drain|temp relation|walsender|normal|0|0|0|0|
+wl-bulk|drain|wal|walsender|init|0|0|||0
+wl-bulk|drain|wal|walsender|normal|0|0|||0
+wl-bulk|drain|relation|slotsync worker|bulkread|0|0|||
+wl-bulk|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-bulk|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-bulk|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-bulk|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-bulk|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-bulk|drain|wal|slotsync worker|init|0|0|||0
+wl-bulk|drain|wal|slotsync worker|normal|0|0|||0
+wl-bulk|drain|relation|standalone backend|bulkread|0|0|||
+wl-bulk|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-bulk|drain|relation|standalone backend|init|0|0|0|0|0
+wl-bulk|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-bulk|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-bulk|drain|wal|standalone backend|init|0|0|||0
+wl-bulk|drain|wal|standalone backend|normal|0|0|||0
+wl-bulk|drain|relation|background writer|init|0|0|||0
+wl-bulk|drain|relation|background writer|normal|0|0|||0
+wl-bulk|drain|wal|background writer|init|0|0|||0
+wl-bulk|drain|wal|background writer|normal|0|0|||0
+wl-bulk|drain|relation|checkpointer|init|0|0|||0
+wl-bulk|drain|wal|checkpointer|init|0|0|||0
+wl-bulk|drain|relation|io worker|bulkread|0|0|||
+wl-bulk|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-bulk|drain|relation|io worker|init|0|0|0|0|0
+wl-bulk|drain|relation|io worker|normal|0|0|0|0|0
+wl-bulk|drain|relation|io worker|vacuum|0|0|0|0|
+wl-bulk|drain|temp relation|io worker|normal|0|0|0|0|
+wl-bulk|drain|wal|io worker|init|0|0|||0
+wl-bulk|drain|wal|io worker|normal|0|0|||0
+wl-bulk|drain|relation|startup|bulkread|0|0|||
+wl-bulk|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-bulk|drain|relation|startup|init|0|0|0|0|0
+wl-bulk|drain|relation|startup|normal|0|0|0|0|0
+wl-bulk|drain|relation|startup|vacuum|0|0|0|0|
+wl-bulk|drain|wal|startup|init|0|0|||0
+wl-bulk|drain|wal|startup|normal|0|0|||0
+wl-bulk|drain|wal|walreceiver|init|0|0|||0
+wl-bulk|drain|wal|walreceiver|normal|0|0|||0
+wl-bulk|drain|wal|walsummarizer|init|0|0|||0
+wl-bulk|drain|wal|walsummarizer|normal|0|0|||0
+wl-bulk|drain|wal|walwriter|init|0|0|||0
+wl-bulk|drain|wal|walwriter|normal|0|0|||0
+wl-bulk|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-bulk|drain|relation|client backend|normal|0|0|2|32768|0
+wl-bulk|drain|relation|client backend|vacuum|0|0|0|0|
+wl-queue|steady|wal|walwriter|normal|67|10977280|||67
+wl-queue|steady|wal|client backend|normal|2|73728|||2
+wl-queue|steady|relation|client backend|bulkread|0|0|||
+wl-queue|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-queue|steady|relation|client backend|vacuum|0|0|0|0|
+wl-queue|steady|temp relation|client backend|normal|0|0|0|0|
+wl-queue|steady|wal|client backend|init|0|0|||0
+wl-queue|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-queue|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-queue|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-queue|steady|wal|autovacuum launcher|init|0|0|||0
+wl-queue|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-queue|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-queue|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-queue|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-queue|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-queue|steady|wal|autovacuum worker|init|0|0|||0
+wl-queue|steady|wal|autovacuum worker|normal|0|0|||0
+wl-queue|steady|relation|background worker|bulkread|0|0|||
+wl-queue|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-queue|steady|relation|background worker|init|0|0|0|0|0
+wl-queue|steady|relation|background worker|normal|0|0|0|0|0
+wl-queue|steady|relation|background worker|vacuum|0|0|0|0|
+wl-queue|steady|temp relation|background worker|normal|0|0|0|0|
+wl-queue|steady|wal|background worker|init|0|0|||0
+wl-queue|steady|wal|background worker|normal|0|0|||0
+wl-queue|steady|relation|walsender|bulkread|0|0|||
+wl-queue|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-queue|steady|relation|walsender|init|0|0|0|0|0
+wl-queue|steady|relation|walsender|normal|0|0|0|0|0
+wl-queue|steady|relation|walsender|vacuum|0|0|0|0|
+wl-queue|steady|temp relation|walsender|normal|0|0|0|0|
+wl-queue|steady|wal|walsender|init|0|0|||0
+wl-queue|steady|wal|walsender|normal|0|0|||0
+wl-queue|steady|relation|slotsync worker|bulkread|0|0|||
+wl-queue|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-queue|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-queue|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-queue|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-queue|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-queue|steady|wal|slotsync worker|init|0|0|||0
+wl-queue|steady|wal|slotsync worker|normal|0|0|||0
+wl-queue|steady|relation|standalone backend|bulkread|0|0|||
+wl-queue|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-queue|steady|relation|standalone backend|init|0|0|0|0|0
+wl-queue|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-queue|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-queue|steady|wal|standalone backend|init|0|0|||0
+wl-queue|steady|wal|standalone backend|normal|0|0|||0
+wl-queue|steady|relation|background writer|init|0|0|||0
+wl-queue|steady|relation|background writer|normal|0|0|||0
+wl-queue|steady|wal|background writer|init|0|0|||0
+wl-queue|steady|wal|background writer|normal|0|0|||0
+wl-queue|steady|relation|checkpointer|init|0|0|||0
+wl-queue|steady|relation|checkpointer|normal|0|0|||0
+wl-queue|steady|wal|checkpointer|init|0|0|||0
+wl-queue|steady|wal|checkpointer|normal|0|0|||0
+wl-queue|steady|relation|io worker|bulkread|0|0|||
+wl-queue|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-queue|steady|relation|io worker|init|0|0|0|0|0
+wl-queue|steady|relation|io worker|normal|0|0|0|0|0
+wl-queue|steady|relation|io worker|vacuum|0|0|0|0|
+wl-queue|steady|temp relation|io worker|normal|0|0|0|0|
+wl-queue|steady|wal|io worker|init|0|0|||0
+wl-queue|steady|wal|io worker|normal|0|0|||0
+wl-queue|steady|relation|startup|bulkread|0|0|||
+wl-queue|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-queue|steady|relation|startup|init|0|0|0|0|0
+wl-queue|steady|relation|startup|normal|0|0|0|0|0
+wl-queue|steady|relation|startup|vacuum|0|0|0|0|
+wl-queue|steady|wal|startup|init|0|0|||0
+wl-queue|steady|wal|startup|normal|0|0|||0
+wl-queue|steady|wal|walreceiver|init|0|0|||0
+wl-queue|steady|wal|walreceiver|normal|0|0|||0
+wl-queue|steady|wal|walsummarizer|init|0|0|||0
+wl-queue|steady|wal|walsummarizer|normal|0|0|||0
+wl-queue|steady|wal|walwriter|init|0|0|||0
+wl-queue|steady|relation|client backend|normal|0|0|1217|9986048|0
+wl-queue|steady|relation|client backend|init|0|0|0|0|0
+wl-queue|drain|relation|checkpointer|normal|1229|10067968|||12
+wl-queue|drain|wal|client backend|normal|1|16384|||1
+wl-queue|drain|wal|checkpointer|normal|1|8192|||1
+wl-queue|drain|relation|client backend|bulkread|0|0|||
+wl-queue|drain|relation|client backend|init|0|0|0|0|0
+wl-queue|drain|temp relation|client backend|normal|0|0|0|0|
+wl-queue|drain|wal|client backend|init|0|0|||0
+wl-queue|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-queue|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-queue|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-queue|drain|wal|autovacuum launcher|init|0|0|||0
+wl-queue|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-queue|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-queue|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-queue|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-queue|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-queue|drain|wal|autovacuum worker|init|0|0|||0
+wl-queue|drain|wal|autovacuum worker|normal|0|0|||0
+wl-queue|drain|relation|background worker|bulkread|0|0|||
+wl-queue|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-queue|drain|relation|background worker|init|0|0|0|0|0
+wl-queue|drain|relation|background worker|normal|0|0|0|0|0
+wl-queue|drain|relation|background worker|vacuum|0|0|0|0|
+wl-queue|drain|temp relation|background worker|normal|0|0|0|0|
+wl-queue|drain|wal|background worker|init|0|0|||0
+wl-queue|drain|wal|background worker|normal|0|0|||0
+wl-queue|drain|relation|walsender|bulkread|0|0|||
+wl-queue|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-queue|drain|relation|walsender|init|0|0|0|0|0
+wl-queue|drain|relation|walsender|normal|0|0|0|0|0
+wl-queue|drain|relation|walsender|vacuum|0|0|0|0|
+wl-queue|drain|temp relation|walsender|normal|0|0|0|0|
+wl-queue|drain|wal|walsender|init|0|0|||0
+wl-queue|drain|wal|walsender|normal|0|0|||0
+wl-queue|drain|relation|slotsync worker|bulkread|0|0|||
+wl-queue|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-queue|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-queue|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-queue|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-queue|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-queue|drain|wal|slotsync worker|init|0|0|||0
+wl-queue|drain|wal|slotsync worker|normal|0|0|||0
+wl-queue|drain|relation|standalone backend|bulkread|0|0|||
+wl-queue|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-queue|drain|relation|standalone backend|init|0|0|0|0|0
+wl-queue|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-queue|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-queue|drain|wal|standalone backend|init|0|0|||0
+wl-queue|drain|wal|standalone backend|normal|0|0|||0
+wl-queue|drain|relation|background writer|init|0|0|||0
+wl-queue|drain|relation|background writer|normal|0|0|||0
+wl-queue|drain|wal|background writer|init|0|0|||0
+wl-queue|drain|wal|background writer|normal|0|0|||0
+wl-queue|drain|relation|checkpointer|init|0|0|||0
+wl-queue|drain|wal|checkpointer|init|0|0|||0
+wl-queue|drain|relation|io worker|bulkread|0|0|||
+wl-queue|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-queue|drain|relation|io worker|init|0|0|0|0|0
+wl-queue|drain|relation|io worker|normal|0|0|0|0|0
+wl-queue|drain|relation|io worker|vacuum|0|0|0|0|
+wl-queue|drain|temp relation|io worker|normal|0|0|0|0|
+wl-queue|drain|wal|io worker|init|0|0|||0
+wl-queue|drain|wal|io worker|normal|0|0|||0
+wl-queue|drain|relation|startup|bulkread|0|0|||
+wl-queue|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-queue|drain|relation|startup|init|0|0|0|0|0
+wl-queue|drain|relation|startup|normal|0|0|0|0|0
+wl-queue|drain|relation|startup|vacuum|0|0|0|0|
+wl-queue|drain|wal|startup|init|0|0|||0
+wl-queue|drain|wal|startup|normal|0|0|||0
+wl-queue|drain|wal|walreceiver|init|0|0|||0
+wl-queue|drain|wal|walreceiver|normal|0|0|||0
+wl-queue|drain|wal|walsummarizer|init|0|0|||0
+wl-queue|drain|wal|walsummarizer|normal|0|0|||0
+wl-queue|drain|wal|walwriter|init|0|0|||0
+wl-queue|drain|wal|walwriter|normal|0|0|||0
+wl-queue|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-queue|drain|relation|client backend|normal|0|0|2|32768|0
+wl-queue|drain|relation|client backend|vacuum|0|0|0|0|
+wl-sort|steady|wal|client backend|normal|1|40960|||1
+wl-sort|steady|relation|client backend|bulkread|0|0|||
+wl-sort|steady|relation|client backend|init|0|0|0|0|0
+wl-sort|steady|relation|client backend|normal|0|0|3|24576|0
+wl-sort|steady|relation|client backend|vacuum|0|0|0|0|
+wl-sort|steady|temp relation|client backend|normal|0|0|0|0|
+wl-sort|steady|wal|client backend|init|0|0|||0
+wl-sort|steady|relation|autovacuum launcher|bulkread|0|0|||
+wl-sort|steady|relation|autovacuum launcher|init|0|0|0|0|0
+wl-sort|steady|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-sort|steady|wal|autovacuum launcher|init|0|0|||0
+wl-sort|steady|wal|autovacuum launcher|normal|0|0|||0
+wl-sort|steady|relation|autovacuum worker|bulkread|0|0|||
+wl-sort|steady|relation|autovacuum worker|init|0|0|0|0|0
+wl-sort|steady|relation|autovacuum worker|normal|0|0|0|0|0
+wl-sort|steady|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-sort|steady|wal|autovacuum worker|init|0|0|||0
+wl-sort|steady|wal|autovacuum worker|normal|0|0|||0
+wl-sort|steady|relation|background worker|bulkread|0|0|||
+wl-sort|steady|relation|background worker|bulkwrite|0|0|0|0|
+wl-sort|steady|relation|background worker|init|0|0|0|0|0
+wl-sort|steady|relation|background worker|normal|0|0|0|0|0
+wl-sort|steady|relation|background worker|vacuum|0|0|0|0|
+wl-sort|steady|temp relation|background worker|normal|0|0|0|0|
+wl-sort|steady|wal|background worker|init|0|0|||0
+wl-sort|steady|wal|background worker|normal|0|0|||0
+wl-sort|steady|relation|walsender|bulkread|0|0|||
+wl-sort|steady|relation|walsender|bulkwrite|0|0|0|0|
+wl-sort|steady|relation|walsender|init|0|0|0|0|0
+wl-sort|steady|relation|walsender|normal|0|0|0|0|0
+wl-sort|steady|relation|walsender|vacuum|0|0|0|0|
+wl-sort|steady|temp relation|walsender|normal|0|0|0|0|
+wl-sort|steady|wal|walsender|init|0|0|||0
+wl-sort|steady|wal|walsender|normal|0|0|||0
+wl-sort|steady|relation|slotsync worker|bulkread|0|0|||
+wl-sort|steady|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-sort|steady|relation|slotsync worker|init|0|0|0|0|0
+wl-sort|steady|relation|slotsync worker|normal|0|0|0|0|0
+wl-sort|steady|relation|slotsync worker|vacuum|0|0|0|0|
+wl-sort|steady|temp relation|slotsync worker|normal|0|0|0|0|
+wl-sort|steady|wal|slotsync worker|init|0|0|||0
+wl-sort|steady|wal|slotsync worker|normal|0|0|||0
+wl-sort|steady|relation|standalone backend|bulkread|0|0|||
+wl-sort|steady|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-sort|steady|relation|standalone backend|init|0|0|0|0|0
+wl-sort|steady|relation|standalone backend|normal|0|0|0|0|0
+wl-sort|steady|relation|standalone backend|vacuum|0|0|0|0|
+wl-sort|steady|wal|standalone backend|init|0|0|||0
+wl-sort|steady|wal|standalone backend|normal|0|0|||0
+wl-sort|steady|relation|background writer|init|0|0|||0
+wl-sort|steady|relation|background writer|normal|0|0|||0
+wl-sort|steady|wal|background writer|init|0|0|||0
+wl-sort|steady|wal|background writer|normal|0|0|||0
+wl-sort|steady|relation|checkpointer|init|0|0|||0
+wl-sort|steady|relation|checkpointer|normal|0|0|||0
+wl-sort|steady|wal|checkpointer|init|0|0|||0
+wl-sort|steady|wal|checkpointer|normal|0|0|||0
+wl-sort|steady|relation|io worker|bulkread|0|0|||
+wl-sort|steady|relation|io worker|bulkwrite|0|0|0|0|
+wl-sort|steady|relation|io worker|init|0|0|0|0|0
+wl-sort|steady|relation|io worker|normal|0|0|0|0|0
+wl-sort|steady|relation|io worker|vacuum|0|0|0|0|
+wl-sort|steady|temp relation|io worker|normal|0|0|0|0|
+wl-sort|steady|wal|io worker|init|0|0|||0
+wl-sort|steady|wal|io worker|normal|0|0|||0
+wl-sort|steady|relation|startup|bulkread|0|0|||
+wl-sort|steady|relation|startup|bulkwrite|0|0|0|0|
+wl-sort|steady|relation|startup|init|0|0|0|0|0
+wl-sort|steady|relation|startup|normal|0|0|0|0|0
+wl-sort|steady|relation|startup|vacuum|0|0|0|0|
+wl-sort|steady|wal|startup|init|0|0|||0
+wl-sort|steady|wal|startup|normal|0|0|||0
+wl-sort|steady|wal|walreceiver|init|0|0|||0
+wl-sort|steady|wal|walreceiver|normal|0|0|||0
+wl-sort|steady|wal|walsummarizer|init|0|0|||0
+wl-sort|steady|wal|walsummarizer|normal|0|0|||0
+wl-sort|steady|wal|walwriter|init|0|0|||0
+wl-sort|steady|wal|walwriter|normal|0|0|||0
+wl-sort|steady|relation|client backend|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|checkpointer|normal|8|65536|||7
+wl-sort|drain|wal|client backend|normal|1|24576|||1
+wl-sort|drain|wal|checkpointer|normal|1|8192|||1
+wl-sort|drain|relation|client backend|bulkread|0|0|||
+wl-sort|drain|relation|client backend|init|0|0|0|0|0
+wl-sort|drain|temp relation|client backend|normal|0|0|0|0|
+wl-sort|drain|wal|client backend|init|0|0|||0
+wl-sort|drain|relation|autovacuum launcher|bulkread|0|0|||
+wl-sort|drain|relation|autovacuum launcher|init|0|0|0|0|0
+wl-sort|drain|relation|autovacuum launcher|normal|0|0|0|0|0
+wl-sort|drain|wal|autovacuum launcher|init|0|0|||0
+wl-sort|drain|wal|autovacuum launcher|normal|0|0|||0
+wl-sort|drain|relation|autovacuum worker|bulkread|0|0|||
+wl-sort|drain|relation|autovacuum worker|init|0|0|0|0|0
+wl-sort|drain|relation|autovacuum worker|normal|0|0|0|0|0
+wl-sort|drain|relation|autovacuum worker|vacuum|0|0|0|0|
+wl-sort|drain|wal|autovacuum worker|init|0|0|||0
+wl-sort|drain|wal|autovacuum worker|normal|0|0|||0
+wl-sort|drain|relation|background worker|bulkread|0|0|||
+wl-sort|drain|relation|background worker|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|background worker|init|0|0|0|0|0
+wl-sort|drain|relation|background worker|normal|0|0|0|0|0
+wl-sort|drain|relation|background worker|vacuum|0|0|0|0|
+wl-sort|drain|temp relation|background worker|normal|0|0|0|0|
+wl-sort|drain|wal|background worker|init|0|0|||0
+wl-sort|drain|wal|background worker|normal|0|0|||0
+wl-sort|drain|relation|walsender|bulkread|0|0|||
+wl-sort|drain|relation|walsender|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|walsender|init|0|0|0|0|0
+wl-sort|drain|relation|walsender|normal|0|0|0|0|0
+wl-sort|drain|relation|walsender|vacuum|0|0|0|0|
+wl-sort|drain|temp relation|walsender|normal|0|0|0|0|
+wl-sort|drain|wal|walsender|init|0|0|||0
+wl-sort|drain|wal|walsender|normal|0|0|||0
+wl-sort|drain|relation|slotsync worker|bulkread|0|0|||
+wl-sort|drain|relation|slotsync worker|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|slotsync worker|init|0|0|0|0|0
+wl-sort|drain|relation|slotsync worker|normal|0|0|0|0|0
+wl-sort|drain|relation|slotsync worker|vacuum|0|0|0|0|
+wl-sort|drain|temp relation|slotsync worker|normal|0|0|0|0|
+wl-sort|drain|wal|slotsync worker|init|0|0|||0
+wl-sort|drain|wal|slotsync worker|normal|0|0|||0
+wl-sort|drain|relation|standalone backend|bulkread|0|0|||
+wl-sort|drain|relation|standalone backend|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|standalone backend|init|0|0|0|0|0
+wl-sort|drain|relation|standalone backend|normal|0|0|0|0|0
+wl-sort|drain|relation|standalone backend|vacuum|0|0|0|0|
+wl-sort|drain|wal|standalone backend|init|0|0|||0
+wl-sort|drain|wal|standalone backend|normal|0|0|||0
+wl-sort|drain|relation|background writer|init|0|0|||0
+wl-sort|drain|relation|background writer|normal|0|0|||0
+wl-sort|drain|wal|background writer|init|0|0|||0
+wl-sort|drain|wal|background writer|normal|0|0|||0
+wl-sort|drain|relation|checkpointer|init|0|0|||0
+wl-sort|drain|wal|checkpointer|init|0|0|||0
+wl-sort|drain|relation|io worker|bulkread|0|0|||
+wl-sort|drain|relation|io worker|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|io worker|init|0|0|0|0|0
+wl-sort|drain|relation|io worker|normal|0|0|0|0|0
+wl-sort|drain|relation|io worker|vacuum|0|0|0|0|
+wl-sort|drain|temp relation|io worker|normal|0|0|0|0|
+wl-sort|drain|wal|io worker|init|0|0|||0
+wl-sort|drain|wal|io worker|normal|0|0|||0
+wl-sort|drain|relation|startup|bulkread|0|0|||
+wl-sort|drain|relation|startup|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|startup|init|0|0|0|0|0
+wl-sort|drain|relation|startup|normal|0|0|0|0|0
+wl-sort|drain|relation|startup|vacuum|0|0|0|0|
+wl-sort|drain|wal|startup|init|0|0|||0
+wl-sort|drain|wal|startup|normal|0|0|||0
+wl-sort|drain|wal|walreceiver|init|0|0|||0
+wl-sort|drain|wal|walreceiver|normal|0|0|||0
+wl-sort|drain|wal|walsummarizer|init|0|0|||0
+wl-sort|drain|wal|walsummarizer|normal|0|0|||0
+wl-sort|drain|wal|walwriter|init|0|0|||0
+wl-sort|drain|wal|walwriter|normal|0|0|||0
+wl-sort|drain|relation|client backend|bulkwrite|0|0|0|0|
+wl-sort|drain|relation|client backend|normal|0|0|2|32768|0
+wl-sort|drain|relation|client backend|vacuum|0|0|0|0|

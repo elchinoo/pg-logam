@@ -1,0 +1,7 @@
+== mode=ttl, 6 cycles, shared_buffers=16MB ==
+NOTICE:  table "ttl_t" does not exist, skipping
+heap                               table=  54 MB  live= 300000 rows  written= 303 MB + extended=  67 MB =  370 MB  (61 MB/cycle)
+logam append-only (recycle off)    table= 122 MB  live= 300000 rows  written= 367 MB + extended= 122 MB =  489 MB  (81 MB/cycle)
+logam recycling (default)          table=  54 MB  live= 300000 rows  written= 303 MB + extended=  54 MB =  357 MB  (59 MB/cycle)
+logam + sparse reuse >= 50% empty  table=  54 MB  live= 300000 rows  written= 310 MB + extended=  54 MB =  364 MB  (60 MB/cycle)
+logam + sparse reuse >= 70% empty  table=  54 MB  live= 300000 rows  written= 309 MB + extended=  54 MB =  363 MB  (60 MB/cycle)

@@ -1,0 +1,3 @@
+tools/verify-postgres.sh
+PostgreSQL source matches the consolidated patch and archived patch series.
+Stock reconstruction matches the extracted 19.0 release archive.

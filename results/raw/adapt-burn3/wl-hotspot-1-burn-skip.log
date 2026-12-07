@@ -1,0 +1,28 @@
+# 0B staged runner: workloads=[wl-hotspot-1-burn] treatments=[heap:100 heap:90] reps=1
+# rows=200000 steady_ops=10000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.bp33JN
+ERROR:  relation "wt_burn" already exists
+CONTEXT:  SQL statement "CREATE TABLE wt_burn (n bigint)"
+PL/pgSQL function wl_pre(text,integer,bigint,integer) line 5 at SQL statement
+ERROR:  relation "wt" does not exist
+LINE 1: (SELECT count(*) FROM wt)
+                              ^
+QUERY:  (SELECT count(*) FROM wt)
+CONTEXT:  PL/pgSQL function wl_steady(bigint,integer) line 2 during statement block local variable initialization
+SQL statement "SELECT wl_steady(ops, plen)"
+PL/pgSQL function wl_ramp(bigint,integer) line 3 at PERFORM
+ERROR:  relation "wt" does not exist
+LINE 1: (SELECT count(*) FROM wt)
+                              ^
+QUERY:  (SELECT count(*) FROM wt)
+CONTEXT:  PL/pgSQL function wl_steady(bigint,integer) line 2 during statement block local variable initialization
+ERROR:  relation "wt" does not exist
+LINE 1: SELECT pg_relation_size('wt') / GREATEST((SELECT count(*) FR...
+                                ^
+ERROR:  relation "wt" does not exist
+LINE 1: SELECT pg_relation_size('wt')
+                                ^
+# summary (median of 1 reps; per-op values = totals / ops)
+workload           treatment  logical_KB     WAL_B/op    writes/op    sect_B/op   WALdrain_B  sectdrain_B   avgrow_B hot_ratio newpage/op
+wl-hotspot-1-burn  heap:100         1953          841            0         3808        10768      5439488        260     0.20       0.82
+wl-hotspot-1-burn  heap:90          1953            3            0            6        10552       397312          0     0.00       0.00
+# done

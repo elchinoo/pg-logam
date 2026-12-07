@@ -100,3 +100,24 @@ jobs:
           # the enospc area uses passwordless sudo for loop mounts when udisks is absent (CI case)
           sudo -n true
           PG_CONFIGS="$PGCS" test/qualify.sh
+
+  research-core:
+    name: Vendored PostgreSQL 19 research core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex libreadline-dev zlib1g-dev pkg-config
+      - name: Verify source provenance and build PostgreSQL
+        run: |
+          make verify-postgres
+          JOBS="$(nproc)" make postgres
+      - name: Run PostgreSQL regression tests
+        run: make -C build/postgres/heapnd/src/test/regress check
+      - name: Run core smoke tests
+        run: |
+          for check in stamp coord bulk dir fdp; do
+            sh "test/core/$check-test.sh"
+          done

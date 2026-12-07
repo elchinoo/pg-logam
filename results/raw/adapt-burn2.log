@@ -1,0 +1,9 @@
+# Phase 7.3 adaptive decay: rows=200000 ops=10000 reps=1 hot=2000 out=/tmp/adapt-burn2
+# workloads: wl-hotspot-1-burn ; parity_window=5000 burn_window=3000
+# done wl-hotspot-1-burn skip (04:24:31)
+# done wl-hotspot-1-burn refB-ff75 (04:26:57)
+# done wl-hotspot-1-burn refC-ff75 (04:29:24)
+# done wl-hotspot-1-burn learned-fixed-ff75 (04:31:50)
+# done wl-hotspot-1-burn learned-adapt-ff75 (04:34:18)
+# all raw rows: /tmp/adapt-burn2/all.csv ; per-run logs: /tmp/adapt-burn2/*.log
+# adapt driver done

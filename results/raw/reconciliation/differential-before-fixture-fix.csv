@@ -1,0 +1,10 @@
+stock|wl-insert|8ab59fc908f9cb3a3d4bcb3c14d49029|1000|t
+stock|wl-upd-uni|c9b9bb6c8a4a5187b018fcbd59de8ef5|5000|t
+stock|wl-hotspot-1|6361ae564bd9a78352092083ebb627bb|5000|t
+stock|wl-bulk|288f5d349776f79065b1ec98df7bb0de|5000|t
+stock|wl-queue|c3d75596ec084cf1b8121ae415bcf252|1000|t
+heapnd|wl-insert|8ab59fc908f9cb3a3d4bcb3c14d49029|1000|t
+heapnd|wl-upd-uni|212dab1dba032048eac72276134afd2b|5000|t
+heapnd|wl-hotspot-1|6361ae564bd9a78352092083ebb627bb|5000|t
+heapnd|wl-bulk|288f5d349776f79065b1ec98df7bb0de|5000|t
+heapnd|wl-queue|c3d75596ec084cf1b8121ae415bcf252|1000|t

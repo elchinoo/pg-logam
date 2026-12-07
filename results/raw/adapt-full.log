@@ -1,0 +1,7 @@
+# Phase 7.3 adaptive decay: rows=200000 ops=20000 reps=3 hot=2000 out=/tmp/adapt-raw
+# workloads: wl-hotspot-1 wl-hotspot-1-burn ; parity_window=5000 burn_window=4000
+# done wl-hotspot-1 skip (02:49:26)
+# done wl-hotspot-1 refB-ff75 (03:03:10)
+# done wl-hotspot-1 learned-fixed-ff75 (03:16:57)
+# done wl-hotspot-1 learned-adapt-ff75 (03:30:43)
+# done wl-hotspot-1-burn skip (04:05:23)

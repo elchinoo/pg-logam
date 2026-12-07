@@ -1,0 +1,4 @@
+workload|treatment|rep|ops|logical_bytes|avg_row_bytes|wal_steady|writes_steady|wb_bytes_steady|sectors_steady|wal_drain|writes_drain|sectors_drain|ins|upd|del|hot|newpage|dead_delta|rel_bytes|vm_av|vm_af
+wl-upd-uni|heap:100|1|20000|4000000|277|61294776|3791|61333504|122736|672|7132|114648|0|19844|0|3644|16200|19844|55574528|-1|-1
+wl-upd-uni|heap:100|2|20000|4000000|277|61555872|3699|61571072|122472|728|7163|115160|0|19997|0|3586|16411|19997|55574528|-1|-1
+wl-upd-uni|heap:100|3|20000|4000000|277|61561328|3678|61571072|122640|672|7161|115168|0|20115|0|3682|16433|20115|55574528|-1|-1

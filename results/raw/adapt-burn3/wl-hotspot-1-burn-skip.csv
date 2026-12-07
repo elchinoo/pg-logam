@@ -1,0 +1,3 @@
+workload|treatment|rep|ops|logical_bytes|avg_row_bytes|wal_steady|writes_steady|wb_bytes_steady|sectors_steady|wal_drain|writes_drain|sectors_drain|ins|upd|del|hot|newpage|dead_delta|rel_bytes|vm_av|vm_af
+wl-hotspot-1-burn|heap:100|1|10000|2000000|260|8416856|765|8511488|74384|10768|618|10624|0|10172|0|2013|8159|10155|52174848|-1|-1
+wl-hotspot-1-burn|heap:90|1|10000|2000000||37720|1|49152|128|10552|12|776|0|0|0|0|0|0||-1|-1

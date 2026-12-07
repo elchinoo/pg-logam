@@ -1,0 +1,9 @@
+NOTICE:  table "wt" does not exist, skipping
+# stock wl-hotspot-1-burn fp=9c4b6581b991fc647595398ad2909939|5000 vh=skip
+NOTICE:  table "wt" does not exist, skipping
+# heapnd wl-hotspot-1-burn fp=9c4b6581b991fc647595398ad2909939|5000 vh=t
+# == differential comparison ==
+workload           fp-equal count-eq verify_heap
+wl-hotspot-1-burn      PASS     PASS        PASS
+PASS differential: fingerprints identical, verify_heap clean
+# raw: /proj/pgsql/pg-logam/build/validation/differential-burn/raw.csv

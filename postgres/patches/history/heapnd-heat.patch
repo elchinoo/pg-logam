@@ -1,0 +1,260 @@
+--- pg19-heapnd-p123456789/src/include/access/heapnd_coord.h	2026-12-02 02:24:54.537105420 +0800
++++ pg19-heapnd-src/src/include/access/heapnd_coord.h	2026-12-02 02:22:53.442420636 +0800
+@@ -70,6 +70,30 @@
+ #define HEAPND_LANE_HELD		2	/* published batch range (ACTIVE) */
+ #define HEAPND_LANE_INACTIVE	3	/* reusable candidate range (plan-04 6.5) */
+ 
++/*
++ * L1 region-heat telemetry (Phase 7.4, measurement only).  Per relation,
++ * a small array of per-64-block region counters, lazy-decayed by activity-
++ * clock epochs.  Spatial analysis only: NOTHING in the allocator, the
++ * classifier or lane management reads these counters; they exist to answer
++ * "which physical regions actually receive update activity" without the
++ * spatial aliasing of classification decisions (region heat is not tuple
++ * heat).  Slot allocation is modulo HEAPND_REGIONS_PER_REL; collisions
++ * overwrite (acceptable for bounded benchmark tables, documented).
++ */
++#define HEAPND_REGIONS_PER_REL	128
++#define HEAPND_REGION_BLOCKS	64
++#define HEAPND_HEAT_EPOCH_XIDS	10000	/* one decay epoch per 10k clock XIDs */
++#define HEAPND_HEAT_MAX		255
++
++typedef struct HeapndRegion
++{
++	BlockNumber region;			/* region base block, InvalidBlockNumber = unused */
++	uint32		epoch;			/* last decay epoch (lazy decay) */
++	uint16		heat;			/* saturating counter, shifted down per epoch */
++	uint8		flags;
++	uint8		pad;
++} HeapndRegion;
++
+ /* bounded attempts for candidate activation before extension (plan-04) */
+ #define HEAPND_COORD_MAX_ATTEMPTS	8
+ 
+@@ -89,6 +113,7 @@
+ 	RelFileLocator locator;		/* hash key = generation identity */
+ 	uint64		epoch;			/* create/evict epoch (ABA guard) */
+ 	HeapndLane	lanes[HEAPND_NUM_CLASSES][HEAPND_COORD_MAX_LANES];
++	HeapndRegion regions[HEAPND_REGIONS_PER_REL];	/* L1 telemetry */
+ } HeapndRelEntry;
+ 
+ typedef struct HeapndCoordHeader
+@@ -110,6 +135,8 @@
+ extern int	heapnd_coord_max_relations;
+ extern int	heapnd_max_reserved_pages;
+ extern bool heapnd_coord_trace;
++extern bool heapnd_heat;
++extern bool heapnd_heat_dump;
+ 
+ /* claim a free lane for (locator, oclass); false -> caller falls back */
+ extern bool heapnd_coord_claim(RelFileLocator locator, int oclass,
+@@ -150,4 +177,16 @@
+ extern bool heapnd_coord_validate(RelFileLocator locator, int oclass,
+ 								  uint64 rsvid, uint64 token);
+ 
++/*
++ * L1 telemetry (measurement only, Phase 7.4): record an update event on a
++ * block's 64-block region.  Called only from the stamp-mode update path
++ * when heapnd.heat=on; never read back by the allocator.
++ */
++extern void heapnd_heat_touch(RelFileLocator locator, BlockNumber block,
++							  uint32 epoch_clock);
++/* dump every tracked region of every relation as structured LOG lines */
++extern void heapnd_heat_dump_all(void);
++/* heapnd.heat_dump assign hook: dump then reset to off */
++extern void heapnd_heat_dump_assign(bool newval, void *extra);
++
+ #endif							/* HEAPND_COORD_H */
+--- pg19-heapnd-p123456789/src/backend/access/heap/heapnd_coord.c	2026-12-02 02:28:07.705534343 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapnd_coord.c	2026-12-02 02:20:48.344327598 +0800
+@@ -26,6 +26,8 @@
+ int			heapnd_coord_max_relations = 256;
+ int			heapnd_max_reserved_pages = 8192;
+ bool		heapnd_coord_trace = false;
++bool		heapnd_heat = false;
++bool		heapnd_heat_dump = false;
+ 
+ static HeapndCoordHeader *heapnd_hdr = NULL;
+ static HTAB *heapnd_rels = NULL;
+@@ -123,6 +125,13 @@
+ 					lane->first = InvalidBlockNumber;
+ 					lane->npages = 0;
+ 				}
++			for (l = 0; l < HEAPND_REGIONS_PER_REL; l++)
++			{
++				entry->regions[l].region = InvalidBlockNumber;
++				entry->regions[l].heat = 0;
++				entry->regions[l].epoch = 0;
++				entry->regions[l].flags = 0;
++			}
+ 		}
+ 		return entry;
+ 	}
+@@ -665,3 +674,107 @@
+ 				(errmsg("heapnd coord: exit cleanup released %d lane(s) for procslot %d",
+ 						nreleased, MyProcNumber)));
+ }
++
++/*
++ * heapnd_heat_touch
++ *
++ * L1 telemetry (measurement only): increment the saturating heat counter of
++ * the 64-block region containing block, with lazy epoch decay on access.
++ * epoch_clock is the caller's activity-clock sample (XIDs); one decay epoch
++ * is HEAPND_HEAT_EPOCH_XIDS clock units.  Slot = region base modulo
++ * HEAPND_REGIONS_PER_REL; collisions overwrite (bounded benchmark tables,
++ * documented aliasing).  Never read by the allocator.
++ */
++void
++heapnd_heat_touch(RelFileLocator locator, BlockNumber block, uint32 epoch_clock)
++{
++	HeapndRelEntry *entry;
++	HeapndRegion *r;
++	uint32		epoch = epoch_clock / HEAPND_HEAT_EPOCH_XIDS;
++	int			slot;
++
++	if (!heapnd_coord || !heapnd_hdr || block == InvalidBlockNumber)
++		return;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = heapnd_entry_lookup(locator, false, NULL);
++	if (!entry)
++	{
++		LWLockRelease(&heapnd_hdr->lock);
++		return;
++	}
++
++	slot = (int) ((block / HEAPND_REGION_BLOCKS) % HEAPND_REGIONS_PER_REL);
++	r = &entry->regions[slot];
++	if (r->region != (block / HEAPND_REGION_BLOCKS) * HEAPND_REGION_BLOCKS)
++	{
++		/* unused or colliding slot: (re)assign */
++		r->region = (block / HEAPND_REGION_BLOCKS) * HEAPND_REGION_BLOCKS;
++		r->epoch = epoch;
++		r->heat = 0;
++		r->flags = 0;
++	}
++	else if (epoch > r->epoch)
++	{
++		uint32		elapsed = epoch - r->epoch;
++
++		if (elapsed >= 8)
++			r->heat = 0;
++		else
++			r->heat >>= elapsed;
++		r->epoch = epoch;
++	}
++	if (r->heat < HEAPND_HEAT_MAX)
++		r->heat++;
++	LWLockRelease(&heapnd_hdr->lock);
++}
++
++/*
++ * heapnd_heat_dump_all
++ *
++ * Emit every tracked region of every relation as a structured LOG line,
++ * the established introspection channel of the prototype suites.  Invoked
++ * from the heapnd.heat_dump GUC assign hook.
++ */
++void
++heapnd_heat_dump_all(void)
++{
++	HASH_SEQ_STATUS seq;
++	HeapndRelEntry *entry;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	hash_seq_init(&seq, heapnd_rels);
++	while ((entry = hash_seq_search(&seq)) != NULL)
++	{
++		int			i;
++
++		for (i = 0; i < HEAPND_REGIONS_PER_REL; i++)
++		{
++			HeapndRegion *r = &entry->regions[i];
++
++			if (r->region == InvalidBlockNumber || r->heat == 0)
++				continue;
++			ereport(LOG,
++					(errmsg("heapnd heat: rel=%u region=%u heat=%u epoch=%u",
++							entry->locator.relNumber, r->region, r->heat, r->epoch)));
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++}
++
++/*
++ * heapnd.heat_dump assign hook: emit the map, then reset to off so that
++ * repeated SET heapnd.heat_dump=on produces a fresh dump each time.
++ */
++void
++heapnd_heat_dump_assign(bool newval, void *extra)
++{
++	if (newval)
++	{
++		heapnd_heat_dump_all();
++		heapnd_heat_dump = false;
++	}
++}
+--- pg19-heapnd-p123456789/src/backend/access/heap/heapam.c	2026-12-02 02:24:34.509635729 +0800
++++ pg19-heapnd-src/src/backend/access/heap/heapam.c	2026-12-02 02:21:28.823669621 +0800
+@@ -34,6 +34,7 @@
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+ #include "access/hio.h"
++#include "access/heapnd_coord.h"
+ #include "access/heapnd_stamp.h"
+ #include "access/multixact.h"
+ #include "access/subtrans.h"
+@@ -4386,6 +4387,15 @@
+ 	 */
+ 	if (heapnd_stamp_mode != HEAPND_STAMP_MODE_OFF)
+ 		heapnd_stamp_set(heaptup->t_data, heapnd_newstamp);
++
++	/*
++	 * L1 telemetry (measurement only, Phase 7.4): record the update on the
++	 * destination block's region.  Off the hot path unless heapnd.heat=on.
++	 */
++	if (heapnd_heat)
++		heapnd_heat_touch(relation->rd_locator, BufferGetBlockNumber(newbuf),
++						  heapnd_activity_clock_xid());
++
+ 	newpage = BufferGetPage(newbuf);
+ 
+ 	/*
+--- pg19-heapnd-p123456789/src/backend/utils/misc/guc_tables.c	2026-12-02 02:24:54.537945020 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_tables.c	2026-12-02 02:21:12.300528574 +0800
+@@ -132,6 +132,9 @@
+ extern int heapnd_coord_max_relations;
+ extern int heapnd_max_reserved_pages;
+ extern bool heapnd_coord_trace;
++extern bool heapnd_heat;
++extern bool heapnd_heat_dump;
++extern void heapnd_heat_dump_assign(bool newval, void *extra);
+ /* write-lifetime prototype variables (defined in write_placement.c) */
+ extern bool heapnd_fdp_enabled;
+ extern int heapnd_fdp_wal_lifetime;
+--- pg19-heapnd-p123456789/src/backend/utils/misc/guc_parameters.dat	2026-12-02 02:24:54.538695542 +0800
++++ pg19-heapnd-src/src/backend/utils/misc/guc_parameters.dat	2026-12-02 02:20:36.050226134 +0800
+@@ -1345,6 +1345,19 @@
+   options => 'heapnd_fdp_lifetime_options',
+ },
+ 
++{ name => 'heapnd.heat', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Track per-64-block-region update heat in the coordination shmem (L1 telemetry, measurement only).',
++  variable => 'heapnd_heat',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.heat_dump', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Dump the region-heat map to the server log when set on.',
++  variable => 'heapnd_heat_dump',
++  boot_val => 'false',
++  assign_hook => 'heapnd_heat_dump_assign',
++},
++
+ { name => 'heapnd.hot_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+   short_desc => 'Fillfactor target (percent) for hot-class pages.',
+   variable => 'heapnd_hot_fillfactor',

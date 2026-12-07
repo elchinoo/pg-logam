@@ -1,0 +1,5 @@
+shared_buffers=16MB reclaim=truncate
+== B. random-key counters: 2M keys (~150MB with PK), 8 clients, 15s ==
+update       txns=221263   1801 MB written + 1 MB extended = 1802 MB
+delta/heap   txns=222516   259 MB written + 11 MB extended = 270 MB
+delta/logam  txns=221997   259 MB written + 13 MB extended = 272 MB

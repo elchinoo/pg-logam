@@ -1,0 +1,24 @@
+# Phase 3 classifier comparison: rows=200000 ops=20000 reps=3 hot=2000 seg=25000 out=/proj/pgsql/pg-logam/results/raw/classify-corrected
+# workloads: wl-hotspot-1 wl-upd-uni wl-hotspot-moving ; sweep: 95 85 75 65 50 ; stock: heap:100 heap:95 heap:90 heap:85 heap:75 heap:65 heap:50
+# done wl-hotspot-1 skip (18:19:26)
+# done wl-hotspot-1 refB-ff95 (18:19:32)
+# done wl-hotspot-1 refB-ff85 (18:19:39)
+# done wl-hotspot-1 refB-ff75 (18:19:45)
+# done wl-hotspot-1 refB-ff65 (18:19:52)
+# done wl-hotspot-1 refB-ff50 (18:19:58)
+# done wl-hotspot-1 refC-ff75 (18:20:05)
+# done wl-hotspot-1 learned-ff95 (18:20:16)
+# done wl-hotspot-1 learned-ff85 (18:20:28)
+# done wl-hotspot-1 learned-ff75 (18:20:39)
+# done wl-hotspot-1 learned-ff65 (18:20:51)
+# done wl-hotspot-1 learned-ff50 (18:21:02)
+# done wl-upd-uni skip (18:21:30)
+# done wl-upd-uni refB-ff75 (18:21:36)
+# done wl-upd-uni refC-ff75 (18:21:44)
+# done wl-upd-uni learned-ff75 (18:21:56)
+# done wl-hotspot-moving skip (18:22:22)
+# done wl-hotspot-moving refB-ff75 (18:22:27)
+# done wl-hotspot-moving refC-ff75 (18:22:33)
+# done wl-hotspot-moving learned-ff75 (18:22:44)
+# all raw rows: /proj/pgsql/pg-logam/results/raw/classify-corrected/all.csv ; per-run logs: /proj/pgsql/pg-logam/results/raw/classify-corrected/*.log
+# classify driver done

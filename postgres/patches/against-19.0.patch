@@ -1,0 +1,2749 @@
+--- a/src/backend/access/heap/Makefile
++++ b/src/backend/access/heap/Makefile
+@@ -18,6 +18,7 @@
+ 	heapam_indexscan.o \
+ 	heapam_visibility.o \
+ 	heapam_xlog.o \
++	heapnd_coord.o \
+ 	heaptoast.o \
+ 	hio.o \
+ 	pruneheap.o \
+--- a/src/backend/access/heap/heapam.c
++++ b/src/backend/access/heap/heapam.c
+@@ -34,6 +34,8 @@
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+ #include "access/hio.h"
++#include "access/heapnd_coord.h"
++#include "access/heapnd_stamp.h"
+ #include "access/multixact.h"
+ #include "access/subtrans.h"
+ #include "access/syncscan.h"
+@@ -51,6 +53,7 @@
+ #include "storage/proc.h"
+ #include "storage/procarray.h"
+ #include "utils/datum.h"
++#include "utils/fmgroids.h"
+ #include "utils/injection_point.h"
+ #include "utils/inval.h"
+ #include "utils/spccache.h"
+@@ -113,6 +116,223 @@
+ static HeapTuple ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
+ 										bool *copy);
+ 
++/*
++ * Classifier steering (research prototype, not a product feature).
++ *
++ * heapnd_classify() derives a tuple's lifetime class from its first
++ * attribute (the benchmark workloads' bigint id), under the classifier
++ * selected by heapnd.classifier:
++ *
++ *   reference - future-knowing reference: id in [heapnd.hot_lo,
++ *               heapnd.hot_threshold] is hot.  Renamed from "oracle" to
++ *               avoid any confusion with Oracle Corp.
++ *   random    - randomized control (plan-04 section 10.4, "Reference C"):
++ *               a deterministic hash subset of approximately
++ *               heapnd.hot_threshold rows out of every heapnd.random_rows
++ *               is hot, independent of the row's actual future update
++ *               activity.  Same row-level hot budget as the reference
++ *               classifier, so any performance difference between the two
++ *               is attributable to classification accuracy, not to the
++ *               mere act of class-separated allocation.
++ */
++static int
++heapnd_classify(Relation relation, HeapTuple tup)
++{
++	bool		isnull;
++	Datum		d;
++	int64		id;
++
++	if (relation->rd_att->natts < 1 ||
++		TupleDescAttr(relation->rd_att, 0)->atttypid != INT8OID)
++		return 0;				/* cold by default */
++	d = heap_getattr(tup, 1, relation->rd_att, &isnull);
++	if (isnull)
++		return 0;
++	id = DatumGetInt64(d);
++
++	if (heapnd_classifier == HEAPND_CLASSIFIER_RANDOM)
++	{
++		uint64		h;
++
++		if (heapnd_random_rows <= 0)
++			return 0;
++		/* Knuth multiplicative hash: cheap deterministic spread of ids */
++		h = (uint64) id * UINT64CONST(2654435761);
++		return h % (uint64) heapnd_random_rows < (uint64) heapnd_hot_threshold ? 1 : 0;
++	}
++
++	return (id >= (int64) heapnd_hot_lo &&
++			id <= (int64) heapnd_hot_threshold) ? 1 : 0;
++}
++
++/*
++ * Insert-time routing override for the TTL/expiry-class prototype
++ * (Phase 7.2).  When heapnd.ttl_buckets > 0, INSERTs bypass the update-side
++ * classifier and route to expiry bucket 2 + (id % buckets), keyed off the
++ * same first bigint attribute as heapnd_classify.  The bucket assignment
++ * stands in for an application-declared expiration lifetime; it is a
++ * benchmark aid, not a product feature.
++ */
++static int
++heapnd_insert_class(Relation relation, HeapTuple tup)
++{
++	bool		isnull;
++	Datum		d;
++	int64		id;
++
++	if (heapnd_ttl_buckets <= 0)
++		return heapnd_classify(relation, tup);
++
++	if (relation->rd_att->natts < 1 ||
++		TupleDescAttr(relation->rd_att, 0)->atttypid != INT8OID)
++		return 0;
++	d = heap_getattr(tup, 1, relation->rd_att, &isnull);
++	if (isnull)
++		return 0;
++	id = DatumGetInt64(d);
++
++	return 2 + (int) (id % (int64) heapnd_ttl_buckets);
++}
++
++/*
++ * Two-bit lineage stamps (HeapND research prototype, plan-04 section 4).
++ *
++ * heapnd_stamp_compute_next() applies the single transition performed on
++ * every UPDATE:
++ *
++ *		S_new = min(3, max(0, S_old - age/window) + 1)
++ *
++ * S_old is the superseded tuple's stamp; age is the distance of its xmin
++ * behind the cluster's allocation horizon in XIDs.  The horizon is never
++ * the updater's own XID and the helper never allocates an XID.  To avoid
++ * per-tuple XidGenLock traffic (a million-row UPDATE must not take it a
++ * million times), the horizon is sampled once per top-level transaction;
++ * a cached sample that falls behind the tuple's xmin (concurrent commits
++ * after our first update) triggers one bounded resample, then a
++ * conservative classification.  Frozen or non-normal xmins yield
++ * effective score 0 (then +1 for this update); unsigned underflow is
++ * impossible by construction.
++ *
++ * The cache is backend-local and transaction-scoped; it is refreshed
++ * whenever the top-level XID changes, so no explicit reset hook is
++ * needed.
++ */
++static FullTransactionId heapnd_clock_sample;	/* valid iff topxid matches */
++static TransactionId heapnd_clock_topxid = InvalidTransactionId;
++
++static TransactionId
++heapnd_activity_clock_xid(void)
++{
++	TransactionId topxid = GetTopTransactionIdIfAny();
++
++	if (topxid == InvalidTransactionId ||
++		topxid != heapnd_clock_topxid)
++	{
++		heapnd_clock_sample = ReadNextFullTransactionId();
++		heapnd_clock_topxid = topxid;
++	}
++	return XidFromFullTransactionId(heapnd_clock_sample);
++}
++
++/*
++ * Adaptive decay window (Phase 7.3 research prototype).  In xid mode the
++ * window is a cadence threshold measured in XIDs: rows updated at least once
++ * per window climb, the rest decay.  XID burn (other database activity:
++ * vacuums, DDL, competing workloads) advances the XID clock without heapnd
++ * updates and decays stamps spuriously.  Adaptive mode measures the window
++ * in update-time instead: window_eff = heapnd.decay_window x D_hat, where
++ * D_hat is the mean XIDs per heapnd update, measured per backend every
++ * HEAPND_ADAPT_SAMPLE updates.  Until the first sample completes, the fixed
++ * heapnd.decay_window applies.  Per-backend estimates diverge when backends
++ * see non-uniform update mixes; the benchmark is single-session, and the
++ * limitation is documented in feas-11.
++ */
++#define HEAPND_ADAPT_SAMPLE	4096
++static uint64 heapnd_adapt_updates = 0;
++static TransactionId heapnd_adapt_start = InvalidTransactionId;
++static uint32 heapnd_adapt_window = 0;
++
++static uint8
++heapnd_stamp_compute_next(const HeapTupleHeaderData *oldhdr)
++{
++	uint8		sold = heapnd_stamp_get(oldhdr);
++	TransactionId xmin;
++	TransactionId clock;
++	uint32		decay;
++
++	if (heapnd_decay_mode == HEAPND_DECAY_NONE)
++		return Min(sold + 1, HEAPND_STAMP_MAX);
++
++	/* Frozen or non-normal xmin: effective score 0 (plan-04 section 4.2). */
++	if (HeapTupleHeaderXminFrozen(oldhdr))
++		return 1;
++	xmin = HeapTupleHeaderGetRawXmin(oldhdr);
++	if (!TransactionIdIsNormal(xmin))
++		return 1;
++
++	clock = heapnd_activity_clock_xid();
++	if (TransactionIdPrecedes(clock, xmin))
++	{
++		/*
++		 * Stale sample: the tuple's xmin is newer than our cached horizon
++		 * (concurrent activity since this transaction's first update).
++		 * Refresh once; a fresh ReadNextFullTransactionId sample is beyond
++		 * every assigned XID, but if circular comparison still disagrees,
++		 * classify conservatively.
++		 */
++		heapnd_clock_sample = ReadNextFullTransactionId();
++		clock = XidFromFullTransactionId(heapnd_clock_sample);
++		if (TransactionIdPrecedes(clock, xmin))
++			return 1;
++	}
++
++	/* core 32-bit circular age semantics; clock >= xmin here */
++	if (heapnd_decay_mode == HEAPND_DECAY_ADAPTIVE)
++	{
++		uint32		window;
++		uint64		weff;
++		uint32		elapsed;
++		uint32		dhat;
++
++		if (!TransactionIdIsNormal(heapnd_adapt_start) ||
++			TransactionIdPrecedes(clock, heapnd_adapt_start))
++			heapnd_adapt_start = clock;
++		if (++heapnd_adapt_updates >= HEAPND_ADAPT_SAMPLE)
++		{
++			elapsed = (uint32) (clock - heapnd_adapt_start);
++			if (elapsed == 0)
++				elapsed = 1;
++			dhat = elapsed / (uint32) heapnd_adapt_updates;
++			if (dhat == 0)
++				dhat = 1;
++			weff = (uint64) dhat * (uint64) heapnd_decay_window;
++			heapnd_adapt_window = weff > UINT32_MAX ? UINT32_MAX : (uint32) weff;
++			if (heapnd_adapt_window == 0)
++				heapnd_adapt_window = 1;
++			heapnd_adapt_updates = 0;
++			heapnd_adapt_start = clock;
++			elog(LOG, "heapnd adapt resample: elapsed=%u dhat=%u window=%u clock=%u xmin=%u age=%u start=%u",
++				 elapsed, dhat, heapnd_adapt_window, clock, xmin,
++				 (uint32) (clock - xmin), heapnd_adapt_start);
++		}
++		window = heapnd_adapt_window != 0 ?
++			heapnd_adapt_window : (uint32) heapnd_decay_window;
++		if (window == 0)
++			window = 1;
++		decay = (uint32) (clock - xmin) / window;
++	}
++	else
++		decay = (uint32) (clock - xmin) / (uint32) heapnd_decay_window;
++	if (heapnd_decay_mode == HEAPND_DECAY_ADAPTIVE)
++		elog(DEBUG1, "heapnd adapt step: clock=%u xmin=%u age=%u window=%u sold=%u",
++			 clock, xmin, (uint32) (clock - xmin),
++			 heapnd_adapt_window != 0 ? heapnd_adapt_window : (uint32) heapnd_decay_window,
++			 sold);
++	if (decay >= sold)
++		return 1;
++	return Min(sold - decay + 1, HEAPND_STAMP_MAX);
++}
++
+ 
+ /*
+  * This table lists the heavyweight lock mode that corresponds to each tuple
+@@ -2030,13 +2250,40 @@
+ 	heaptup = heap_prepare_insert(relation, tup, xid, cid, options);
+ 
+ 	/*
++	 * HeapND: every new lineage begins with stamp zero (plan-04 section
++	 * 4.3).  heap_prepare_insert() clears only HEAP2_XACT_MASK, so clear
++	 * the stamp bits explicitly on this owned, writable, post-TOAST
++	 * representation.
++	 */
++	heapnd_stamp_clear(heaptup->t_data);
++
++	/*
+ 	 * Find buffer to insert this tuple into.  If the page is all visible,
+ 	 * this will also pin the requisite visibility map page.
+ 	 */
+-	buffer = RelationGetBufferForTuple(relation, heaptup->t_len,
+-									   InvalidBuffer, options, bistate,
+-									   &vmbuffer, NULL,
+-									   0);
++	if (heapnd_stamp_mode == HEAPND_STAMP_MODE_FULL)
++	{
++		/*
++		 * A new lineage always has stamp 0, below any hot threshold: cold
++		 * placement (default cold insert, plan-04 section 5.4).
++		 */
++		buffer = RelationGetBufferForTupleClass(relation, heaptup->t_len,
++												InvalidBuffer, options,
++												&vmbuffer, NULL, 0, 0);
++	}
++	else if (heapnd_enabled)
++	{
++		int			oclass = heapnd_insert_class(relation, heaptup);
++
++		buffer = RelationGetBufferForTupleClass(relation, heaptup->t_len,
++												InvalidBuffer, options,
++												&vmbuffer, NULL, 0, oclass);
++	}
++	else
++		buffer = RelationGetBufferForTuple(relation, heaptup->t_len,
++										   InvalidBuffer, options, bistate,
++										   &vmbuffer, NULL,
++										   0);
+ 
+ 	page = BufferGetPage(buffer);
+ 
+@@ -2324,6 +2571,8 @@
+ 	bool		need_tuple_data = RelationIsLogicallyLogged(relation);
+ 	bool		need_cids = RelationIsAccessibleInLogicalDecoding(relation);
+ 	bool		starting_with_empty_page = false;
++	bool		steering_classify = false;
++	int			pageclass = -1;
+ 	int			npages = 0;
+ 	int			npages_used = 0;
+ 
+@@ -2335,6 +2584,9 @@
+ 	needwal = RelationNeedsWAL(relation);
+ 	saveFreeSpace = RelationGetTargetPageFreeSpace(relation,
+ 												   HEAP_DEFAULT_FILLFACTOR);
++	/* bulk packing honors class fillfactors and class separation (plan-04 5.4) */
++	steering_classify = heapnd_stamp_mode != HEAPND_STAMP_MODE_FULL &&
++		heapnd_enabled;
+ 
+ 	/* Toast and set header data in all the slots */
+ 	heaptuples = palloc(ntuples * sizeof(HeapTuple));
+@@ -2347,6 +2599,8 @@
+ 		tuple->t_tableOid = slots[i]->tts_tableOid;
+ 		heaptuples[i] = heap_prepare_insert(relation, tuple, xid, cid,
+ 											options);
++		/* HeapND: every new lineage begins with stamp zero (plan-04 4.3) */
++		heapnd_stamp_clear(heaptuples[i]->t_data);
+ 	}
+ 
+ 	/*
+@@ -2411,10 +2665,35 @@
+ 		 * Also pin visibility map page if COPY FREEZE inserts tuples into an
+ 		 * empty page. See all_frozen_set below.
+ 		 */
+-		buffer = RelationGetBufferForTuple(relation, heaptuples[ndone]->t_len,
+-										   InvalidBuffer, options, bistate,
+-										   &vmbuffer, NULL,
+-										   npages - npages_used);
++		if (heapnd_stamp_mode == HEAPND_STAMP_MODE_FULL)
++		{
++			/* new lineages are stamp 0: cold placement (plan-04 5.4) */
++			pageclass = 0;
++			buffer = RelationGetBufferForTupleClass(relation,
++													heaptuples[ndone]->t_len,
++													InvalidBuffer, options,
++													&vmbuffer, NULL,
++													npages - npages_used,
++													0);
++		}
++		else if (heapnd_enabled)
++		{
++			pageclass = heapnd_insert_class(relation, heaptuples[ndone]);
++			buffer = RelationGetBufferForTupleClass(relation,
++													heaptuples[ndone]->t_len,
++													InvalidBuffer, options,
++													&vmbuffer, NULL,
++													npages - npages_used,
++													pageclass);
++		}
++		else
++		{
++			pageclass = -1;
++			buffer = RelationGetBufferForTuple(relation, heaptuples[ndone]->t_len,
++											   InvalidBuffer, options, bistate,
++											   &vmbuffer, NULL,
++											   npages - npages_used);
++		}
+ 		page = BufferGetPage(buffer);
+ 
+ 		starting_with_empty_page = PageGetMaxOffsetNumber(page) == 0;
+@@ -2451,8 +2730,21 @@
+ 		for (nthispage = 1; ndone + nthispage < ntuples; nthispage++)
+ 		{
+ 			HeapTuple	heaptup = heaptuples[ndone + nthispage];
+-
+-			if (PageGetHeapFreeSpace(page) < MAXALIGN(heaptup->t_len) + saveFreeSpace)
++			Size		packsave;
++
++			/*
++			 * Class-aware packing (plan-04 section 5.4): a tuple of a
++			 * different lifetime class never joins this page merely because
++			 * it fits, and the pack target is the class's fillfactor
++			 * reserve, not the relation's.  Stock path unchanged.
++			 */
++			if (steering_classify &&
++				heapnd_insert_class(relation, heaptup) != pageclass)
++				break;
++
++			packsave = pageclass >= 0 ?
++				heapnd_class_savefreespace(pageclass) : saveFreeSpace;
++			if (PageGetHeapFreeSpace(page) < MAXALIGN(heaptup->t_len) + packsave)
+ 				break;
+ 
+ 			RelationPutHeapTuple(relation, buffer, heaptup, false);
+@@ -3298,6 +3590,7 @@
+ 	bool		unlock_vmbuffer = false;
+ 	bool		unlock_vmbuffer_new = false;
+ 	bool		need_toast;
++	uint8		heapnd_newstamp = 0;
+ 	Size		newtupsize,
+ 				pagefree;
+ 	bool		have_tuple_lock = false;
+@@ -3858,6 +4151,17 @@
+ 					  HeapTupleHasExternal(newtup) ||
+ 					  newtup->t_len > TOAST_TUPLE_THRESHOLD);
+ 
++	/*
++	 * HeapND: compute the prospective lineage stamp of the new version from
++	 * the superseded tuple (plan-04 section 4.1).  Done before the TOAST /
++	 * page-selection branch below: oldtup's stamp bits and xmin are never
++	 * modified by the temporary-lock dance, and the value is applied to the
++	 * final physical tuple (post-TOAST) once heaptup is settled, before any
++	 * WAL record is constructed.
++	 */
++	if (heapnd_stamp_mode != HEAPND_STAMP_MODE_OFF)
++		heapnd_newstamp = heapnd_stamp_compute_next(oldtup.t_data);
++
+ 	pagefree = PageGetHeapFreeSpace(page);
+ 
+ 	newtupsize = MAXALIGN(newtup->t_len);
+@@ -4017,10 +4321,38 @@
+ 			if (newtupsize > pagefree)
+ 			{
+ 				/* It doesn't fit, must use RelationGetBufferForTuple. */
+-				newbuf = RelationGetBufferForTuple(relation, heaptup->t_len,
+-												   buffer, 0, NULL,
+-												   &vmbuffer_new, &vmbuffer,
+-												   0);
++				if (heapnd_stamp_mode == HEAPND_STAMP_MODE_FULL)
++				{
++					/*
++					 * Learned-classifier steering: the prospective stamp of
++					 * the new version decides the class (promotion threshold
++					 * heapnd.stamp_hot_threshold).
++					 */
++					int			oclass = (heapnd_newstamp >= heapnd_stamp_hot_threshold) ? 1 : 0;
++
++					newbuf = RelationGetBufferForTupleClass(relation,
++															heaptup->t_len,
++															buffer, 0,
++															&vmbuffer_new,
++															&vmbuffer,
++															0, oclass);
++				}
++				else if (heapnd_enabled)
++				{
++					int			oclass = heapnd_classify(relation, heaptup);
++
++					newbuf = RelationGetBufferForTupleClass(relation,
++															heaptup->t_len,
++															buffer, 0,
++															&vmbuffer_new,
++															&vmbuffer,
++															0, oclass);
++				}
++				else
++					newbuf = RelationGetBufferForTuple(relation, heaptup->t_len,
++													   buffer, 0, NULL,
++													   &vmbuffer_new, &vmbuffer,
++													   0);
+ 				/* We're all done. */
+ 				break;
+ 			}
+@@ -4055,6 +4387,22 @@
+ 		newbuf = buffer;
+ 		heaptup = newtup;
+ 	}
++
++	/*
++	 * HeapND: heaptup is now the final physical tuple in every path above
++	 * (post-TOAST where applicable); apply the prospective stamp computed
++	 * earlier, before any WAL record construction.
++	 */
++	if (heapnd_stamp_mode != HEAPND_STAMP_MODE_OFF)
++		heapnd_stamp_set(heaptup->t_data, heapnd_newstamp);
++
++	/*
++	 * L1 telemetry (measurement only, Phase 7.4): record the update on the
++	 * destination block's region.  Off the hot path unless heapnd.heat=on.
++	 */
++	if (heapnd_heat)
++		heapnd_heat_touch(relation->rd_locator, BufferGetBlockNumber(newbuf),
++						  heapnd_activity_clock_xid());
+ 
+ 	newpage = BufferGetPage(newbuf);
+ 
+--- /dev/null
++++ b/src/backend/access/heap/heapnd_coord.c
+@@ -0,0 +1,780 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapnd_coord.c
++ *	  Shared-memory batch-reservation coordination (HeapND research
++ *	  prototype, plan-04 section 6, Phase 4A).
++ *
++ * See heapnd_coord.h for the identity, cleanup and concurrency contracts.
++ * This module only manages advisory lane state; it never touches buffer
++ * content locks, never extends the relation itself, and never runs inside
++ * a PostgreSQL critical section.
++ *
++ * src/backend/access/heap/heapnd_coord.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "access/heapnd_coord.h"
++#include "miscadmin.h"
++#include "storage/ipc.h"
++#include "storage/procnumber.h"
++#include "utils/guc.h"
++
++bool		heapnd_coord = true;
++int			heapnd_coord_lanes = 4;
++int			heapnd_coord_max_relations = 256;
++int			heapnd_max_reserved_pages = 8192;
++bool		heapnd_coord_trace = false;
++bool		heapnd_heat = false;
++bool		heapnd_heat_dump = false;
++
++static HeapndCoordHeader *heapnd_hdr = NULL;
++static HTAB *heapnd_rels = NULL;
++static bool heapnd_exit_registered = false;
++
++/* forward declarations */
++static void heapnd_shmem_request(void *arg);
++static void heapnd_shmem_init(void *arg);
++static void heapnd_exit_cb(int code, Datum arg);
++static HeapndRelEntry *heapnd_entry_lookup(RelFileLocator locator,
++										   bool create, bool *evicted);
++
++const ShmemCallbacks HeapndShmemCallbacks = {
++	.request_fn = heapnd_shmem_request,
++	.init_fn = heapnd_shmem_init,
++};
++
++static void
++heapnd_trace(const char *event, RelFileLocator locator, int oclass,
++			 const char *detail)
++{
++	if (heapnd_coord_trace)
++		ereport(LOG,
++				(errmsg("heapnd coord: %s rel %u/%u/%u class %d %s",
++						event, locator.spcOid, locator.dbOid,
++						locator.relNumber, oclass, detail)));
++}
++
++/*
++ * Register the fixed-size pool.  Entry sizing is bounded by the GUCs at
++ * postmaster start (PGC_POSTMASTER), which is why the pool can be plain
++ * fixed memory: an entry never grows for the segment's lifetime.
++ */
++static void
++heapnd_shmem_request(void *arg)
++{
++	ShmemRequestStruct(.name = "heapnd coord header",
++					   .size = CACHELINEALIGN(sizeof(HeapndCoordHeader)),
++					   .ptr = (void **) &heapnd_hdr);
++
++	ShmemRequestHash(.name = "heapnd coord rels",
++					 .nelems = heapnd_coord_max_relations,
++					 .ptr = &heapnd_rels,
++					 .hash_info.keysize = sizeof(RelFileLocator),
++					 .hash_info.entrysize = sizeof(HeapndRelEntry),
++					 .hash_flags = HASH_ELEM | HASH_BLOBS | HASH_FIXED_SIZE);
++}
++
++static void
++heapnd_shmem_init(void *arg)
++{
++	LWLockInitialize(&heapnd_hdr->lock,
++					 LWLockNewTrancheId("heapnd coord"));
++	heapnd_hdr->rsvid_seq = 1;
++	heapnd_hdr->epoch_seq = 1;
++	heapnd_hdr->budget_used = 0;
++	heapnd_hdr->ctr_rel_miss = 0;
++	heapnd_hdr->ctr_lane_miss = 0;
++	heapnd_hdr->ctr_budget_miss = 0;
++	heapnd_hdr->ctr_evict = 0;
++}
++
++/*
++ * hash-search wrapper: optionally create the entry, evicting one inactive
++ * entry (all lanes FREE) when the fixed pool is exhausted.  Caller holds the
++ * directory lock.  *evicted (when given) records that an eviction happened.
++ */
++static HeapndRelEntry *
++heapnd_entry_lookup(RelFileLocator locator, bool create, bool *evicted)
++{
++	HeapndRelEntry *entry;
++	bool		found;
++
++	entry = hash_search(heapnd_rels, &locator,
++						create ? HASH_ENTER_NULL : HASH_FIND, &found);
++	if (!create)
++		return entry;
++	if (entry)
++	{
++		if (!found)
++		{
++			/* fresh entry: make lane and region state explicit */
++			int			c;
++			int			l;
++
++			entry->epoch = ++heapnd_hdr->epoch_seq;
++			for (c = 0; c < HEAPND_NUM_CLASSES; c++)
++				for (l = 0; l < HEAPND_COORD_MAX_LANES; l++)
++				{
++					HeapndLane *lane = &entry->lanes[c][l];
++
++					lane->state = HEAPND_LANE_FREE;
++					lane->procslot = -1;
++					lane->rsvid = 0;
++					lane->first = InvalidBlockNumber;
++					lane->npages = 0;
++				}
++			for (l = 0; l < HEAPND_REGIONS_PER_REL; l++)
++			{
++				entry->regions[l].region = InvalidBlockNumber;
++				entry->regions[l].heat = 0;
++				entry->regions[l].epoch = 0;
++				entry->regions[l].flags = 0;
++			}
++		}
++		return entry;
++	}
++
++	/* pool exhausted: evict one entry with no outstanding reservations */
++	{
++		HASH_SEQ_STATUS seq;
++		HeapndRelEntry *cand;
++
++		hash_seq_init(&seq, heapnd_rels);
++		while ((cand = hash_seq_search(&seq)) != NULL)
++		{
++			bool		inactive = true;
++			int			c;
++			int			l;
++
++			for (c = 0; c < HEAPND_NUM_CLASSES && inactive; c++)
++				for (l = 0; l < heapnd_coord_lanes; l++)
++					if (cand->lanes[c][l].state != HEAPND_LANE_FREE)
++						inactive = false;
++			if (!inactive)
++				continue;
++
++			hash_seq_term(&seq);
++			hash_search(heapnd_rels, &cand->locator, HASH_REMOVE, NULL);
++			heapnd_hdr->ctr_evict++;
++			if (evicted)
++				*evicted = true;
++			entry = hash_search(heapnd_rels, &locator,
++								HASH_ENTER_NULL, NULL);
++			return entry;
++		}
++	}
++
++	heapnd_hdr->ctr_rel_miss++;
++	return NULL;
++}
++
++/*
++ * heapnd_coord_claim
++ *
++ * Claim a free lane for (locator, oclass), charging npages against the
++ * instance-wide reservation budget.  The lane is left in CLAIMING state
++ * with no published range; the caller extends the relation outside the
++ * directory lock and then calls heapnd_coord_publish() (or
++ * heapnd_coord_unclaim() on failure).
++ */
++bool
++heapnd_coord_claim(RelFileLocator locator, int oclass, BlockNumber npages,
++				   uint64 *rsvid)
++{
++	HeapndRelEntry *entry;
++	HeapndLane *lane = NULL;
++	int			l;
++	bool		evicted = false;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return false;
++
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++
++	if (!heapnd_exit_registered)
++	{
++		on_shmem_exit(heapnd_exit_cb, (Datum) 0);
++		heapnd_exit_registered = true;
++	}
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++
++	entry = heapnd_entry_lookup(locator, true, &evicted);
++	if (!entry)
++	{
++		LWLockRelease(&heapnd_hdr->lock);
++		heapnd_trace("miss", locator, oclass, "no relation entry");
++		return false;
++	}
++
++	for (l = 0; l < heapnd_coord_lanes; l++)
++	{
++		if (entry->lanes[oclass][l].state == HEAPND_LANE_FREE)
++		{
++			lane = &entry->lanes[oclass][l];
++			break;
++		}
++	}
++	if (!lane)
++	{
++		heapnd_hdr->ctr_lane_miss++;
++		LWLockRelease(&heapnd_hdr->lock);
++		heapnd_trace("miss", locator, oclass, "no free lane");
++		return false;
++	}
++
++	if (heapnd_hdr->budget_used + npages > (uint64) heapnd_max_reserved_pages)
++	{
++		heapnd_hdr->ctr_budget_miss++;
++		LWLockRelease(&heapnd_hdr->lock);
++		heapnd_trace("miss", locator, oclass, "reservation budget exhausted");
++		return false;
++	}
++
++	lane->state = HEAPND_LANE_CLAIMING;
++	lane->procslot = MyProcNumber;
++	lane->rsvid = heapnd_hdr->rsvid_seq++;
++	lane->first = InvalidBlockNumber;
++	lane->npages = npages;
++	pg_atomic_write_u64(&lane->token,
++						pg_atomic_read_u64(&lane->token) + 1);
++	heapnd_hdr->budget_used += npages;
++
++	*rsvid = lane->rsvid;
++
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "claim rsvid=%llu lane=%d npages=%u",
++				 (unsigned long long) *rsvid, l, npages);
++		heapnd_trace("reserve", locator, oclass, detail);
++	}
++	return true;
++}
++
++/*
++ * heapnd_coord_publish
++ *
++ * Publish the extended range for a claimed lane: CLAIMING -> HELD.
++ * Called after the (successful) relation extension, outside the directory
++ * lock's critical span.
++ */
++void
++heapnd_coord_publish(RelFileLocator locator, int oclass, uint64 rsvid,
++					 BlockNumber first)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		found = false;
++
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == HEAPND_LANE_CLAIMING && lane->rsvid == rsvid &&
++				lane->procslot == MyProcNumber)
++			{
++				lane->first = first;
++				lane->state = HEAPND_LANE_HELD;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				found = true;
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "publish rsvid=%llu first=%u%s",
++				 (unsigned long long) rsvid, first, found ? "" : " (LOST)");
++		heapnd_trace("reserve", locator, oclass, detail);
++	}
++	if (!found)
++		heapnd_trace("lost", locator, oclass,
++					 "claimed lane vanished before publish");
++}
++
++/* shared helper: drop a lane owned by this backend; refunds the budget */
++static bool
++heapnd_lane_drop(RelFileLocator locator, int oclass, uint64 rsvid,
++				 uint8 expected_state, const char *event)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		found = false;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == expected_state && lane->rsvid == rsvid &&
++				lane->procslot == MyProcNumber)
++			{
++				heapnd_hdr->budget_used -= lane->npages;
++				lane->state = HEAPND_LANE_FREE;
++				lane->procslot = -1;
++				lane->rsvid = 0;
++				lane->first = InvalidBlockNumber;
++				lane->npages = 0;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				found = true;
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "rsvid=%llu%s",
++				 (unsigned long long) rsvid, found ? "" : " (LOST)");
++		heapnd_trace(event, locator, oclass, detail);
++	}
++	return found;
++}
++
++/*
++ * heapnd_coord_unclaim: the relation extension failed; drop the CLAIMING
++ * lane and refund the budget charge.
++ */
++void
++heapnd_coord_unclaim(RelFileLocator locator, int oclass, uint64 rsvid)
++{
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_CLAIMING, "unclaim");
++}
++
++/*
++ * heapnd_range_coalesce
++ *
++ * Merge adjacent INACTIVE ranges of one class into union spans (plan-04
++ * F06: only after release - active reservations are never coalesced).
++ * Merged lanes become FREE slots again.  INACTIVE ranges carry no budget
++ * charge, so merging does not touch budget_used.  Caller holds the
++ * directory lock; the scan is bounded (lanes^2).
++ */
++static void
++heapnd_range_coalesce(HeapndRelEntry *entry, int oclass)
++{
++	int			l1;
++	int			l2;
++	bool		merged;
++
++	do
++	{
++		merged = false;
++		for (l1 = 0; l1 < heapnd_coord_lanes; l1++)
++		{
++			HeapndLane *a = &entry->lanes[oclass][l1];
++
++			if (a->state != HEAPND_LANE_INACTIVE)
++				continue;
++			for (l2 = l1 + 1; l2 < heapnd_coord_lanes; l2++)
++			{
++				HeapndLane *b = &entry->lanes[oclass][l2];
++
++				if (b->state != HEAPND_LANE_INACTIVE)
++					continue;
++				if (a->first + a->npages == b->first)
++					a->npages += b->npages;
++				else if (b->first + b->npages == a->first)
++				{
++					a->npages += b->npages;
++					a->first = b->first;
++				}
++				else
++					continue;
++				b->state = HEAPND_LANE_FREE;
++				b->procslot = -1;
++				b->rsvid = 0;
++				b->first = InvalidBlockNumber;
++				b->npages = 0;
++				pg_atomic_write_u64(&a->token,
++									pg_atomic_read_u64(&a->token) + 1);
++				pg_atomic_write_u64(&b->token,
++									pg_atomic_read_u64(&b->token) + 1);
++				merged = true;
++			}
++		}
++	} while (merged);
++}
++
++/*
++ * heapnd_coord_deactivate: batch exhausted or the owner's backend-local
++ * cache slot is being recycled.  HELD -> INACTIVE: the published range
++ * stays in the directory as a reusable candidate for its class (physical
++ * space rediscovery, plan-04 section 6.5), and adjacent INACTIVE ranges
++ * are coalesced.
++ */
++void
++heapnd_coord_deactivate(RelFileLocator locator, int oclass, uint64 rsvid)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		found = false;
++
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == HEAPND_LANE_HELD && lane->rsvid == rsvid &&
++				lane->procslot == MyProcNumber)
++			{
++				heapnd_hdr->budget_used -= lane->npages;
++				lane->state = HEAPND_LANE_INACTIVE;
++				lane->procslot = -1;
++				lane->rsvid = 0;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				found = true;
++				heapnd_range_coalesce(entry, oclass);
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail), "rsvid=%llu%s",
++				 (unsigned long long) rsvid, found ? "" : " (LOST)");
++		heapnd_trace("deactivate", locator, oclass, detail);
++	}
++}
++
++/*
++ * heapnd_coord_activate
++ *
++ * Activate a reusable candidate: INACTIVE -> HELD with a fresh
++ * reservation serial and owner, budget charged.  The range's published
++ * span is returned for the caller to walk with the normal heap
++ * acceptance test - reuse is ordinary validated heap insertion into
++ * verified free space, never inferred free (plan-04 section 6.3).
++ */
++bool
++heapnd_coord_activate(RelFileLocator locator, int oclass,
++					  uint64 *rsvid, BlockNumber *first, BlockNumber *npages)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		ok = false;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return false;
++
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++
++	if (!heapnd_exit_registered)
++	{
++		on_shmem_exit(heapnd_exit_cb, (Datum) 0);
++		heapnd_exit_registered = true;
++	}
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state != HEAPND_LANE_INACTIVE)
++				continue;
++			if (heapnd_hdr->budget_used + lane->npages >
++				(uint64) heapnd_max_reserved_pages)
++			{
++				heapnd_hdr->ctr_budget_miss++;
++				break;
++			}
++			lane->state = HEAPND_LANE_HELD;
++			lane->procslot = MyProcNumber;
++			lane->rsvid = heapnd_hdr->rsvid_seq++;
++			pg_atomic_write_u64(&lane->token,
++								pg_atomic_read_u64(&lane->token) + 1);
++			heapnd_hdr->budget_used += lane->npages;
++			*rsvid = lane->rsvid;
++			*first = lane->first;
++			*npages = lane->npages;
++			ok = true;
++			break;
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (ok && heapnd_coord_trace)
++	{
++		char		detail[64];
++
++		snprintf(detail, sizeof(detail),
++				 "activate rsvid=%llu range [%u,%u)",
++				 (unsigned long long) *rsvid, *first, *first + *npages);
++		heapnd_trace("candidate", locator, oclass, detail);
++	}
++	return ok;
++}
++
++/*
++ * heapnd_coord_drop: HELD -> FREE with budget refund.  Used to reject a
++ * candidate that failed validation (stale after truncate) or acceptance
++ * (no usable space), and to retire a batch fully exhausted by its owner.
++ * Unlike deactivate, it keeps no history: the lane returns to the free
++ * pool and the range disappears from the directory.
++ */
++void
++heapnd_coord_drop(RelFileLocator locator, int oclass, uint64 rsvid)
++{
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++	heapnd_lane_drop(locator, oclass, rsvid, HEAPND_LANE_HELD, "drop");
++}
++
++/*
++ * heapnd_coord_validate
++ *
++ * Non-owner-facing read: confirm that the reservation identified by
++ * (locator, oclass, rsvid) is still published and report its publication
++ * token.  Bounded and advisory by design (plan-04 F07).
++ */
++bool
++heapnd_coord_validate(RelFileLocator locator, int oclass, uint64 rsvid,
++					  uint64 token)
++{
++	HeapndRelEntry *entry;
++	int			l;
++	bool		valid = false;
++
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++	if (!heapnd_coord || !heapnd_hdr)
++		return false;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_SHARED);
++	entry = hash_search(heapnd_rels, &locator, HASH_FIND, NULL);
++	if (entry)
++	{
++		for (l = 0; l < heapnd_coord_lanes; l++)
++		{
++			HeapndLane *lane = &entry->lanes[oclass][l];
++
++			if (lane->state == HEAPND_LANE_HELD && lane->rsvid == rsvid &&
++				pg_atomic_read_u64(&lane->token) == token)
++			{
++				valid = true;
++				break;
++			}
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++	return valid;
++}
++
++/*
++ * heapnd_exit_cb
++ *
++ * Owner cleanup (plan-04 F05): HELD lanes owned by the exiting backend's
++ * PGPROC slot are deactivated to INACTIVE - their published ranges become
++ * reusable candidates (the physical-space rediscovery of abandoned
++ * batches, plan-04 section 6.5); CLAIMING lanes are freed (their extended
++ * pages stay FSM-visible).  Runs on normal exit, ERROR-induced abort,
++ * cancel and disconnect - anywhere on_shmem_exit callbacks run.  Cost is
++ * a bounded O(relations * classes * lanes) walk at backend exit, never on
++ * the tuple hot path.
++ */
++static void
++heapnd_exit_cb(int code, Datum arg)
++{
++	HASH_SEQ_STATUS seq;
++	HeapndRelEntry *entry;
++	int			nreleased = 0;
++
++	if (!heapnd_hdr)
++		return;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	hash_seq_init(&seq, heapnd_rels);
++	while ((entry = hash_seq_search(&seq)) != NULL)
++	{
++		int			c;
++		int			l;
++		bool		inactive_transition[HEAPND_NUM_CLASSES] = {false};
++
++		for (c = 0; c < HEAPND_NUM_CLASSES; c++)
++		{
++			for (l = 0; l < heapnd_coord_lanes; l++)
++			{
++				HeapndLane *lane = &entry->lanes[c][l];
++
++				if (lane->state == HEAPND_LANE_FREE ||
++					lane->procslot != MyProcNumber)
++					continue;
++
++				heapnd_hdr->budget_used -= lane->npages;
++				if (lane->state == HEAPND_LANE_HELD)
++				{
++					lane->state = HEAPND_LANE_INACTIVE;	/* rediscovery */
++					inactive_transition[c] = true;
++				}
++				else
++				{
++					lane->state = HEAPND_LANE_FREE;
++					lane->first = InvalidBlockNumber;
++					lane->npages = 0;
++				}
++				lane->procslot = -1;
++				lane->rsvid = 0;
++				pg_atomic_write_u64(&lane->token,
++									pg_atomic_read_u64(&lane->token) + 1);
++				nreleased++;
++			}
++		}
++		/* merge adjacent abandoned candidates of each class (plan-04 F06) */
++		for (c = 0; c < HEAPND_NUM_CLASSES; c++)
++			if (inactive_transition[c])
++				heapnd_range_coalesce(entry, c);
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++
++	if (heapnd_coord_trace && nreleased > 0)
++		ereport(LOG,
++				(errmsg("heapnd coord: exit cleanup released %d lane(s) for procslot %d",
++						nreleased, MyProcNumber)));
++}
++
++/*
++ * heapnd_heat_touch
++ *
++ * L1 telemetry (measurement only): increment the saturating heat counter of
++ * the 64-block region containing block, with lazy epoch decay on access.
++ * epoch_clock is the caller's activity-clock sample (XIDs); one decay epoch
++ * is HEAPND_HEAT_EPOCH_XIDS clock units.  Slot = region base modulo
++ * HEAPND_REGIONS_PER_REL; collisions overwrite (bounded benchmark tables,
++ * documented aliasing).  Never read by the allocator.
++ */
++void
++heapnd_heat_touch(RelFileLocator locator, BlockNumber block, uint32 epoch_clock)
++{
++	HeapndRelEntry *entry;
++	HeapndRegion *r;
++	uint32		epoch = epoch_clock / HEAPND_HEAT_EPOCH_XIDS;
++	int			slot;
++
++	if (!heapnd_coord || !heapnd_hdr || block == InvalidBlockNumber)
++		return;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	entry = heapnd_entry_lookup(locator, false, NULL);
++	if (!entry)
++	{
++		LWLockRelease(&heapnd_hdr->lock);
++		return;
++	}
++
++	slot = (int) ((block / HEAPND_REGION_BLOCKS) % HEAPND_REGIONS_PER_REL);
++	r = &entry->regions[slot];
++	if (r->region != (block / HEAPND_REGION_BLOCKS) * HEAPND_REGION_BLOCKS)
++	{
++		/* unused or colliding slot: (re)assign */
++		r->region = (block / HEAPND_REGION_BLOCKS) * HEAPND_REGION_BLOCKS;
++		r->epoch = epoch;
++		r->heat = 0;
++		r->flags = 0;
++	}
++	else if (epoch > r->epoch)
++	{
++		uint32		elapsed = epoch - r->epoch;
++
++		if (elapsed >= 8)
++			r->heat = 0;
++		else
++			r->heat >>= elapsed;
++		r->epoch = epoch;
++	}
++	if (r->heat < HEAPND_HEAT_MAX)
++		r->heat++;
++	LWLockRelease(&heapnd_hdr->lock);
++}
++
++/*
++ * heapnd_heat_dump_all
++ *
++ * Emit every tracked region of every relation as a structured LOG line,
++ * the established introspection channel of the prototype suites.  Invoked
++ * from the heapnd.heat_dump GUC assign hook.
++ */
++void
++heapnd_heat_dump_all(void)
++{
++	HASH_SEQ_STATUS seq;
++	HeapndRelEntry *entry;
++
++	if (!heapnd_coord || !heapnd_hdr)
++		return;
++
++	LWLockAcquire(&heapnd_hdr->lock, LW_EXCLUSIVE);
++	hash_seq_init(&seq, heapnd_rels);
++	while ((entry = hash_seq_search(&seq)) != NULL)
++	{
++		int			i;
++
++		for (i = 0; i < HEAPND_REGIONS_PER_REL; i++)
++		{
++			HeapndRegion *r = &entry->regions[i];
++
++			if (r->region == InvalidBlockNumber || r->heat == 0)
++				continue;
++			ereport(LOG,
++					(errmsg("heapnd heat: rel=%u region=%u heat=%u epoch=%u",
++							entry->locator.relNumber, r->region, r->heat, r->epoch)));
++		}
++	}
++	LWLockRelease(&heapnd_hdr->lock);
++}
++
++/*
++ * heapnd.heat_dump assign hook: emit the map, then reset to off so that
++ * repeated SET heapnd.heat_dump=on produces a fresh dump each time.
++ */
++void
++heapnd_heat_dump_assign(bool newval, void *extra)
++{
++	if (newval)
++	{
++		heapnd_heat_dump_all();
++		heapnd_heat_dump = false;
++	}
++}
+--- a/src/backend/access/heap/hio.c
++++ b/src/backend/access/heap/hio.c
+@@ -18,10 +18,49 @@
+ #include "access/heapam.h"
+ #include "access/hio.h"
+ #include "access/htup_details.h"
++#include "access/heapnd_coord.h"
++#include "access/heapnd_stamp.h"
+ #include "access/visibilitymap.h"
+ #include "storage/bufmgr.h"
+ #include "storage/freespace.h"
+ #include "storage/lmgr.h"
++#include "utils/guc.h"
++
++/* HeapND research prototype GUCs (see guc_tables.c) */
++bool		heapnd_enabled = false;
++int		heapnd_classifier = HEAPND_CLASSIFIER_REFERENCE;
++int		heapnd_hot_lo = 0;
++int		heapnd_hot_threshold = 0;
++int		heapnd_random_rows = 0;
++int			heapnd_hot_fillfactor = 65;
++int			heapnd_cold_fillfactor = 100;
++int			heapnd_batch_pages = 32;
++int			heapnd_stamp_mode = HEAPND_STAMP_MODE_OFF;
++int			heapnd_ttl_buckets = 0;
++int			heapnd_stamp_hot_threshold = 2;
++int			heapnd_decay_mode = HEAPND_DECAY_XID;
++int			heapnd_decay_window = 100000;
++
++/* option tables referenced by the generated GUC entries */
++const struct config_enum_entry heapnd_stamp_mode_options[] = {
++	{"off", HEAPND_STAMP_MODE_OFF, false},
++	{"observation", HEAPND_STAMP_MODE_OBSERVATION, false},
++	{"full", HEAPND_STAMP_MODE_FULL, false},
++	{NULL, 0, false}
++};
++
++const struct config_enum_entry heapnd_classifier_options[] = {
++	{"reference", HEAPND_CLASSIFIER_REFERENCE, false},
++	{"random", HEAPND_CLASSIFIER_RANDOM, false},
++	{NULL, 0, false}
++};
++
++const struct config_enum_entry heapnd_decay_mode_options[] = {
++	{"none", HEAPND_DECAY_NONE, false},
++	{"xid", HEAPND_DECAY_XID, false},
++	{"adaptive", HEAPND_DECAY_ADAPTIVE, false},
++	{NULL, 0, false}
++};
+ 
+ 
+ /*
+@@ -885,3 +924,429 @@
+ 
+ 	return buffer;
+ }
++
++
++/* -------------------------------------------------------------------------
++ * Reference-classifier research allocator (Path A prototype, NOT for production).
++ *
++ * Per-class sequential block runs with per-class fillfactor, steered by
++ * heapnd_classify() in heapam.c (the reference classifier or the
++ * randomized control).  ("Reference classifier" = the perfect
++ * future-knowing reference classifier; renamed from "oracle" to avoid any
++ * confusion with Oracle Corp.)  The mechanics mirror
++ * RelationGetBufferForTuple: same buffer lock ordering with otherBuffer,
++ * same VM pin protocol, PageInit for new pages, extension via
++ * RelationAddBlocks (extra pages of a batch are recorded in the FSM so they
++ * are never stranded; the batch itself is only a soft hint tracked in
++ * backend-local state).  Classification can be wrong, contaminated, or
++ * unavailable: every destination here is still validated by the normal heap
++ * acceptance test (len <= PageGetHeapFreeSpace), so placement quality can
++ * degrade, never correctness.
++ *
++ * Phase 4A coordination: batch extensions claim a lane in the shared fixed
++ * pool (heapnd_coord.c) so that concurrent backends never extend the same
++ * range twice and instance-wide reserved pages stay within the budget.
++ * When coordination is unavailable or exhausted, the backend extends an
++ * untracked batch exactly as the pre-4A prototype did (bounded fallback,
++ * plan-04 section 6.6).  The backend-local state below caches THIS
++ * backend's own reservations; because a lane is exclusive to its owner for
++ * the reservation's lifetime, the cached rsvid needs no per-insert
++ * validation.  Recycling a state slot with an active reservation releases
++ * the lane (no lane leak through cache eviction).
++ * -------------------------------------------------------------------------
++ */
++typedef struct HeapndRelState
++{
++	RelFileLocator rel;
++	bool		used;
++	uint64		rsvid[HEAPND_NUM_CLASSES];	/* my reservation serial per class, 0 = none */
++	BlockNumber curblk[HEAPND_NUM_CLASSES];		/* current target page per class */
++	BlockNumber batchend[HEAPND_NUM_CLASSES];	/* last page of the current batch */
++} HeapndRelState;
++
++#define HEAPND_NUM_RELS 8
++static HeapndRelState heapnd_rel_states[HEAPND_NUM_RELS];
++static int	heapnd_rel_next = 0;
++
++static HeapndRelState *
++heapnd_get_state(Relation relation)
++{
++	int			i;
++	HeapndRelState *s;
++
++	for (i = 0; i < HEAPND_NUM_RELS; i++)
++	{
++		if (heapnd_rel_states[i].used &&
++			RelFileLocatorEquals(heapnd_rel_states[i].rel, relation->rd_locator))
++			return &heapnd_rel_states[i];
++	}
++	heapnd_rel_next = (heapnd_rel_next + 1) % HEAPND_NUM_RELS;
++	s = &heapnd_rel_states[heapnd_rel_next];
++	/*
++	 * Deactivate lanes held by the state slot we are about to recycle:
++	 * the owner's partial batch becomes a reusable candidate for other
++	 * backends (rediscovery, plan-04 section 6.5) instead of leaking.
++	 */
++	for (i = 0; i < HEAPND_NUM_CLASSES; i++)
++	{
++		if (s->rsvid[i] != 0)
++		{
++			heapnd_coord_deactivate(s->rel, i, s->rsvid[i]);
++			s->rsvid[i] = 0;
++		}
++	}
++	s->rel = relation->rd_locator;
++	s->used = true;
++	for (i = 0; i < HEAPND_NUM_CLASSES; i++)
++	{
++		s->curblk[i] = InvalidBlockNumber;
++		s->batchend[i] = InvalidBlockNumber;
++	}
++	return s;
++}
++
++static int
++heapnd_class_fillfactor(int oclass)
++{
++	return oclass == 1 ? heapnd_hot_fillfactor : heapnd_cold_fillfactor;
++}
++
++/*
++ * Export for heap_multi_insert's packing loop: the page-free-space target
++ * of a class, in bytes reserved below the page's full capacity.
++ */
++int
++heapnd_class_savefreespace(int oclass)
++{
++	return BLCKSZ * (100 - heapnd_class_fillfactor(oclass)) / 100;
++}
++
++/*
++ * RelationGetBufferForTupleClass
++ *
++ * Class-aware variant of RelationGetBufferForTuple for the HeapND prototype.
++ * oclass: 1 = hot, 0 = cold (anything else treated as cold).  Only the
++ * caller's per-class target page and fillfactor differ; buffer lock ordering,
++ * VM pins and final acceptance are identical to the stock function.  The
++ * batch extension uses use_fsm = true so the remaining pages of a batch are
++ * recorded in the FSM and can never be stranded.
++ */
++Buffer
++RelationGetBufferForTupleClass(Relation relation, Size len,
++							   Buffer otherBuffer, uint32 options,
++							   Buffer *vmbuffer, Buffer *vmbuffer_other,
++							   int num_pages, int oclass)
++{
++	Buffer		buffer = InvalidBuffer;
++	Page		page;
++	Size		nearlyEmptyFreeSpace,
++				pageFreeSpace = 0,
++				saveFreeSpace = 0,
++				targetFreeSpace = 0;
++	BlockNumber targetBlock,
++				otherBlock;
++	bool		unlockedTargetBuffer;
++	bool		recheckVmPins;
++	HeapndRelState *state;
++
++	if (oclass < 0 || oclass >= HEAPND_NUM_CLASSES)
++		oclass = 0;
++
++	len = MAXALIGN(len);		/* be conservative */
++
++	/*
++	 * Extension sizes are capped at the configured batch size: a large
++	 * caller estimate (e.g. COPY's remaining-pages estimate) must not turn
++	 * into a private multi-batch extent (plan-04 section 6.6 bounds).
++	 */
++	if (num_pages <= 0 || num_pages > heapnd_batch_pages)
++		num_pages = heapnd_batch_pages;
++
++	/*
++	 * If we're gonna fail for oversize tuple, do it right away
++	 */
++	if (len > MaxHeapTupleSize)
++		ereport(ERROR,
++				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
++				 errmsg("row is too big: size %zu, maximum size %zu",
++						len, MaxHeapTupleSize)));
++
++	/* desired extra freespace: per-class fillfactor instead of the rel's */
++	saveFreeSpace = BLCKSZ * (100 - heapnd_class_fillfactor(oclass)) / 100;
++
++	/* "nearly empty" threshold identical to the stock function */
++	nearlyEmptyFreeSpace = MaxHeapTupleSize -
++		(MaxHeapTuplesPerPage / 8 * sizeof(ItemIdData));
++	if (len + saveFreeSpace > nearlyEmptyFreeSpace)
++		targetFreeSpace = Max(len, nearlyEmptyFreeSpace);
++	else
++		targetFreeSpace = len + saveFreeSpace;
++
++	if (otherBuffer != InvalidBuffer)
++		otherBlock = BufferGetBlockNumber(otherBuffer);
++	else
++		otherBlock = InvalidBlockNumber;	/* just to keep compiler quiet */
++
++	state = heapnd_get_state(relation);
++
++	targetBlock = state->curblk[oclass];
++
++	/*
++	 * Truncate guard: the cached batch range may extend beyond the current
++	 * end of the relation — plain VACUUM can truncate the unused tail pages
++	 * of a batch (they are empty and FSM-recorded).  Validate both bounds
++	 * against the current relation size: drop a stale target, clamp a stale
++	 * batch end.  Walking a batch past EOF would read nonexistent blocks.
++	 */
++	if (targetBlock != InvalidBlockNumber ||
++		state->batchend[oclass] != InvalidBlockNumber)
++	{
++		BlockNumber nblocks = RelationGetNumberOfBlocks(relation);
++
++		if (targetBlock != InvalidBlockNumber && targetBlock >= nblocks)
++			targetBlock = InvalidBlockNumber;
++		if (state->batchend[oclass] != InvalidBlockNumber &&
++			state->batchend[oclass] >= nblocks)
++			state->batchend[oclass] = nblocks > 0 ? nblocks - 1 : InvalidBlockNumber;
++	}
++
++	/* initial target of a fresh class: fall out to extension right away */
++	if (targetBlock == InvalidBlockNumber)
++		state->batchend[oclass] = InvalidBlockNumber;
++
++loop:
++	while (targetBlock != InvalidBlockNumber)
++	{
++		/*
++		 * Read and exclusive-lock the target block (and the other block, if
++		 * given), with the same lock ordering and VM pin protocol as the
++		 * stock function.
++		 */
++		if (otherBuffer == InvalidBuffer)
++		{
++			buffer = ReadBufferBI(relation, targetBlock, RBM_NORMAL, NULL);
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			if ((options & HEAP_INSERT_FROZEN) &&
++				(PageGetMaxOffsetNumber(BufferGetPage(buffer)) == 0))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		else if (otherBlock == targetBlock)
++		{
++			buffer = otherBuffer;
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		else if (otherBlock < targetBlock)
++		{
++			buffer = ReadBuffer(relation, targetBlock);
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		else
++		{
++			buffer = ReadBuffer(relation, targetBlock);
++			if (PageIsAllVisible(BufferGetPage(buffer)))
++				visibilitymap_pin(relation, targetBlock, vmbuffer);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++
++		GetVisibilityMapPins(relation, buffer, otherBuffer,
++							 targetBlock, otherBlock, vmbuffer,
++							 vmbuffer_other);
++
++		page = BufferGetPage(buffer);
++
++		if (PageIsNew(page))
++		{
++			PageInit(page, BufferGetPageSize(buffer), 0);
++			MarkBufferDirty(buffer);
++		}
++
++		pageFreeSpace = PageGetHeapFreeSpace(page);
++		if (targetFreeSpace <= pageFreeSpace)
++		{
++			state->curblk[oclass] = targetBlock;
++			return buffer;
++		}
++
++		/*
++		 * Not enough space: release locks (order does not matter here) and
++		 * advance within the class's batch; record the remaining space in
++		 * the FSM so it is never stranded.  At the batch end, extend.
++		 */
++		if (otherBuffer == InvalidBuffer)
++			UnlockReleaseBuffer(buffer);
++		else if (otherBlock != targetBlock)
++		{
++			UnlockReleaseBuffer(buffer);
++			LockBuffer(otherBuffer, BUFFER_LOCK_UNLOCK);
++		}
++		else
++			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
++
++		RecordPageWithFreeSpace(relation, targetBlock, pageFreeSpace);
++
++		if (state->batchend[oclass] != InvalidBlockNumber &&
++			targetBlock < state->batchend[oclass])
++			targetBlock++;
++		else
++			break;
++	}
++
++	/* Have to extend the relation: a new batch for this class */
++	if (state->rsvid[oclass] != 0)
++	{
++		/* the exhausted batch has no usable space for this class: drop it */
++		heapnd_coord_drop(state->rel, oclass, state->rsvid[oclass]);
++		state->rsvid[oclass] = 0;
++	}
++
++	/*
++	 * Reusable-range discovery (plan-04 section 6.5): try to activate a
++	 * candidate range of this class before extending.  Candidates are
++	 * validated spans: bounds are rechecked against the current relation
++	 * size (truncate), and every page still has to pass the normal heap
++	 * acceptance test in the walk above.  A rejected candidate is dropped
++	 * from the pool, so retries always make progress; bounded by
++	 * HEAPND_COORD_MAX_ATTEMPTS.
++	 */
++	{
++		BlockNumber cand_first = InvalidBlockNumber;
++		BlockNumber cand_npages = 0;
++		uint64		cand_rsvid = 0;
++		int			attempt;
++
++		for (attempt = 0; attempt < HEAPND_COORD_MAX_ATTEMPTS; attempt++)
++		{
++			if (!heapnd_coord_activate(state->rel, oclass, &cand_rsvid,
++									   &cand_first, &cand_npages))
++				break;			/* no candidates: fall through to extension */
++
++			if (cand_first >= RelationGetNumberOfBlocks(relation) ||
++				cand_first + cand_npages >
++				RelationGetNumberOfBlocks(relation))
++			{
++				/* stale candidate after truncate: reject and retry */
++				heapnd_coord_drop(state->rel, oclass, cand_rsvid);
++				continue;
++			}
++
++			/* validated span: walk it with the normal protocol */
++			targetBlock = cand_first;
++			state->rsvid[oclass] = cand_rsvid;
++			state->curblk[oclass] = targetBlock;
++			state->batchend[oclass] = cand_first + cand_npages - 1;
++			goto loop;
++		}
++	}
++
++	if (heapnd_coord_claim(state->rel, oclass, num_pages,
++						   &state->rsvid[oclass]))
++	{
++		/*
++		 * Tracked batch: the lane is CLAIMING while we extend (outside the
++		 * directory lock, per the concurrency contract); on failure the
++		 * claim is refunded before the error propagates.
++		 */
++		PG_TRY();
++		{
++			buffer = RelationAddBlocks(relation, NULL, num_pages, true,
++									   &unlockedTargetBuffer);
++		}
++		PG_CATCH();
++		{
++			heapnd_coord_unclaim(state->rel, oclass, state->rsvid[oclass]);
++			state->rsvid[oclass] = 0;
++			PG_RE_THROW();
++		}
++		PG_END_TRY();
++		heapnd_coord_publish(state->rel, oclass, state->rsvid[oclass],
++							 BufferGetBlockNumber(buffer));
++	}
++	else
++	{
++		/* bounded fallback: untracked batch, as the pre-4A prototype */
++		buffer = RelationAddBlocks(relation, NULL, num_pages, true,
++								   &unlockedTargetBuffer);
++	}
++
++	targetBlock = BufferGetBlockNumber(buffer);
++	page = BufferGetPage(buffer);
++
++	state->curblk[oclass] = targetBlock;
++	state->batchend[oclass] = targetBlock + num_pages - 1;
++
++	/*
++	 * The page is empty, pin vmbuffer to set all_frozen bit later if the
++	 * caller wants frozen inserts; same protocol as the stock function.
++	 */
++	if (options & HEAP_INSERT_FROZEN)
++	{
++		Assert(PageGetMaxOffsetNumber(page) == 0);
++
++		if (!visibilitymap_pin_ok(targetBlock, *vmbuffer))
++		{
++			if (!unlockedTargetBuffer)
++				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
++			unlockedTargetBuffer = true;
++			visibilitymap_pin(relation, targetBlock, vmbuffer);
++		}
++	}
++
++	recheckVmPins = false;
++	if (unlockedTargetBuffer)
++	{
++		if (otherBuffer != InvalidBuffer)
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		recheckVmPins = true;
++	}
++	else if (otherBuffer != InvalidBuffer)
++	{
++		Assert(otherBuffer != buffer);
++		Assert(targetBlock > otherBlock);
++
++		if (unlikely(!ConditionalLockBuffer(otherBuffer)))
++		{
++			unlockedTargetBuffer = true;
++			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
++			LockBuffer(otherBuffer, BUFFER_LOCK_EXCLUSIVE);
++			LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
++		}
++		recheckVmPins = true;
++	}
++
++	if (recheckVmPins)
++	{
++		if (GetVisibilityMapPins(relation, otherBuffer, buffer,
++								 otherBlock, targetBlock, vmbuffer_other,
++								 vmbuffer))
++			unlockedTargetBuffer = true;
++	}
++
++	/*
++	 * If the target buffer was temporarily unlocked since the relation
++	 * extension, another backend may have used the page meanwhile.
++	 */
++	pageFreeSpace = PageGetHeapFreeSpace(page);
++	if (len > pageFreeSpace)
++	{
++		if (unlockedTargetBuffer)
++		{
++			if (otherBuffer != InvalidBuffer)
++				LockBuffer(otherBuffer, BUFFER_LOCK_UNLOCK);
++			UnlockReleaseBuffer(buffer);
++
++			goto loop;
++		}
++		elog(PANIC, "tuple is too big: size %zu", len);
++	}
++
++	return buffer;
++}
+--- a/src/backend/access/heap/rewriteheap.c
++++ b/src/backend/access/heap/rewriteheap.c
+@@ -107,6 +107,7 @@
+ #include "access/heapam.h"
+ #include "access/heapam_xlog.h"
+ #include "access/heaptoast.h"
++#include "access/heapnd_stamp.h"
+ #include "access/rewriteheap.h"
+ #include "access/transam.h"
+ #include "access/xact.h"
+@@ -643,6 +644,14 @@
+ 	else
+ 		heaptup = tup;
+ 
++	/*
++	 * HeapND: a heap rewrite (VACUUM FULL / CLUSTER / REPACK / ALTER ...
++	 * rewrite) starts every lineage over with stamp zero (plan-04 section
++	 * 4.3).  heaptup is an owned, writable representation here (callers
++	 * already mutate its t_ctid), never a pointer into a pinned page.
++	 */
++	heapnd_stamp_clear(heaptup->t_data);
++
+ 	len = MAXALIGN(heaptup->t_len); /* be conservative */
+ 
+ 	/*
+--- a/src/backend/access/transam/xlog.c
++++ b/src/backend/access/transam/xlog.c
+@@ -87,6 +87,7 @@
+ #include "storage/bufmgr.h"
+ #include "storage/fd.h"
+ #include "storage/ipc.h"
++#include "storage/write_placement.h"
+ #include "storage/large_object.h"
+ #include "storage/latch.h"
+ #include "storage/predicate.h"
+@@ -3277,7 +3278,11 @@
+ 					 errmsg("could not open file \"%s\": %m", path)));
+ 	}
+ 	else
++	{
++		/* advisory write-lifetime hint (HeapND-FDP) on reused WAL segment */
++		pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, path);
+ 		return fd;
++	}
+ 
+ 	/*
+ 	 * Initialize an empty (all zeroes) segment.  NOTE: it is possible that
+@@ -3300,6 +3305,9 @@
+ 		ereport(ERROR,
+ 				(errcode_for_file_access(),
+ 				 errmsg("could not create file \"%s\": %m", tmppath)));
++
++	/* advisory write-lifetime hint (HeapND-FDP) on new WAL segment */
++	pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, tmppath);
+ 
+ 	/* Measure I/O timing when initializing segment */
+ 	io_start = pgstat_prepare_io_time(track_wal_io_timing);
+@@ -3687,6 +3695,9 @@
+ 		ereport(PANIC,
+ 				(errcode_for_file_access(),
+ 				 errmsg("could not open file \"%s\": %m", path)));
++
++	/* advisory write-lifetime hint (HeapND-FDP) on WAL segment */
++	pg_apply_write_lifetime(fd, PG_WRITECAT_WAL, path);
+ 
+ 	return fd;
+ }
+--- a/src/backend/storage/file/Makefile
++++ b/src/backend/storage/file/Makefile
+@@ -18,6 +18,7 @@
+ 	fd.o \
+ 	fileset.o \
+ 	reinit.o \
+-	sharedfileset.o
++	sharedfileset.o \
++	write_placement.o
+ 
+ include $(top_srcdir)/src/backend/common.mk
+--- a/src/backend/storage/file/fd.c
++++ b/src/backend/storage/file/fd.c
+@@ -97,6 +97,7 @@
+ #include "storage/aio.h"
+ #include "storage/fd.h"
+ #include "storage/ipc.h"
++#include "storage/write_placement.h"
+ #include "utils/guc.h"
+ #include "utils/guc_hooks.h"
+ #include "utils/resowner.h"
+@@ -1559,6 +1560,21 @@
+ #endif
+ 
+ /*
++ * FileGetOSFd - return the operating-system descriptor underlying a VFD.
++ *
++ * For advisory per-file operations that must go to the OS level (e.g.
++ * Linux write-lifetime hints).  The caller must hold the VFD open; if
++ * the descriptor pool reclaimed the physical descriptor, this returns
++ * VFD_CLOSED and the caller should skip the operation.
++ */
++int
++FileGetOSFd(File file)
++{
++	Assert(FileIsValid(file));
++	return VfdCache[file].fd;
++}
++
++/*
+  * Open a file with PathNameOpenFilePerm() and pass default file mode for the
+  * fileMode parameter.
+  */
+@@ -1831,6 +1847,11 @@
+ 			elog(ERROR, "could not create temporary file \"%s\": %m",
+ 				 tempfilepath);
+ 	}
++
++	/* advisory write-lifetime hint (HeapND-FDP): temp files are transient */
++	if (file > 0)
++		pg_apply_write_lifetime(FileGetOSFd(file), PG_WRITECAT_TEMP,
++								tempfilepath);
+ 
+ 	return file;
+ }
+--- /dev/null
++++ b/src/backend/storage/file/write_placement.c
+@@ -0,0 +1,185 @@
++/*-------------------------------------------------------------------------
++ *
++ * write_placement.c
++ *	  Storage write-lifetime hints (HeapND-FDP research prototype).
++ *
++ * See write_placement.h for the design contract.  Implementation notes:
++ *
++ * - F_SET_RW_HINT takes a userspace POINTER to the u64 hint value, not
++ *   the value itself (verified empirically on kernel 7.0.0-44: a by-value
++ *   call fails with EFAULT, matching the kernel's copy_from_user path).
++ * - A successful fcntl() is not evidence of FDP placement (kernel/device
++ *   qualification lives in tmp/fdp-00.md); it only proves the hint was
++ *   accepted.  Placement propagation is a separate qualification gate.
++ * - Failure is never propagated: hinting is advisory.  The first failure
++ *   per category per process is logged (trace), subsequent ones silent.
++ *
++ * src/backend/storage/file/write_placement.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "storage/write_placement.h"
++
++#include <fcntl.h>
++
++/*
++ * Linux write-lifetime hint ABI (uapi linux/fcntl.h).  glibc's fcntl.h may
++ * lag the kernel, and linux/fcntl.h conflicts with it (struct
++ * redefinitions), so define the constants locally when absent.  The values
++ * are part of the stable kernel uapi.
++ */
++#ifdef __linux__
++#ifndef F_SET_RW_HINT
++#ifndef F_LINUX_SPECIFIC_BASE
++#define F_LINUX_SPECIFIC_BASE	1024
++#endif
++#define F_SET_RW_HINT		(F_LINUX_SPECIFIC_BASE + 12)
++#define RWH_WRITE_LIFE_NOT_SET	0
++#define RWH_WRITE_LIFE_NONE	1
++#define RWH_WRITE_LIFE_SHORT	2
++#define RWH_WRITE_LIFE_MEDIUM	3
++#define RWH_WRITE_LIFE_LONG		4
++#define RWH_WRITE_LIFE_EXTREME	5
++#endif							/* !F_SET_RW_HINT */
++#endif							/* __linux__ */
++
++bool		heapnd_fdp_enabled = false;
++int			heapnd_fdp_wal_lifetime = PG_WRITE_LIFE_SHORT;
++int			heapnd_fdp_temp_lifetime = PG_WRITE_LIFE_SHORT;
++int			heapnd_fdp_main_lifetime = PG_WRITE_LIFE_LONG;
++int			heapnd_fdp_meta_lifetime = PG_WRITE_LIFE_DEFAULT;
++bool		heapnd_fdp_trace = false;
++
++const struct config_enum_entry heapnd_fdp_lifetime_options[] = {
++	{"default", PG_WRITE_LIFE_DEFAULT, false},
++	{"short", PG_WRITE_LIFE_SHORT, false},
++	{"medium", PG_WRITE_LIFE_MEDIUM, false},
++	{"long", PG_WRITE_LIFE_LONG, false},
++	{"extreme", PG_WRITE_LIFE_EXTREME, false},
++	{NULL, 0, false}
++};
++
++/* first-failure flags per category (process-local; trace only) */
++static bool heapnd_fdp_failed[PG_WRITECAT_OTHER + 1];
++
++static const char *
++heapnd_fdp_category_name(PgWriteCategory cat)
++{
++	switch (cat)
++	{
++		case PG_WRITECAT_WAL:
++			return "wal";
++		case PG_WRITECAT_TEMP:
++			return "temp";
++		case PG_WRITECAT_MAIN:
++			return "main";
++		case PG_WRITECAT_META:
++			return "meta";
++		default:
++			return "other";
++	}
++}
++
++static const char *
++heapnd_fdp_lifetime_name(int life)
++{
++	switch (life)
++	{
++		case PG_WRITE_LIFE_SHORT:
++			return "short";
++		case PG_WRITE_LIFE_MEDIUM:
++			return "medium";
++		case PG_WRITE_LIFE_LONG:
++			return "long";
++		case PG_WRITE_LIFE_EXTREME:
++			return "extreme";
++		default:
++			return "default";
++	}
++}
++
++static int
++heapnd_fdp_category_lifetime(PgWriteCategory cat)
++{
++	switch (cat)
++	{
++		case PG_WRITECAT_WAL:
++			return heapnd_fdp_wal_lifetime;
++		case PG_WRITECAT_TEMP:
++			return heapnd_fdp_temp_lifetime;
++		case PG_WRITECAT_MAIN:
++			return heapnd_fdp_main_lifetime;
++		case PG_WRITECAT_META:
++			return heapnd_fdp_meta_lifetime;
++		default:
++			return PG_WRITE_LIFE_DEFAULT;
++	}
++}
++
++void
++pg_apply_write_lifetime(int fd, PgWriteCategory cat, const char *what)
++{
++	int			life;
++#ifdef F_SET_RW_HINT
++	uint64		hint;
++#endif
++
++	if (!heapnd_fdp_enabled)
++		return;
++	life = heapnd_fdp_category_lifetime(cat);
++	if (life == PG_WRITE_LIFE_DEFAULT)
++		return;
++
++#ifdef F_SET_RW_HINT
++	switch (life)
++	{
++		case PG_WRITE_LIFE_SHORT:
++			hint = RWH_WRITE_LIFE_SHORT;
++			break;
++		case PG_WRITE_LIFE_MEDIUM:
++			hint = RWH_WRITE_LIFE_MEDIUM;
++			break;
++		case PG_WRITE_LIFE_LONG:
++			hint = RWH_WRITE_LIFE_LONG;
++			break;
++		case PG_WRITE_LIFE_EXTREME:
++			hint = RWH_WRITE_LIFE_EXTREME;
++			break;
++		default:
++			hint = RWH_WRITE_LIFE_NOT_SET;
++			break;
++	}
++
++	if (fcntl(fd, F_SET_RW_HINT, &hint) == 0)
++	{
++		if (heapnd_fdp_trace)
++			ereport(LOG,
++					(errmsg("heapnd fdp: hint %s applied to %s file (%s)",
++							heapnd_fdp_lifetime_name(life),
++							heapnd_fdp_category_name(cat), what)));
++		return;
++	}
++
++	/* advisory: report once per category per process, never fail the I/O */
++	if (!heapnd_fdp_failed[cat])
++	{
++		int			save_errno = errno;
++
++		heapnd_fdp_failed[cat] = true;
++		ereport(LOG,
++				(errmsg("heapnd fdp: write-lifetime hint not applied to %s file (%s): %m",
++						heapnd_fdp_category_name(cat), what)));
++		errno = save_errno;
++	}
++#else							/* !F_SET_RW_HINT */
++	if (!heapnd_fdp_failed[cat])
++	{
++		heapnd_fdp_failed[cat] = true;
++		ereport(LOG,
++				(errmsg("heapnd fdp: write-lifetime hints unsupported by this build (%s file, %s)",
++						heapnd_fdp_category_name(cat), what)));
++	}
++#endif
++}
+--- a/src/backend/storage/smgr/md.c
++++ b/src/backend/storage/smgr/md.c
+@@ -36,6 +36,7 @@
+ #include "storage/bufmgr.h"
+ #include "storage/fd.h"
+ #include "storage/md.h"
++#include "storage/write_placement.h"
+ #include "storage/relfilelocator.h"
+ #include "storage/smgr.h"
+ #include "storage/sync.h"
+@@ -268,6 +269,13 @@
+ 	mdfd = &reln->md_seg_fds[forknum][0];
+ 	mdfd->mdfd_vfd = fd;
+ 	mdfd->mdfd_segno = 0;
++
++	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
++	if (FileGetOSFd(fd) >= 0)
++		pg_apply_write_lifetime(FileGetOSFd(fd),
++								forknum == MAIN_FORKNUM ?
++								PG_WRITECAT_MAIN : PG_WRITECAT_META,
++								path.str);
+ 
+ 	if (!SmgrIsTemp(reln))
+ 		register_dirty_segment(reln, forknum, mdfd);
+@@ -701,6 +709,13 @@
+ 	mdfd = &reln->md_seg_fds[forknum][0];
+ 	mdfd->mdfd_vfd = fd;
+ 	mdfd->mdfd_segno = 0;
++
++	/* advisory write-lifetime hint (HeapND-FDP), per fork category */
++	if (FileGetOSFd(fd) >= 0)
++		pg_apply_write_lifetime(FileGetOSFd(fd),
++								forknum == MAIN_FORKNUM ?
++								PG_WRITECAT_MAIN : PG_WRITECAT_META,
++								path.str);
+ 
+ 	Assert(_mdnblocks(reln, forknum, mdfd) <= ((BlockNumber) RELSEG_SIZE));
+ 
+--- a/src/backend/utils/misc/guc_parameters.dat
++++ b/src/backend/utils/misc/guc_parameters.dat
+@@ -1233,6 +1233,194 @@
+   boot_val => 'NULL',
+ },
+ 
++{ name => 'heapnd.batch_pages', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Pages per allocation batch per lifetime class (prototype allocator).',
++  variable => 'heapnd_batch_pages',
++  boot_val => '32',
++  min => '1',
++  max => '64',
++},
++
++{ name => 'heapnd.classifier', type => 'enum', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Steering classifier: reference (future-knowing) or random (randomized control).',
++  variable => 'heapnd_classifier',
++  boot_val => 'HEAPND_CLASSIFIER_REFERENCE',
++  options => 'heapnd_classifier_options',
++},
++
++{ name => 'heapnd.cold_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Fillfactor target (percent) for cold-class pages.',
++  variable => 'heapnd_cold_fillfactor',
++  boot_val => '100',
++  min => '10',
++  max => '100',
++},
++
++{ name => 'heapnd.coord', type => 'bool', context => 'PGC_POSTMASTER', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Enable shared-memory batch-reservation coordination (restart required).',
++  variable => 'heapnd_coord',
++  boot_val => 'true',
++},
++
++{ name => 'heapnd.coord_lanes', type => 'int', context => 'PGC_POSTMASTER', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Reservation lanes per lifetime class per relation (restart required).',
++  variable => 'heapnd_coord_lanes',
++  boot_val => '4',
++  min => '1',
++  max => '8',
++},
++
++{ name => 'heapnd.coord_max_relations', type => 'int', context => 'PGC_POSTMASTER', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Maximum relation entries in the coordination pool (restart required).',
++  variable => 'heapnd_coord_max_relations',
++  boot_val => '256',
++  min => '8',
++  max => '4096',
++},
++
++{ name => 'heapnd.coord_trace', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Emit structured coordination trace lines to the postmaster log.',
++  variable => 'heapnd_coord_trace',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.decay_mode', type => 'enum', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Lineage-stamp decay mode: none or xid-age based.',
++  variable => 'heapnd_decay_mode',
++  boot_val => 'HEAPND_DECAY_XID',
++  options => 'heapnd_decay_mode_options',
++},
++
++{ name => 'heapnd.decay_window', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'XID-age window for lineage-stamp decay; one stamp level decays per window.',
++  variable => 'heapnd_decay_window',
++  boot_val => '100000',
++  min => '1',
++  max => '2147483647',
++},
++
++{ name => 'heapnd.enabled', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Enable the reference-classifier research allocator (prototype only).',
++  variable => 'heapnd_enabled',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.fdp_enabled', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Enable advisory storage write-lifetime hints (HeapND-FDP prototype).',
++  variable => 'heapnd_fdp_enabled',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.fdp_main_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for relation main-fork files.',
++  variable => 'heapnd_fdp_main_lifetime',
++  boot_val => 'PG_WRITE_LIFE_LONG',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.fdp_meta_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for FSM/VM metadata fork files.',
++  variable => 'heapnd_fdp_meta_lifetime',
++  boot_val => 'PG_WRITE_LIFE_DEFAULT',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.fdp_temp_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for executor temporary files.',
++  variable => 'heapnd_fdp_temp_lifetime',
++  boot_val => 'PG_WRITE_LIFE_SHORT',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.fdp_trace', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Emit write-lifetime hint application lines to the server log.',
++  variable => 'heapnd_fdp_trace',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.fdp_wal_lifetime', type => 'enum', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Write-lifetime class for WAL segment files.',
++  variable => 'heapnd_fdp_wal_lifetime',
++  boot_val => 'PG_WRITE_LIFE_SHORT',
++  options => 'heapnd_fdp_lifetime_options',
++},
++
++{ name => 'heapnd.heat', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Track per-64-block-region update heat in the coordination shmem (L1 telemetry, measurement only).',
++  variable => 'heapnd_heat',
++  boot_val => 'false',
++},
++
++{ name => 'heapnd.heat_dump', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Dump the region-heat map to the server log when set on.',
++  variable => 'heapnd_heat_dump',
++  boot_val => 'false',
++  assign_hook => 'heapnd_heat_dump_assign',
++},
++
++{ name => 'heapnd.hot_fillfactor', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Fillfactor target (percent) for hot-class pages.',
++  variable => 'heapnd_hot_fillfactor',
++  boot_val => '65',
++  min => '10',
++  max => '100',
++},
++
++{ name => 'heapnd.hot_lo', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Lower bound of the reference classifier\'s hot id range (0 = no lower bound).',
++  variable => 'heapnd_hot_lo',
++  boot_val => '0',
++  min => '0',
++  max => '2147483647',
++},
++
++{ name => 'heapnd.hot_threshold', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Rows whose first bigint attribute is <= this value are classified hot.',
++  variable => 'heapnd_hot_threshold',
++  boot_val => '0',
++  min => '0',
++  max => '2147483647',
++},
++
++{ name => 'heapnd.max_reserved_pages', type => 'int', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Instance-wide budget of reserved batch pages (HeapND coordination).',
++  variable => 'heapnd_max_reserved_pages',
++  boot_val => '8192',
++  min => '0',
++  max => '2147483647',
++},
++
++{ name => 'heapnd.random_rows', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Randomized-control population size: hot iff hash(id) mod this < heapnd.hot_threshold.',
++  variable => 'heapnd_random_rows',
++  boot_val => '0',
++  min => '0',
++  max => '2147483647',
++},
++
++{ name => 'heapnd.stamp_hot_threshold', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Prospective lineage stamp at or above which an updated tuple is classified hot.',
++  variable => 'heapnd_stamp_hot_threshold',
++  boot_val => '2',
++  min => '1',
++  max => '3',
++},
++
++{ name => 'heapnd.stamp_mode', type => 'enum', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Lineage-stamp kill switch: off (legacy), observation (write only), full (write and steer).',
++  variable => 'heapnd_stamp_mode',
++  boot_val => 'HEAPND_STAMP_MODE_OFF',
++  options => 'heapnd_stamp_mode_options',
++},
++
++{ name => 'heapnd.ttl_buckets', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
++  short_desc => 'Expiry buckets for the TTL prototype insert routing: 0 disables; N>0 routes INSERTs to class 2 + (id mod N).',
++  variable => 'heapnd_ttl_buckets',
++  boot_val => '0',
++  min => '0',
++  max => '4',
++},
++
+ { name => 'hosts_file', type => 'string', context => 'PGC_POSTMASTER', group => 'FILE_LOCATIONS',
+   short_desc => 'Sets the server\'s "hosts" configuration file.',
+   flags => 'GUC_SUPERUSER_ONLY',
+@@ -3673,3 +3861,4 @@
+ },
+ 
+ ]
++
+--- a/src/backend/utils/misc/guc_tables.c
++++ b/src/backend/utils/misc/guc_tables.c
+@@ -32,6 +32,8 @@
+ #include "access/commit_ts.h"
+ #include "access/gin.h"
+ #include "access/htup_details.h"
++#include "access/heapnd_stamp.h"
++#include "storage/write_placement.h"
+ #include "access/slru.h"
+ #include "access/toast_compression.h"
+ #include "access/twophase.h"
+@@ -107,6 +109,41 @@
+ #include "utils/rls.h"
+ #include "utils/xml.h"
+ 
++/* reference-classifier research prototype variables (defined in hio.c) */
++extern bool heapnd_enabled;
++extern int heapnd_classifier;
++extern int heapnd_hot_lo;
++extern int heapnd_hot_threshold;
++extern int heapnd_random_rows;
++extern int heapnd_hot_fillfactor;
++extern int heapnd_cold_fillfactor;
++extern int heapnd_batch_pages;
++extern int heapnd_ttl_buckets;
++extern int	heapnd_stamp_mode;
++extern int	heapnd_stamp_hot_threshold;
++extern int	heapnd_decay_mode;
++extern int	heapnd_decay_window;
++extern const struct config_enum_entry heapnd_stamp_mode_options[];
++extern const struct config_enum_entry heapnd_decay_mode_options[];
++extern const struct config_enum_entry heapnd_classifier_options[];
++/* coordination prototype variables (defined in heapnd_coord.c) */
++extern bool heapnd_coord;
++extern int heapnd_coord_lanes;
++extern int heapnd_coord_max_relations;
++extern int heapnd_max_reserved_pages;
++extern bool heapnd_coord_trace;
++extern bool heapnd_heat;
++extern bool heapnd_heat_dump;
++extern void heapnd_heat_dump_assign(bool newval, void *extra);
++/* write-lifetime prototype variables (defined in write_placement.c) */
++extern bool heapnd_fdp_enabled;
++extern int heapnd_fdp_wal_lifetime;
++extern int heapnd_fdp_temp_lifetime;
++extern int heapnd_fdp_main_lifetime;
++extern int heapnd_fdp_meta_lifetime;
++extern bool heapnd_fdp_trace;
++extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
++
+ #ifdef TRACE_SYNCSCAN
+ #include "access/syncscan.h"
+ #endif
+--- /dev/null
++++ b/src/include/access/heapnd_coord.h
+@@ -0,0 +1,192 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapnd_coord.h
++ *	  Shared-memory batch-reservation coordination (HeapND research
++ *	  prototype, plan-04 section 6, Phase 4A).
++ *
++ * Fixed, bounded pool of per-relation reservation state allocated at
++ * postmaster start via the builtin ShmemCallbacks mechanism (no preload
++ * required).  Coordination is advisory: reservations only steer which
++ * pages a backend targets for a lifetime class; every destination is
++ * still validated by the normal heap acceptance test, so placement
++ * quality can degrade, never correctness.
++ *
++ * Identities (plan-04 F06):
++ *   - relation generation  = RelFileLocator (a TRUNCATE/rewrite creates a
++ *     new relfilenode, so stale entries can never match a live Relation;
++ *     worst case is advisory contamination, never unsafe page use)
++ *   - batch reservation ID = 64-bit serial, never reused for the
++ *     segment's lifetime
++ *   - logical range        = the [first, first+npages) block run itself
++ *
++ * Owner cleanup (plan-04 F05): owners are PGPROC slot numbers
++ * (MyProcNumber), never OS PIDs; a slot is only reused after the previous
++ * owner's on_shmem_exit cleanup has run.  ERROR and subtransaction
++ * abort do NOT release a lane: reservations are backend-local placement
++ * state, not transaction-owned changes.  At backend exit, HELD lanes are
++ * deactivated to INACTIVE (their published ranges become reusable
++ * candidates for their class - the physical-space rediscovery of
++ * abandoned batches, plan-04 section 6.5) and CLAIMING lanes are freed
++ * (their extended pages stay FSM-visible).  SIGKILL cannot run the
++ * callback; a kill -9 leak is bounded by the lane count and stays
++ * correct because batch pages are recorded in the FSM at reservation
++ * time.
++ *
++ * Concurrency contract (plan-04 section 6.2): the directory lock is only
++ * ever held for short in-memory operations - never while extending the
++ * relation or waiting for a heap buffer, and never during candidate use.
++ * A lane is exclusive to its owner for the reservation's lifetime, so the
++ * owner re-uses its cached reservation without per-insert lock traffic;
++ * the publication token exists for non-owner readers (Phase 5) and the
++ * test suite.
++ *
++ * src/include/access/heapnd_coord.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef HEAPND_COORD_H
++#define HEAPND_COORD_H
++
++#include "port/atomics.h"
++#include "storage/block.h"
++#include "storage/lwlock.h"
++#include "storage/relfilelocator.h"
++#include "storage/shmem.h"
++
++/* bounds (lane count is a GUC up to this hard maximum) */
++#define HEAPND_COORD_MAX_LANES	8
++
++/*
++ * allocation classes: 0 = cold, 1 = hot, 2..HEAPND_NUM_CLASSES-1 = expiry
++ * buckets (TTL prototype, Phase 7.2).  The hot/cold machinery uses only
++ * classes 0/1; expiry buckets share the cold fillfactor and otherwise follow
++ * identical lane semantics.
++ */
++#define HEAPND_NUM_CLASSES		6
++
++/* lane states (every transition bumps the lane's publication token) */
++#define HEAPND_LANE_FREE		0	/* available for reservation */
++#define HEAPND_LANE_CLAIMING	1	/* claimed, relation extension in flight */
++#define HEAPND_LANE_HELD		2	/* published batch range (ACTIVE) */
++#define HEAPND_LANE_INACTIVE	3	/* reusable candidate range (plan-04 6.5) */
++
++/*
++ * L1 region-heat telemetry (Phase 7.4, measurement only).  Per relation,
++ * a small array of per-64-block region counters, lazy-decayed by activity-
++ * clock epochs.  Spatial analysis only: NOTHING in the allocator, the
++ * classifier or lane management reads these counters; they exist to answer
++ * "which physical regions actually receive update activity" without the
++ * spatial aliasing of classification decisions (region heat is not tuple
++ * heat).  Slot allocation is modulo HEAPND_REGIONS_PER_REL; collisions
++ * overwrite (acceptable for bounded benchmark tables, documented).
++ */
++#define HEAPND_REGIONS_PER_REL	128
++#define HEAPND_REGION_BLOCKS	64
++#define HEAPND_HEAT_EPOCH_XIDS	10000	/* one decay epoch per 10k clock XIDs */
++#define HEAPND_HEAT_MAX		255
++
++typedef struct HeapndRegion
++{
++	BlockNumber region;			/* region base block, InvalidBlockNumber = unused */
++	uint32		epoch;			/* last decay epoch (lazy decay) */
++	uint16		heat;			/* saturating counter, shifted down per epoch */
++	uint8		flags;
++	uint8		pad;
++} HeapndRegion;
++
++/* bounded attempts for candidate activation before extension (plan-04) */
++#define HEAPND_COORD_MAX_ATTEMPTS	8
++
++typedef struct HeapndLane
++{
++	pg_atomic_uint64 token;		/* publication token (plan-04 F07) */
++	uint64		rsvid;			/* reservation serial */
++	int			procslot;		/* owner (MyProcNumber), -1 when free */
++	BlockNumber first;			/* published range start (when HELD) */
++	BlockNumber npages;			/* intended/published range length */
++	uint8		state;
++	uint8		pad;
++} HeapndLane;
++
++typedef struct HeapndRelEntry
++{
++	RelFileLocator locator;		/* hash key = generation identity */
++	uint64		epoch;			/* create/evict epoch (ABA guard) */
++	HeapndLane	lanes[HEAPND_NUM_CLASSES][HEAPND_COORD_MAX_LANES];
++	HeapndRegion regions[HEAPND_REGIONS_PER_REL];	/* L1 telemetry */
++} HeapndRelEntry;
++
++typedef struct HeapndCoordHeader
++{
++	LWLock		lock;			/* directory lock: short in-memory ops only */
++	uint64		rsvid_seq;		/* next reservation serial (under lock) */
++	uint64		epoch_seq;		/* next entry epoch (under lock) */
++	uint64		budget_used;	/* reserved pages, instance-wide (under lock) */
++	uint64		ctr_rel_miss;	/* relation-entry exhaustion events */
++	uint64		ctr_lane_miss;	/* no free lane events */
++	uint64		ctr_budget_miss;	/* reservation-budget exhaustion events */
++	uint64		ctr_evict;		/* inactive-entry evictions */
++} HeapndCoordHeader;
++
++extern const ShmemCallbacks HeapndShmemCallbacks;
++
++extern bool heapnd_coord;
++extern int	heapnd_coord_lanes;
++extern int	heapnd_coord_max_relations;
++extern int	heapnd_max_reserved_pages;
++extern bool heapnd_coord_trace;
++extern bool heapnd_heat;
++extern bool heapnd_heat_dump;
++
++/* claim a free lane for (locator, oclass); false -> caller falls back */
++extern bool heapnd_coord_claim(RelFileLocator locator, int oclass,
++							   BlockNumber npages, uint64 *rsvid);
++/* publish the extended range: CLAIMING -> HELD */
++extern void heapnd_coord_publish(RelFileLocator locator, int oclass,
++								 uint64 rsvid, BlockNumber first);
++/* undo a claim (extension failed); refunds the budget charge */
++extern void heapnd_coord_unclaim(RelFileLocator locator, int oclass,
++								 uint64 rsvid);
++/*
++ * deactivate a held lane (batch exhausted or owner cache evicted):
++ * HELD -> INACTIVE.  The range stays in the directory as a reusable
++ * candidate for its class (physical space rediscovery, plan-04 section
++ * 6.5), and adjacent INACTIVE ranges of the same class are coalesced
++ * (only after release - active reservations are never coalesced, F06).
++ */
++extern void heapnd_coord_deactivate(RelFileLocator locator, int oclass,
++									uint64 rsvid);
++/*
++ * activate a reusable candidate: INACTIVE -> HELD with a fresh
++ * reservation serial, owner = caller, budget charged.  Returns the
++ * candidate's published range.  false -> caller proceeds to claim+extend.
++ * Bounded by the relation's lane count; the caller retries up to
++ * HEAPND_COORD_MAX_ATTEMPTS times.
++ */
++extern bool heapnd_coord_activate(RelFileLocator locator, int oclass,
++								  uint64 *rsvid, BlockNumber *first,
++								  BlockNumber *npages);
++/*
++ * drop a held lane entirely (HELD -> FREE, budget refunded): reject a
++ * candidate that failed validation/acceptance, or retire a batch fully
++ * exhausted by its owner.  Unlike deactivate, no history is kept.
++ */
++extern void heapnd_coord_drop(RelFileLocator locator, int oclass,
++							  uint64 rsvid);
++/* validate that a reservation snapshot is still published (tests/Phase 5) */
++extern bool heapnd_coord_validate(RelFileLocator locator, int oclass,
++								  uint64 rsvid, uint64 token);
++
++/*
++ * L1 telemetry (measurement only, Phase 7.4): record an update event on a
++ * block's 64-block region.  Called only from the stamp-mode update path
++ * when heapnd.heat=on; never read back by the allocator.
++ */
++extern void heapnd_heat_touch(RelFileLocator locator, BlockNumber block,
++							  uint32 epoch_clock);
++/* dump every tracked region of every relation as structured LOG lines */
++extern void heapnd_heat_dump_all(void);
++/* heapnd.heat_dump assign hook: dump then reset to off */
++extern void heapnd_heat_dump_assign(bool newval, void *extra);
++
++#endif							/* HEAPND_COORD_H */
+--- /dev/null
++++ b/src/include/access/heapnd_stamp.h
+@@ -0,0 +1,82 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapnd_stamp.h
++ *	  Two-bit tuple lineage stamps (HeapND hot/cold research prototype).
++ *
++ * The lineage stamp records how confidently a row is believed to be
++ * "hot" (frequently updated).  It lives in t_infomask2 bits 0x1800,
++ * verified unused by core heap in PG19 (htup_details.h: "bits 0x1800 are
++ * available").  heap_prepare_insert() clears only HEAP2_XACT_MASK, so no
++ * stock code path touches these bits; every writer in the prototype sets
++ * them explicitly.
++ *
++ * Semantics (plan-04 section 4):
++ *
++ *	S_new = min(3, max(0, S_old - age/window) + 1)
++ *
++ * applied once per UPDATE, where S_old is the superseded tuple's stamp
++ * and age is the distance of the superseded tuple's xmin behind the
++ * cluster's allocation horizon in XIDs.  It is a recurring-update
++ * detector, not a rate estimator.
++ *
++ * Stamp-zero for every new lineage is an explicit invariant: inserts
++ * clear the bits unconditionally, and so do heap rewrites (VACUUM FULL /
++ * CLUSTER / REPACK / ALTER ... rewrite).
++ *
++ * This is a research prototype wired into a core patch.  The constants
++ * and helpers live in this header so that heapam.c, hio.c and
++ * rewriteheap.c share one definition and a future extension-local fork
++ * can lift them verbatim.
++ *
++ * src/include/access/heapnd_stamp.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef HEAPND_STAMP_H
++#define HEAPND_STAMP_H
++
++#include "access/htup_details.h"
++
++#define HEAPND_STAMP_MASK	((uint16) 0x1800)
++#define HEAPND_STAMP_SHIFT	11
++#define HEAPND_STAMP_MAX		3
++
++/* heapnd.stamp_mode values (kill switch, plan-04 section 4.4) */
++#define HEAPND_STAMP_MODE_OFF			0	/* legacy: no writes, no reads */
++#define HEAPND_STAMP_MODE_OBSERVATION	1	/* write stamps, never steer */
++#define HEAPND_STAMP_MODE_FULL			2	/* write stamps and steer */
++
++/* heapnd.decay_mode values (plan-04 section 4.1) */
++#define HEAPND_DECAY_NONE	0
++#define HEAPND_DECAY_XID		1
++#define HEAPND_DECAY_ADAPTIVE	2	/* window in update-time (Phase 7.3) */
++
++/*
++ * heapnd.classifier values (plan-04 section 10.4): the reference classifier
++ * is the future-knowing benchmark aid; "random" is the randomized control
++ * (Reference C) with the same row-level hot budget and no future knowledge.
++ */
++#define HEAPND_CLASSIFIER_REFERENCE	0
++#define HEAPND_CLASSIFIER_RANDOM	1
++
++static inline uint8
++heapnd_stamp_get(const HeapTupleHeaderData *hdr)
++{
++	return (uint8) ((hdr->t_infomask2 & HEAPND_STAMP_MASK) >> HEAPND_STAMP_SHIFT);
++}
++
++static inline void
++heapnd_stamp_set(HeapTupleHeaderData *hdr, uint8 stamp)
++{
++	Assert(stamp <= HEAPND_STAMP_MAX);
++	hdr->t_infomask2 = (uint16) ((hdr->t_infomask2 & ~HEAPND_STAMP_MASK) |
++								 (((uint16) stamp << HEAPND_STAMP_SHIFT) & HEAPND_STAMP_MASK));
++}
++
++static inline void
++heapnd_stamp_clear(HeapTupleHeaderData *hdr)
++{
++	hdr->t_infomask2 &= (uint16) ~HEAPND_STAMP_MASK;
++}
++
++#endif							/* HEAPND_STAMP_H */
+--- a/src/include/access/hio.h
++++ b/src/include/access/hio.h
+@@ -58,5 +58,23 @@
+ 										BulkInsertStateData *bistate,
+ 										Buffer *vmbuffer, Buffer *vmbuffer_other,
+ 										int num_pages);
++extern Buffer RelationGetBufferForTupleClass(Relation relation, Size len,
++										   Buffer otherBuffer, uint32 options,
++										   Buffer *vmbuffer, Buffer *vmbuffer_other,
++										   int num_pages, int oclass);
++extern int heapnd_class_savefreespace(int oclass);
++extern bool heapnd_enabled;
++extern int heapnd_classifier;
++extern int heapnd_hot_lo;
++extern int heapnd_hot_threshold;
++extern int heapnd_random_rows;
++extern int heapnd_hot_fillfactor;
++extern int heapnd_cold_fillfactor;
++extern int heapnd_batch_pages;
++extern int heapnd_ttl_buckets;
++extern int	heapnd_stamp_mode;
++extern int	heapnd_stamp_hot_threshold;
++extern int	heapnd_decay_mode;
++extern int	heapnd_decay_window;
+ 
+ #endif							/* HIO_H */
+--- a/src/include/storage/fd.h
++++ b/src/include/storage/fd.h
+@@ -132,6 +132,7 @@
+ /* Operations on virtual Files --- equivalent to Unix kernel file ops */
+ extern File PathNameOpenFile(const char *fileName, int fileFlags);
+ extern File PathNameOpenFilePerm(const char *fileName, int fileFlags, mode_t fileMode);
++extern int	FileGetOSFd(File file);
+ extern File OpenTemporaryFile(bool interXact);
+ extern void FileClose(File file);
+ extern int	FilePrefetch(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info);
+--- a/src/include/storage/subsystemlist.h
++++ b/src/include/storage/subsystemlist.h
+@@ -87,3 +87,6 @@
+ 
+ /* AIO subsystem. This delegates to the method-specific callbacks */
+ PG_SHMEM_SUBSYSTEM(AioShmemCallbacks)
++
++/* HeapND research prototype coordination pool */
++PG_SHMEM_SUBSYSTEM(HeapndShmemCallbacks)
+--- /dev/null
++++ b/src/include/storage/write_placement.h
+@@ -0,0 +1,62 @@
++/*-------------------------------------------------------------------------
++ *
++ * write_placement.h
++ *	  Storage write-lifetime hints (HeapND-FDP research prototype).
++ *
++ * Storage-independent abstraction over Linux F_SET_RW_HINT /
++ * RWH_WRITE_LIFE_* (and, when verified, block-layer write streams / NVMe
++ * FDP).  PostgreSQL assigns each of its file categories a lifetime class
++ * from a server-wide GUC policy; the hint is applied to the inode at file
++ * creation/open.  Hinting is strictly advisory: on unsupported platforms
++ * it degrades to ordinary PostgreSQL I/O and never suppresses or alters a
++ * failed write, and it never changes durability semantics.
++ *
++ * The inode hint is deterministic per category and identical in every
++ * backend, so no two sessions can fight over the same inode's value
++ * (plan: "an inode-level policy must remain consistent across backends").
++ * Heap/index/toast are NOT distinguishable at the md layer (SMgrLocator
++ * carries no relkind); that distinction belongs to FDP-4's higher-level
++ * plumbing.
++ *
++ * src/include/storage/write_placement.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef WRITE_PLACEMENT_H
++#define WRITE_PLACEMENT_H
++
++#include "utils/guc.h"
++
++/* PostgreSQL file categories eligible for a lifetime-hint policy */
++typedef enum PgWriteCategory
++{
++	PG_WRITECAT_WAL = 0,		/* pg_wal segments */
++	PG_WRITECAT_TEMP,			/* executor temporary files */
++	PG_WRITECAT_MAIN,			/* relation main fork (heap/index/toast) */
++	PG_WRITECAT_META,			/* FSM/VM forks */
++	PG_WRITECAT_OTHER			/* everything else (never hinted) */
++} PgWriteCategory;
++
++/* storage-independent lifetime classes (map to RWH_WRITE_LIFE_* on Linux) */
++typedef enum PgWriteLifetime
++{
++	PG_WRITE_LIFE_DEFAULT = 0,	/* leave the inode untouched */
++	PG_WRITE_LIFE_SHORT,
++	PG_WRITE_LIFE_MEDIUM,
++	PG_WRITE_LIFE_LONG,
++	PG_WRITE_LIFE_EXTREME
++} PgWriteLifetime;
++
++extern bool heapnd_fdp_enabled;
++extern int	heapnd_fdp_wal_lifetime;
++extern int	heapnd_fdp_temp_lifetime;
++extern int	heapnd_fdp_main_lifetime;
++extern int	heapnd_fdp_meta_lifetime;
++extern bool heapnd_fdp_trace;
++extern const struct config_enum_entry heapnd_fdp_lifetime_options[];
++
++/* apply the category's configured hint to an open descriptor (advisory) */
++extern void pg_apply_write_lifetime(int fd, PgWriteCategory cat,
++									const char *what);
++
++#endif							/* WRITE_PLACEMENT_H */
+--- a/.gitignore
++++ b/.gitignore
+@@ -43,3 +43,6 @@
+ /Release/
+ /tmp_install/
+ /portlock/
++
++# Keep this file from the release archive in the vendored source tree.
++!src/port/win32ver.rc

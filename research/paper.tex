@@ -4,15 +4,22 @@
 \usepackage{amsmath,amssymb,booktabs,graphicx,tabularx,tikz,url}
 \usepackage[hidelinks]{hyperref}
 \usetikzlibrary{positioning,arrows.meta}
-\title{Toward Lifetime-Aware Storage Management in Multi-Version Relational Databases: Foundations, Preliminary Evidence, and a Research Agenda}
-\author{Author(s) and affiliation to be confirmed}
-\date{Research position paper --- Draft 0.1, 30 November 2026}
+\hypersetup{pdfauthor={Charly Batista; Qinlu Yan; Kelson da Costa Medeiros},pdftitle={HeapND: Lifetime-Aware Heap Storage and Flexible Data Placement in PostgreSQL}}
+\title{HeapND: Lifetime-Aware Heap Storage and Flexible Data Placement in PostgreSQL}
+\author{\begin{tabular}{@{}ccc@{}}
+Charly Batista & Qinlu Yan & Kelson da Costa Medeiros \\
+\small EDB & \small Virtlabs & \small IFRN \\
+\footnotesize\href{mailto:charly.batista@enterprisedb.com}{charly.batista@enterprisedb.com} &
+\footnotesize\href{mailto:rebecca@virtlabs.com.br}{rebecca@virtlabs.com.br} &
+\footnotesize\href{mailto:kelson.medeiros@ifrn.edu.br}{kelson.medeiros@ifrn.edu.br}
+\end{tabular}}
+\date{Research position paper --- Draft 0.7, 1 December 2026}
 \begin{document}
 \maketitle
 \begin{abstract}
-Flash-based storage makes the total volume and lifetime distribution of physical writes consequential for database performance and endurance. Yet a page-oriented multi-version relational database must preserve snapshot visibility, index references, crash recovery, and maintenance invariants while optimizing storage behavior. We present LogAM, a research programme investigating incremental lifetime-aware storage management within PostgreSQL's heap architecture. Our central hypothesis is that eliminating avoidable database work and selectively placing new tuple versions by anticipated update activity can reduce host writes without requiring a replacement storage engine. We distinguish tuple-version, WAL, host, and device amplification and develop a constrained placement model, a future-activity oracle, and a proposed two-bit lineage classifier. Preliminary project measurements motivate the investigation but do not establish its central hypothesis: on ordinary NVMe storage, the existing placement wrapper exhibits little host-write advantage over heap; a PostgreSQL 19 append fixture generates approximately 70--76 MB of cumulative WAL for a roughly 25 MB relation across insertion, first read, and freezing; and tuned heap substantially increases same-page update opportunities. We propose an oracle-first experimental programme, bounded advisory allocation, and independent maintenance and device-placement studies. The proposed classifier and NAND benefits remain unvalidated. The contribution of this position paper is a falsifiable research agenda and a compatibility-conscious formulation of the problem, not a claim of a completed storage engine.
+Flash-based storage makes the volume and lifetime distribution of writes consequential for database performance and endurance. A page-oriented multi-version database must nevertheless preserve snapshot visibility, index references, crash recovery, and maintenance invariants. We present HeapND, a research programme investigating incremental lifetime-aware storage management within PostgreSQL's heap architecture. We distinguish tuple-version, WAL, host, and device amplification, and formulate constrained placement with selective fillfactor and a two-bit lineage confidence signal. Historical placement-only experiments show little host-write advantage; a PostgreSQL 19 append fixture generates approximately 70--76 MB of cumulative WAL for a roughly 25 MB relation across insertion, first read, and freezing. A core-patched research prototype now implements lineage stamps and class-aware allocation. Project-reported tests cover stamp initialization, propagation, decay, rewrite reset and physical replay. In a stationary 1\% hotspot experiment (three repetitions per treatment), learned placement at hot fillfactor 50 reports 294 WAL bytes and 361 host bytes per steady operation, versus 409 and 672 for heap at fillfactor 90: observed reductions of 28.1\% and 46.3\%. The corresponding reference policy reports 291 and 352 bytes. Uniform and low-recurrence moving-hotspot controls reveal important limitations; the latter favors ordinary tuned heap. The current transaction schedule does not exercise workload-level XID decay. A subsequent shared-memory coordination prototype reports 12/12 targeted checks passing, including concurrent reservation overflow and fallback; its global budget covers tracked reservations rather than all fallback allocation. These observations do not establish drained lifecycle savings, production correctness, or NAND endurance. Phase 4B implements class-aware bulk packing and caps allocation batches. Phase 5 adds a bounded advisory directory for same-class reuse of abandoned batches and coalescing of inactive ranges; six targeted checks are reported passing. Its retained candidates are not a complete history of allocated pages. The parallel NVMe Flexible Data Placement (FDP) track now includes eight exploratory file-traffic measurements and an implemented inode-hint interface with five reported passing checks. WAL represents 52--94\% of accounted database traffic in seven non-sort fixtures; an external-sort fixture reports 821.7 MB of temporary-file traffic but only 0.1 MB of host block traffic. Neither available device exposes write streams; end-to-end placement and media-write savings remain untested. We propose progression from file-level hints to generation-aware placement at page-write submission. A factorial evaluation separates host-write reduction from device garbage-collection costs. We specify reference policies, correctness constraints, and a staged research agenda for testing these hypotheses.
 \end{abstract}
-\noindent\textbf{Keywords:} PostgreSQL, MVCC, SSD, NAND flash, write amplification, lifetime-aware placement, heap-only tuples.
+\noindent\textbf{Keywords:} PostgreSQL, MVCC, SSD, NAND flash, write amplification, lifetime-aware placement, heap-only tuples, NVMe FDP.
 
 \section{Introduction}
 Modern solid-state drives translate logical writes into physical flash operations. Although their logical block interface resembles that of conventional disks, flash pages cannot generally be overwritten without erase operations over larger units. Device controllers therefore relocate data, and garbage collection can copy still-valid pages before reclaiming space. At the same time, transactional databases create writes well beyond those requested by the application: tuple versions, indexes, recovery logs, metadata, and maintenance operations. Optimizing only one of these layers may move rather than remove costs. Cross-layer storage design has accordingly received increasing attention \cite{lerner2024,lee2026}.
@@ -21,9 +28,9 @@ The research problem addressed here is not whether an entirely new log-structure
 
 This constraint matters: a physical row version may remain visible to older snapshots long after a logical update; an index may refer to an item identifier that must remain meaningful; recovery must reconstruct the same committed state irrespective of classification decisions. A strategy that reduces write traffic by breaking these properties is not an admissible optimization.
 
-LogAM begins from a working placement wrapper and an independent delta-counter algorithm. The updated design reports that its most substantial savings came from changing the amount of database work, not merely its placement \cite{logamdesign}. The next phase evaluates whether separating future frequently updated and infrequently updated rows can reduce host traffic by improving HOT opportunities, page locality, and maintenance behavior. A separate hypothesis concerns device-level placement when an appropriate interface is available.
+The initial HeapND placement-only prototype and an independent delta-counter algorithm provide baseline evidence. The updated design reports that its most substantial savings came from changing the amount of database work, not merely its placement \cite{heapnddesign}. Phase 1 explored idealized placement; Phases 2 and 3 report a working in-tree stamp prototype and a replicated stationary-hotspot experiment. Phase 4A adds in-tree shared-memory coordination with explicit ownership and resource accounting, tested in a six-backend insert workload. The reported steady-window improvement must still be tested against matched-space baselines with full drain and debt accounting. Phase 4B extends allocation to class-conformant bulk packing. Phase 5 reuses the shared reservation slots as a bounded candidate directory, retaining released ranges for later same-class activation and merging adjacent inactive spans \cite{heapndfeasseven}. The adopted parallel device-aware track has profiled file-category traffic and implemented an advisory Linux inode-hint interface independently of tuple classification; physical propagation and media effects remain untested \cite{heapndfeassix,heapndfdpplan,heapndfdpone,heapndfdptwo}.
 
-\paragraph{Contributions and scope.} This paper (i) defines a cross-layer accounting model; (ii) formulates constrained lifetime-aware tuple placement and identifies a gap between row lifetime and device block lifetime; (iii) reports preliminary observations from the project baseline, including negative results; and (iv) specifies an oracle-first research agenda with measurable acceptance criteria. The classifier, production allocator, and hardware integration are proposed, not evaluated results. No priority claim is made for lifetime-aware placement itself.
+\paragraph{Contributions and scope.} This paper (i) defines a cross-layer accounting model; (ii) formulates constrained lifetime-aware tuple placement and identifies a gap between row lifetime and device block lifetime; (iii) reports preliminary observations from the historical baseline, source feasibility inventory, stamp prototype, reference-versus-learned experiments, shared-memory coordination, bulk allocation, reusable-range discovery, and initial file-level FDP software feasibility, including negative results; and (iv) specifies a reference-first research agenda with measurable acceptance criteria. The core-patched classifier, coordination, bulk and candidate-reuse mechanisms have preliminary evaluation; inode-hint application has been tested on ordinary filesystems. Production extension deployment and device-level integration remain unqualified. We develop the latter as a two-stage FDP architecture and a controlled factorial evaluation. No priority claim is made for lifetime-aware placement itself.
 
 \section{Background and foundations}
 \subsection{Flash and device garbage collection}
@@ -42,7 +49,7 @@ A PostgreSQL heap consists of pages, normally 8 KiB, containing tuple versions a
 Fillfactor reserves space at insertion for future updates, but lowers initial packing density. Vacuum removes versions that are no longer needed, maintains visibility information, and freezes sufficiently old transaction IDs to preserve correctness across wraparound \cite{pgvac}. WAL and full-page images support recovery and can create substantial traffic independent of the eventual data-page flushes. A dirty page may be modified repeatedly before one flush or may be written many times between updates. Hence neither dirty events nor WAL records alone determine host or NAND bytes.
 
 \subsection{Four distinct notions of lifetime}
-We distinguish (1) logical row activity (future modifications of a key), (2) version retention (time until a physical version is reclaimable under MVCC), (3) page overwrite lifetime (time until a host logical block is replaced or discarded), and (4) physical flash lifetime (until its mapped NAND data is invalidated). These are related but not equivalent. An inactive row may share a heavily rewritten page; a recently obsolete version can be held by a long snapshot; a deleted row need not trigger device discard. LogAM's proposed two-bit signal measures recurrence of logical row updates, not device invalidation time. Establishing the correlation between these quantities is itself an experimental objective.
+We distinguish (1) logical row activity (future modifications of a key), (2) version retention (time until a physical version is reclaimable under MVCC), (3) page overwrite lifetime (time until a host logical block is replaced or discarded), and (4) physical flash lifetime (until its mapped NAND data is invalidated). These are related but not equivalent. An inactive row may share a heavily rewritten page; a recently obsolete version can be held by a long snapshot; a deleted row need not trigger device discard. HeapND's two-bit signal measures recurrence of logical row updates, not device invalidation time. Establishing the correlation between these quantities is itself an experimental objective.
 
 \section{Accounting and analytical model}
 \subsection{Measurement boundaries}
@@ -83,22 +90,22 @@ Let $f$ denote the fraction of live tuple bytes assigned hot, and $F_h,F_c$ the 
 For $f=0.1$, $F_h=0.75$, $F_c=0.95$, effective density $1/S_0\approx0.9253$. An ordinary heap with approximately 92--93\% fillfactor is thus a useful initial space-matched control; observed packing, not this idealized formula, determines the final comparator. Lower hot fillfactor may increase HOT probability while increasing the hot buffer footprint. The optimum is empirical, and a high HOT ratio alone is not an objective function.
 
 \subsection{Constrained optimization problem}
-For a workload $\mathcal{W}$ and an admissible placement policy $\pi$, minimize $E[H(\pi,\mathcal{W})]/Q$, where $Q$ is committed business operations, subject to logical equivalence, recovery guarantees, bounded metadata and reservation slack, and predefined throughput, latency and space constraints. Device-aware experiments may instead minimize $E[N]/Q$ subject to the same constraints. The policy cannot force a cross-page update solely to improve placement, cannot initiate a migration independently, and cannot authorize reclamation. The counterfactual optimum is not known; the oracle described below is a reference policy, not a mathematical lower bound.
+For a workload $\mathcal{W}$ and an admissible placement policy $\pi$, minimize $E[H(\pi,\mathcal{W})]/Q$, where $Q$ is committed business operations, subject to logical equivalence, recovery guarantees, bounded metadata and reservation slack, and predefined throughput, latency and space constraints. Device-aware experiments may instead minimize $E[N]/Q$ subject to the same constraints. The policy cannot force a cross-page update solely to improve placement, cannot initiate a migration independently, and cannot authorize reclamation. The counterfactual optimum is not known; the ideal classifier described below is a reference policy, not a mathematical lower bound.
 
 \section{Related work and research gap}
-Log-structured file systems turn updates into sequential log appends and reclaim segments through cleaning \cite{rosenblum1992}. The log-structured merge-tree defers and batches index maintenance, with compaction-related tradeoffs \cite{oneil1996}. These approaches motivate reducing random updates but differ from preserving heap TIDs and existing MVCC reclamation. SepBIT uses future block invalidation time as a theoretical reference for log-structured storage and infers it from historical skew \cite{wang2022}. Our question concerns a different decision boundary: an already admissible heap tuple placement, constrained by same-page update preservation, with no segment-cleaning authority. A direct empirical comparison across identical interfaces may not be meaningful, but SepBIT is a methodological comparator for oracle evaluation.
+Log-structured file systems turn updates into sequential log appends and reclaim segments through cleaning \cite{rosenblum1992}. The log-structured merge-tree defers and batches index maintenance, with compaction-related tradeoffs \cite{oneil1996}. These approaches motivate reducing random updates but differ from preserving heap TIDs and existing MVCC reclamation. SepBIT uses future block invalidation time as a theoretical reference for log-structured storage and infers it from historical skew \cite{wang2022}. Our question concerns a different decision boundary: an already admissible heap tuple placement, constrained by same-page update preservation, with no segment-cleaning authority. A direct empirical comparison across identical interfaces may not be meaningful, but SepBIT is a methodological comparator for evaluation with idealized placement.
 
-Multi-stream SSDs and ZNS expose varying degrees of lifetime or placement control \cite{kang2014,bjorling2021}. ZNS requires host software to manage sequential write and reset rules, a substantially different architecture from a heap relation. Recent work by Lee, Ziegler, and Leis develops out-of-place database storage optimizations in LeanStore and studies cross-layer amplification and modern SSD interfaces \cite{lee2026}. LogAM instead asks how much benefit can be obtained without replacing PostgreSQL's heap design. This narrower compatibility constraint is a research question, not a claim of superiority to out-of-place engines. A complete systematic literature review, including PostgreSQL-specific storage alternatives, hot/cold database layouts and FDP evaluations, remains required before submission.
+Multi-stream SSDs and ZNS expose varying degrees of lifetime or placement control \cite{kang2014,bjorling2021}. ZNS requires host software to manage sequential write and reset rules, a substantially different architecture from a heap relation. Recent work by Lee, Ziegler, and Leis develops out-of-place database storage optimizations in LeanStore and studies cross-layer amplification and modern SSD interfaces \cite{lee2026}. HeapND instead asks how much benefit can be obtained without replacing PostgreSQL's heap design. This narrower compatibility constraint is a research question, not a claim of superiority to out-of-place engines. A complete systematic literature review, including PostgreSQL-specific storage alternatives and hot/cold database layouts, remains required before submission. The recent FDP characterization by Lan et al.\ \cite{lan2026} and CacheLib documentation \cite{cachelibfdp} motivate our concrete device-integration programme in Section~\ref{sec:fdp}.
 
 \section{Existing system and preliminary evidence}
 \subsection{Baseline implementation}
-LogAM's existing placement wrapper inherits heap semantics and overrides selected insert and index-build callbacks. Backend-local page-range hints suggest destinations to the ordinary allocator; extension batches amortize relation-extension contention. Recycling uses FSM hints and checks actual page space. These hints are not exclusive reservations. Updates are inherited from heap in the reviewed baseline. The updated design reports 1.4 counter hardening and support focus on PG19.x for the new research line \cite{logamdesign}; the amended plan names 1.3 as the historical placement baseline \cite{logamplan}. Exact version and source hashes must be recorded for every subsequent experiment. Counter aggregation is independent of the placement AM: appending deltas and folding them can eliminate repeated base-row rewrites, at the cost of read/fold work and backlog.
+The initial placement-only prototype inherits heap semantics and overrides selected insert and index-build callbacks. Backend-local page-range hints suggest destinations to the ordinary allocator; extension batches amortize relation-extension contention. Recycling uses FSM hints and checks actual page space. These hints are not exclusive reservations. Updates are inherited from heap in the reviewed baseline. The updated design reports 1.4 counter hardening and support focus on PG19.x for the new research line \cite{heapnddesign}; the amended plan names 1.3 as the historical placement baseline \cite{heapndplan}. Exact version and source hashes must be recorded for every subsequent experiment. Counter aggregation is independent of the placement AM: appending deltas and folding them can eliminate repeated base-row rewrites, at the cost of read/fold work and backlog.
 
 \begin{table}[t]
 \centering\small
 \caption{Reported ordinary NVMe host writes (MB), DESIGN.md \S16a. Three alternated repetitions; medians.}
 \begin{tabular}{@{}lrr@{}}\toprule
-Workload & Heap & LogAM\\\midrule
+Workload & Heap & Placement-only\\\midrule
 One-pass insert &140.5&140.7\\
 COPY &522.7&522.6\\
 TTL, cache-resident &151.5&152.0\\
@@ -108,12 +115,12 @@ TTL, cache pressure &925.8&951.6\\\bottomrule
 \end{table}
 
 \subsection{Placement alone has not established write savings}
-Table~\ref{tab:nvme} reproduces project-reported host measurements on an ext4 partition of a client ADATA NVMe SSD, with fsync enabled, autovacuum disabled and explicit checkpoints \cite{logamdesign}. The values show no established reduction in host bytes for the existing placement policy; the pressure case is approximately 2.8\% higher. The drive's NAND programming was not measured. These are historical baseline results, not evaluations of the proposed lifetime classifier. Prior churn results also illustrate accounting pitfalls: a measured 108 MB of heap writes compared with 54 MB of LogAM writes became a tie in reported writes plus extension (54+54 MB), although the physical cost of extension varies by platform.
+Table~\ref{tab:nvme} reproduces project-reported host measurements on an ext4 partition of a client ADATA NVMe SSD, with fsync enabled, autovacuum disabled and explicit checkpoints \cite{heapnddesign}. The values show no established reduction in host bytes for the existing placement policy; the pressure case is approximately 2.8\% higher. The drive's NAND programming was not measured. These are historical baseline results, not evaluations of HeapND's lifetime classifier. Prior churn results also illustrate accounting pitfalls: a measured 108 MB of heap writes compared with 54 MB of placement-only writes became a tie in reported writes plus extension (54+54 MB), although the physical cost of extension varies by platform.
 
-The same project reports 0.4 MB versus 24.0 MB device bytes for partition DROP versus DELETE plus VACUUM in one expiry fixture; the rounded values imply roughly 60-fold separation (reported as approximately 58-fold). This is an application/retention design result on heap partitions, not a LogAM-specific benefit. Similarly, delta rows on heap and LogAM consumed 365 and 366 MB of measured data writes plus extension versus 4,415 MB for repeated base-row updates in one historical counter experiment. The operations completed differed (614,468, 615,491, and 550,555); those totals must not be presented as an equal-operation host or NAND reduction. These observations motivate an elimination-first research strategy.
+The same project reports 0.4 MB versus 24.0 MB device bytes for partition DROP versus DELETE plus VACUUM in one expiry fixture; the rounded values imply roughly 60-fold separation (reported as approximately 58-fold). This is an application/retention design result on heap partitions, not a placement-specific benefit. Similarly, delta rows on heap and placement-only tables consumed 365 and 366 MB of measured data writes plus extension versus 4,415 MB for repeated base-row updates in one historical counter experiment. The operations completed differed (614,468, 615,491, and 550,555); those totals must not be presented as an equal-operation host or NAND reduction. These observations motivate an elimination-first research strategy.
 
 \subsection{Phase 0B: measurement foundation}
-The new harness reports seven workload fixtures, three treatments (heap FF100, heap FF90, LogAM FF100) and three repetitions, for 63 observations. The configuration used PostgreSQL 19.0, a scratch cluster, fsync enabled, autovacuum off, bgwriter disabled and normally 128 MB shared buffers. Each fixture uses preparation/ramp, checkpoint, measured foreground work, a drain checkpoint, and debt measurement. The report documents a corrected summary normalization defect; raw rows were reportedly unaffected \cite{logambench}. Raw runs and harness code were not available for independent inspection in this draft.
+The new harness reports seven workload fixtures, three treatments (heap FF100, heap FF90, placement-only FF100) and three repetitions, for 63 observations. The configuration used PostgreSQL 19.0, a scratch cluster, fsync enabled, autovacuum off, bgwriter disabled and normally 128 MB shared buffers. Each fixture uses preparation/ramp, checkpoint, measured foreground work, a drain checkpoint, and debt measurement. The report documents a corrected summary normalization defect; raw rows were reportedly unaffected \cite{heapndbench}. Raw runs and harness code were not available for independent inspection in this draft.
 
 \begin{table}[t]
 \centering\small
@@ -122,18 +129,18 @@ The new harness reports seven workload fixtures, three treatments (heap FF100, h
 Workload & Treatment & WAL B/op & HOT\\\midrule
 Uniform updates & Heap 100 &5106&0.15\\
 & Heap 90 &4669&0.94\\
-& LogAM 100 &5108&0.15\\
+& Placement 100 &5108&0.15\\
 Indexed updates & Heap 100 &5188&0.00\\
 & Heap 90 &4885&0.00\\
-& LogAM 100 &5152&0.00\\
+& Placement 100 &5152&0.00\\
 Moving hotspot & Heap 100 &5139&0.14\\
 & Heap 90 &4686&0.94\\
-& LogAM 100 &5116&0.15\\\bottomrule
+& Placement 100 &5116&0.15\\\bottomrule
 \end{tabular}
 \label{tab:hot}
 \end{table}
 
-Table~\ref{tab:hot} highlights the strength of tuned heap. For uniform updates, the HOT fraction is 0.94 at FF90, versus 0.15 at FF100. For indexed updates, HOT remains zero, yet the reported cross-page rate drops from 0.86 to 0.06 with FF90. This supports separating HOT from same-page non-HOT. The queue fixture reports average relation footprint per row of 1,356 bytes for LogAM versus 498 for heap FF100, consistent with stranded capacity from backend-local hints; the exact calculation should be verified against the harness. The steady-window sector counter is WAL dominated and is not a complete host-write comparison. These preliminary data establish neither a general performance advantage nor a precise estimate of variance.
+Table~\ref{tab:hot} highlights the strength of tuned heap. For uniform updates, the HOT fraction is 0.94 at FF90, versus 0.15 at FF100. For indexed updates, HOT remains zero, yet the reported cross-page rate drops from 0.86 to 0.06 with FF90. This supports separating HOT from same-page non-HOT. The queue fixture reports average relation footprint per row of 1,356 bytes for the placement-only prototype versus 498 for heap FF100, consistent with stranded capacity from backend-local hints; the exact calculation should be verified against the harness. The steady-window sector counter is WAL dominated and is not a complete host-write comparison. These preliminary data establish neither a general performance advantage nor a precise estimate of variance.
 
 \begin{figure}[t]
 \centering
@@ -151,52 +158,529 @@ Table~\ref{tab:hot} highlights the strength of tuned heap. For uniform updates, 
 \end{figure}
 
 \subsection{Maintenance after append}
-The PostgreSQL 19 maintenance fixture loads 100,000 rows into approximately 3,031 pages, about 25 MB, and runs checkpoints between insertion, the first sequential read, VACUUM and FREEZE. The reported first read sets nearly all pages all-visible and generates 21--25 MB of WAL; FREEZE generates a further 21--25 MB. The report attributes the first-read behavior to opportunistic pruning and visibility-map publication in the PG19 heap scan path. Insertion generates 27.29 MB of WAL; subsequent ordinary VACUUM generates approximately 0.9 KB. Reported cumulative WAL including insertion and intervening checkpoints is about 70--76 MB, approximately 2.9 times the table footprint \cite{logambench}. This is not maintenance-only WAL, a direct host-write ratio, or a NAND measure. The source-level explanation and record breakdown should be independently verified with the exact build, WAL inspection, and trace data before publication as a definitive result.
+The PostgreSQL 19 maintenance fixture loads 100,000 rows into approximately 3,031 pages, about 25 MB, and runs checkpoints between insertion, the first sequential read, VACUUM and FREEZE. The reported first read sets nearly all pages all-visible and generates 21--25 MB of WAL; FREEZE generates a further 21--25 MB. The report attributes the first-read behavior to opportunistic pruning and visibility-map publication in the PG19 heap scan path. Insertion generates 27.29 MB of WAL; subsequent ordinary VACUUM generates approximately 0.9 KB. Reported cumulative WAL including insertion and intervening checkpoints is about 70--76 MB, approximately 2.9 times the table footprint \cite{heapndbench}. This is not maintenance-only WAL, a direct host-write ratio, or a NAND measure. The source-level explanation and record breakdown should be independently verified with the exact build, WAL inspection, and trace data before publication as a definitive result.
 
 This observation motivates investigation of whether compatible maintenance work can be localized and coalesced under ordinary visibility horizons. COPY FREEZE is a useful positive control where legally applicable, not an option for arbitrary concurrent insertion. The deliberately checkpoint-separated fixture may amplify differences; production-paced maintenance and alternative checkpoint schedules are required to quantify generality.
 
-\section{Proposed lifetime-aware design}
-\subsection{A future-repeat-update oracle}
-For row $i$ at event $t$, let $U_i(t,t+T)$ count scheduled future updates over a declared horizon $T$; let $K$ be a repeat-update threshold. The oracle label is
+
+\subsection{Phase 1: integration feasibility and placement pilot}
+A source inventory of the reported PostgreSQL REL\_19\_0 release tarball estimates that an extension-local update fork would copy approximately 2,491 lines of heap internals: 1,476 lines for \texttt{heap\_update} and 1,015 lines across eleven file-private dependencies, excluding the TableAM wrapper and any insertion changes. These helpers cover tuple locking, MultiXact state, modified-column detection, replica identity, and WAL construction. The exported \texttt{RelationGetBufferForTuple} is the target-selection entry point, but it does not by itself expose a class-selection policy for updates. The stock same-page revalidation after TOAST and lock release must be retained, with HOT eligibility decided after destination selection \cite{heapndfeasone}.
+
+To test the mechanism before maintaining that fork, the project reports a core-patched research build. The patch is described as 520 diff lines (approximately 250 additions) across five files, with no copied heap-update body. It uses an attribute-1 key-range classifier, class-specific 32-page extension batches and hot/cold fillfactors of 75/100. The patch itself was not supplied for this paper. The pilot uses the Phase 0B harness, 100,000 initial rows, 5,000 steady operations, a hot-key cutoff of 1,000, and one repetition per treatment. It steers inserts as well as necessary alternative update destinations. Thus the fixed-hotspot experiment combines privileged initial placement with update steering; it is closer to Ideal A with steering than to the common-initial-layout Ideal B comparator. Under uniform or indexed updates, the fixed key-range rule is a control policy, not necessarily a perfect prediction of future recurrence \cite{heapndfeastwo}.
+
+\begin{table*}[t]
+\centering\small
+\caption{Reported Phase 1 pilot results (one repetition per cell; steady window only). Sector bytes are a noisy host-block-layer observation, not drained host-write totals. HOT fraction and new-page updates per operation are distinct metrics. Source: feas-02.}
+\begin{tabular}{@{}llrrrr@{}}\toprule
+Workload & Treatment & WAL B/op & Sector B/op & HOT fraction & New-page/op\\\midrule
+Fixed 1\% hotspot & Heap FF100 &468&5552&0.22&0.78\\
+& Heap FF90 &442&605&0.28&0.70\\
+& Ideal key-range &416&5278&0.40&0.61\\\midrule
+Uniform updates & Heap FF100 &5082&5303&0.15&0.83\\
+& Heap FF90 &4660&4719&0.94&0.06\\
+& Ideal key-range &5042&5161&0.16&0.82\\\midrule
+Indexed updates & Heap FF100 &5173&5403&0.00&0.84\\
+& Heap FF90 &4881&4950&0.00&0.05\\
+& Ideal key-range &5212&5312&0.00&0.84\\\bottomrule
+\end{tabular}
+\label{tab:phaseone}
+\end{table*}
+
+Table~\ref{tab:phaseone} shows the most promising observation on the fixed hotspot: the HOT fraction increases by 18 percentage points over FF100 and 12 points over FF90. New-page updates per operation decrease from 0.78 and 0.70 to 0.61, respectively; WAL falls by 11.1\% and 5.9\%. The reported hot-row footprint nevertheless expands from about 40 to 95 blocks during the workload, consistent with migration and interleaved allocations. In the uniform control, tuned FF90 yields 0.94 HOT versus 0.16 for the idealized policy, and the latter generates 8.2\% more WAL per operation. For indexed updates, FF90 reduces new-page updates even without HOT, while the idealized policy shows no such improvement. These are observed contrasts, not confidence intervals or established causal effects.
+
+The reported hotspot sector measurements (5,552, 605 and 5,278 bytes/op) are highly sensitive to checkpoint timing; no statistically defensible host-write reduction can be inferred. The pilot does not establish the 15\% host-write target, the space savings claimed as a potential advantage, or a mathematical upper bound on learned-policy performance. In particular, a reference classifier can be accurate about recurrence without choosing globally optimal destinations. The project proceeded to limited stamp feasibility and classifier experiments (reported below), without treating this pilot as a passed host-write gate. A confirmatory study must separate initial layout from update-time steering, include one-class and randomized controls, tune fillfactor at comparable space budgets, and measure both foreground and drained writes across independent repetitions.
+
+The pilot also motivates a finite-headroom model. If a page has $F$ free bytes and each new version consumes approximately $b$ bytes including alignment and item-pointer overhead, then at most $\lfloor F/b\rfloor$ additional versions fit without reclaimed space. The reported FF75 example has about 2,200 free bytes and roughly 250-byte rows, allowing on the order of eight additional versions before space is exhausted. This is a page-wide capacity, not an entitlement per row. Pruning and vacuum can change $F$; the experiment's update-only regime must not be generalized to arbitrary scan and maintenance schedules. The source report attributes opportunistic pruning to scans rather than the update routine itself. This mechanism helps explain why class-specific fillfactor alone does not guarantee sustained HOT behavior \cite{heapndfeastwo}.
+
+\section{Lifetime-aware design and research prototype}
+\subsection{A future-repeat-update reference classifier}
+For row $i$ at event $t$, let $U_i(t,t+T)$ count committed future updates over a declared horizon $T$ (scheduled trace labels may approximate this offline quantity); let $K$ be a repeat-update threshold. The ideal reference label is
 \begin{equation}
  Y_i(t;T,K)=\mathbf{1}\{U_i(t,t+T)\ge K\}.
 \end{equation}
-We distinguish Oracle A (ideal initial placement), Oracle B (future activity at update-time allocation opportunities, starting from a common layout), and a randomized control with a comparable class-allocation budget. Oracle B is the primary comparator for the learned classifier. The label does not optimize device invalidation times or guarantee minimal host writes. Workload traces are generated in advance with stable logical identities, horizons, operation types, transaction groupings and payloads. Scheduled labels remain separate from committed outcomes; retries and aborts are reported. Multiple horizons and thresholds must be declared before outcome inspection.
+We distinguish Reference A (informed initial placement), Reference B (future activity at update-time allocation opportunities, starting from a common layout), and Reference C (a randomized control with a comparable class-allocation budget). Reference B is the primary fair comparator for the learned classifier. The label does not optimize device invalidation times or guarantee minimal host writes. Workload traces are generated in advance with stable logical identities, horizons, operation types, transaction groupings and payloads. Scheduled labels remain separate from committed outcomes; retries and aborts are reported. Multiple horizons and thresholds must be declared before outcome inspection.
 
 \subsection{Two-bit lineage confidence}
-The proposed classifier stores a saturating state $s\in\{0,1,2,3\}$ in two candidate unused bits of the tuple header on explicitly qualified PG19 builds. Inserted lineages start at zero; an update creates a new score
+The research prototype stores a saturating state $s\in\{0,1,2,3\}$ in bits \texttt{0x1800} of the tuple header in the patched PG19 research build. Inserted lineages start at zero; an update creates a new score
 \begin{equation}
  s'=\min\{3,\max(0,s-\lfloor a/w\rfloor)+1\},
 \end{equation}
-where $a$ is validated XID age and $w>0$ the configured activity window. No-decay mode sets the decay term to zero. A threshold of two (supported thresholds two and three) determines hot preference. Frozen or special XID cases use a conservative policy. The clock observes cluster-level XID allocation, not wall time; batching, unrelated databases, old transaction IDs, and configuration changes distort interpretation. The scheme intentionally cannot distinguish frequent recurrences within one window, and its two bits encode confidence rather than a rate. It incurs no additional header bytes if the bits are qualified, but does create private format semantics. Explicit stamp clearing, WAL propagation, rewrite reset, conversion and version qualification are required. These are proposed mechanisms, not existing implementation features.
+where $a$ is validated XID age and $w>0$ the configured activity window. No-decay mode sets the decay term to zero. The default threshold of two determines hot preference. Plan 04 restricts supported thresholds to two and three, while the research GUC currently accepts one through three; this discrepancy must be resolved before qualification. Frozen or special XID cases use a conservative policy. The clock observes cluster-level XID allocation, not wall time; batching, unrelated databases, old transaction IDs, and configuration changes distort interpretation. The scheme intentionally cannot distinguish frequent recurrences within one window, and its two bits encode confidence rather than a rate. It incurs no additional header bytes if the bits are qualified, but does create private format semantics. Explicit stamp clearing, WAL propagation, rewrite reset, conversion and version qualification are required. The in-tree research build implements clearing, propagation and rewrite reset; extension-local integration and complete compatibility qualification are pending.
 
 \subsection{Class-aware allocation}
-The allocator preserves the stock same-page protocol, including rechecks after lock release. When an alternate target is needed, the prospective score supplies a preference. Preferred active pages, compatible reusable pages and bounded extension are attempted before ordinary fallback. Small class-specific batches (initially 32 pages, maximum 64) can coalesce only when adjacent. A single logical tail cannot grow two contiguous streams simultaneously; large extents are therefore an experimental alternative rather than a requirement. Class labels are advisory, unknown after eviction or restart, and never authorize destructive reuse. Per-class fillfactor is enforced through the allocation policy, not by mutating relation-wide options.
+The target architecture preserves the stock same-page protocol, including rechecks after lock release. When an alternate target is needed, the prospective score supplies a preference. The intended policy tries preferred active pages, compatible reusable pages and bounded extension before ordinary fallback. The current research allocator extends on batch exhaustion and does not yet search the FSM for class-compatible existing space. Small class-specific batches (initially 32 pages, maximum 64) can coalesce only when adjacent. A single logical tail cannot grow two contiguous streams simultaneously; large extents are therefore an experimental alternative rather than a requirement. Class labels are advisory, unknown after eviction or restart, and never authorize destructive reuse. Per-class fillfactor is enforced through the allocation policy, not by mutating relation-wide options.
 
-A bounded shared directory is a later coordination mechanism. Candidate snapshots have stable identity tokens; validation under the heap buffer lock is nonblocking; no directory lock is held while waiting for heap buffers. Allocation coordination and page authority remain distinct. On exhaustion or loss of metadata, normal validated heap placement remains available. Real errors such as cancellation, corruption or disk failure are not suppressed. The intended F1 format is opt-in, preferably using a separate experimental TableAM, while F0 remains unchanged; final design and downgrade safety require qualification \cite{logamplan}.
+Phase 4A implements a bounded shared reservation registry in the core-patched build; Phase 4B extends bulk placement and caps extension size, and Phase 5 retains and reactivates abandoned same-class ranges within the fixed slot pool. General FSM-based discovery and a comprehensive historical placement directory remain unestablished. Candidate snapshots are intended to carry stable identity tokens; validation under the heap buffer lock must be nonblocking; no directory lock may be held while waiting for heap buffers. Allocation coordination and page authority remain distinct. On exhaustion the current prototype falls back to backend-local batches; ordinary validated heap placement is the intended ultimate fallback. Real errors such as cancellation, corruption or disk failure are not suppressed. The intended deployment F1 format is opt-in, preferably using a separate experimental TableAM, while F0 remains unchanged; the current global research build is not that separate TableAM; final design and downgrade safety require qualification \cite{heapndplan}.
+
+
+\section{Phase 2: persistent lineage feasibility}
+The project reports a research build based on PostgreSQL 19.0 with stacked allocator and stamp patches and byte-exact tree reconstruction by patch application. The stamp is computed from the superseded version and written to the final post-TOAST tuple before WAL construction. Both single and multiple insert paths explicitly clear the mask after tuple preparation. The implementation caches the cluster allocation horizon per top-level transaction and permits one resample for a stale horizon, followed by conservative classification. Rewrites explicitly clear the state. Full mode steers alternative destinations by the prospective score and starts inserts cold; observation writes stamps without steering; off mode is intended to stop writing history. These are reported properties of the patched server, not of a released extension \cite{heapndfeasthree}.
+
+\begin{table}[t]
+\centering\small
+\caption{Reported Phase 2 qualification outcomes (feas-03). Tests are evidence within the tested paths, not a proof of format safety.}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}\toprule
+Scope & Reported outcome\\\midrule
+Stamp-specific suite & 37/37 passed: zero-init, propagation, decay, freeze, rewrite, replay, modes\\
+Core regression, off & 243/243 passed\\
+Core regression, observation & 243/243 passed\\
+Core regression, full & 35 files differ; report attributes differences to placement artifacts; no remaining statement errors reported\\
+Physical standby & Matching stamp histogram reported\\
+Format/recovery gaps & Structural verifier, F1 upgrades, crash injection outstanding\\\bottomrule
+\end{tabularx}
+\label{tab:stamp-tests}
+\end{table}
+
+The tests report initialization through INSERT SELECT, CTAS, COPY (including FREEZE), speculative insertion, composite and TOAST paths and partition movement; update propagation reaches saturation through 0, 1, 2, 3, 3. Explicit XID-burning tests exercise decay; freeze causes the next effective score to restart at one; VACUUM FULL and CLUSTER reset the stamp. Physical standby histograms match, although histogram equality alone does not establish per-tuple equality. The report attributes full-mode regression differences to plan shape, unspecified row order, sampling and physical page counts. These must be adjudicated using appropriate logical and structural checks rather than treating the full suite as an unconditional pass.
+
+A substantive allocator bug was detected during these tests: VACUUM tail truncation invalidated a backend-local cached batch end, causing an attempted read beyond EOF. The reported fix checks the current relation size and drops/clamps stale bounds. This result illustrates why advisory metadata needs correctness-safe lifetime handling; it does not establish safety under all concurrent truncation/rewrite schedules. Phase 2 is reported passed for the tested feasibility scope. Full F1 recovery, verifier acceptance, conversion, upgrades, replication qualification and extension deployment remain open.
+
+\section{Phase 3: reference versus learned placement}
+\subsection{Method and reference semantics}
+The completed feasibility report describes 69 runs (23 treatment/workload cells, three repetitions), 200,000 initial rows, nominally 20,000 steady operations, payload 200 bytes, 128 MB shared buffers, fsync enabled and autovacuum disabled. The staged protocol includes a final drain checkpoint and debt measurement, but the results supplied here are medians for the steady interval, not the drain-inclusive totals. The report states 20,000 committed operations as the denominator while the uniform-workload discussion also refers to 24,000 updates; the raw traces must resolve this distinction. Raw runs and patches were not supplied for this manuscript \cite{heapndfeasfour}.
+
+The implemented static reference knows the active key set (2,000 rows) at insert and update time. This is a combined Reference A/B treatment, even though the report labels it refB. Membership in a future active set is not identical to the exact per-event future-update label in the definition: finite random traces can have no remaining update for an active key, especially near horizon boundaries. The uniform reference deliberately labels an arbitrary 1\% of keys hot; a random uniform trace can have chance recurrences and is not literally all-zero under every future horizon. The moving treatment knows each of eight 25,000-row active segments at its start and uses cold initial placement. Thus it measures zero-lag segment knowledge, not an exact per-row future count. The hash-based Reference C holds a comparable number of hot row IDs, not necessarily a comparable number of hot allocation requests or physical bytes. These distinctions are important for interpretation of benefit capture.
+
+\begin{table*}[t]
+\centering\small
+\caption{Stationary 1\% hotspot, Phase 3. Medians of three reported repetitions per cell, steady interval only. FF denotes hot fillfactor for class-aware treatments; cold FF is not restated in the Phase 3 results and should be confirmed from the driver. Source: feas-04.}
+\begin{tabular}{@{}lrrrrr@{}}\toprule
+Treatment & WAL B/op & Host B/op & HOT fraction & New-page/op & Relation MB\\\midrule
+Heap FF100 &432&684&0.20&0.80&52.1\\
+Heap FF90 &409&672&0.27&0.73&56.8\\\midrule
+Reference FF95 &416&496&0.25&0.75&52.8\\
+Reference FF85 &390&454&0.32&0.68&52.8\\
+Reference FF75 &367&427&0.39&0.61&52.8\\
+Reference FF65 &334&397&0.49&0.51&52.5\\
+Reference FF50 &291&352&0.62&0.39&52.8\\
+Random control FF75 &431&492&0.20&0.80&53.2\\\midrule
+Learned FF95 &415&483&0.25&0.75&52.8\\
+Learned FF85 &389&460&0.33&0.67&53.0\\
+Learned FF75 &367&432&0.39&0.61&53.0\\
+Learned FF65 &334&401&0.49&0.51&53.0\\
+Learned FF50 &294&361&0.61&0.39&53.0\\\bottomrule
+\end{tabular}
+\label{tab:phase3-static}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.99cm,y=0.010cm,font=\footnotesize]
+\draw[->] (0,280)--(0,735) node[above]{Host B/op};
+\draw[->] (0,280)--(5.7,280);
+\foreach \v in {300,400,500,600,700}{\draw[black!15] (0,\v)--(5.3,\v);\node[anchor=east] at (0,\v){\v};}
+\foreach \x/\f in {1/50,2/65,3/75,4/85,5/95}{\node[below] at (\x,280){\f};}
+\draw[dashed,black!65] (0,672)--(5.3,672); \node[anchor=south east] at (5.3,672){Heap FF90};
+\draw[thick,black] (1,352)--(2,397)--(3,427)--(4,454)--(5,496);
+\foreach \x/\y in {1/352,2/397,3/427,4/454,5/496}{\fill (\x,\y) circle[radius=1.7pt];}
+\draw[thick,densely dotted,black] (1,361)--(2,401)--(3,432)--(4,460)--(5,483);
+\foreach \x/\y in {1/361,2/401,3/432,4/460,5/483}{\draw[fill=white] (\x,\y) circle[radius=2pt];}
+\draw[thick] (.3,615)--(.8,615);\fill (.55,615) circle[radius=1.7pt];\node[anchor=west] at (.9,615){Reference};
+\draw[thick,densely dotted] (3,615)--(3.5,615);\draw[fill=white] (3.25,615) circle[radius=2pt];\node[anchor=west] at (3.6,615){Learned};
+\node[below] at (2.8,251){Hot fillfactor (\%)};
+\end{tikzpicture}
+\caption{Reported stationary-hotspot host bytes per operation. Points are medians, not uncertainty bounds; only the steady window is shown.}
+\label{fig:phase3-host}
+\end{figure}
+
+\subsection{Stationary skew: selective headroom and recurrence}
+Table~\ref{tab:phase3-static} and Figure~\ref{fig:phase3-host} show that lowering hot fillfactor monotonically improves reported steady-window WAL and host traffic for this fixture. At learned FF50, WAL is 28.1\% and host bytes 46.3\% below heap FF90 (294 vs. 409 and 361 vs. 672 B/op); at FF65 the corresponding reductions are 18.3\% and 40.3\%. These are calculated from reported medians, not confidence intervals. The observed relation size at FF50 is 53.0 MB, 1.7\% above heap FF100 and 6.7\% below heap FF90. The reference FF50 reaches 291 WAL and 352 host bytes/op. The FF50 learned HOT fraction is 0.61 versus 0.27 for heap FF90; it does not follow that FF50 minimizes total writes on larger, pressure-heavy workloads.
+
+Using the ratio of improvements against heap FF90, at FF50 the learned policy captures approximately $(409-294)/(409-291)=0.975$ of the observed WAL benefit and $(672-361)/(672-352)=0.972$ of the host benefit. The project reports 19 of 20 evaluated comparator/metric/fillfactor combinations with capture approximately 0.97--1.08, excluding one unsupported WAL denominator at FF95. Some reported ratios use rounded or otherwise unavailable underlying values. This is evidence of proximity to the implemented reference, not proof of global optimality, and not yet the isolated common-initial-layout Reference B comparison. The report declares a reproducibility screen (improvement greater than three times run-to-run standard deviation); raw observations and full per-cell variance are needed to independently apply it.
+
+The reported live stamp scan finds 1,999--2,000 of the 2,000 hotspot rows promoted, and no blocks containing both hot- and cold-stamped live tuples in that fixture. This measures stamp-based co-location, not verified destination-class purity, dead-version mixing, or NAND placement. Exact reference-label precision and recall at actionable allocation points remain to be reported. The randomized control gives almost identical WAL and HOT to heap FF100 (431 vs. 432 B/op; 0.20 in both), yet reports lower host bytes (492 vs. 684). Accurate classification appears important for the WAL/HOT benefit, but the host improvement is not uniquely attributable to classification. A one-class allocator and write/extension attribution are needed to isolate allocator effects.
+
+\begin{table*}[t]
+\centering\small
+\caption{Phase 3 negative and adaptation controls. Medians of three reported repetitions; steady window. The uniform reference has deliberately incorrect labels; the moving reference knows the active segment. Source: feas-04.}
+\begin{tabular}{@{}llrrrr@{}}\toprule
+Workload & Treatment & WAL B/op & Host B/op & HOT fraction & Relation MB\\\midrule
+Uniform & Heap FF100 &3073&3350&0.18&52.2\\
+& Heap FF90 &3147&3309&0.78&53.2\\
+& Reference FF75 &3068&3139&0.19&52.8\\
+& Random FF75 &3067&3131&0.19&52.8\\
+& Learned FF75 &3078&3140&0.18&53.0\\\midrule
+Moving & Heap FF100 &3071&3326&0.18&52.1\\
+& Heap FF90 &2960&3062&0.78&53.3\\
+& Reference FF75 &3057&3137&0.23&53.8\\
+& Random FF75 &3040&3104&0.28&54.2\\
+& Learned FF75 &3080&3150&0.19&53.0\\\bottomrule
+\end{tabular}
+\label{tab:phase3-controls}
+\end{table*}
+
+\subsection{Uniform and moving activity: limits of the signal}
+Table~\ref{tab:phase3-controls} presents both negative controls. Under uniform updates, the learned policy's WAL is 0.2\% higher than heap FF100 and reported host bytes are 6.3\% lower. Throughput and latency are not reported; the 5\% throughput gate therefore cannot be established. Approximately 1,300 rows (0.65\%) qualify by repeated updates. This is expected chance recurrence, not evidence of stable workload skew. The high HOT fraction of heap FF90 does not yield lower WAL in this run; the report suggests full-page images dominate, a hypothesis requiring record-level attribution.
+
+The moving-hotspot treatment gives each segment only 2,500 updates over 25,000 rows. Under independent uniform draws within an active set of size $m$, a row's count in $n$ draws is binomial, with mean $\lambda=n/m$. The probability of two or more updates is
+\begin{equation}
+P(X\ge2)=1-(1-1/m)^n-\frac{n}{m}(1-1/m)^{n-1}.
+\end{equation}
+For large $m$ this is approximately $1-e^{-\lambda}(1+\lambda)$. At $\lambda=0.1$, it is approximately 0.0047; at $\lambda=2$, it is about 0.594. These are illustrative model probabilities, not measured promotion probabilities (decay, prior history and same-page constraints also matter). Hence low recurrence makes promotion rare, not impossible; there is no hard mean-density threshold. The learned treatment reports 3,080 WAL and 3,150 host bytes/op, worse than heap FF90's 2,960 and 3,062. Even segment-aware reference placement does not beat tuned heap. A moving hotspot covering all rows makes uniform headroom attractive. The reference denominator is negative against heap FF90 and too small against FF100; benefit capture is not informative.
+
+\subsection{Decay, causal claims, and qualification status}
+The Phase 3 steady function executes within one top-level transaction. The cluster XID clock barely advances relative to the default 100,000-XID window. Therefore no-decay and XID decay are not differentiated by this workload. Unit-level decay tests establish arithmetic under forced age but do not show improved workload classification, cooldown, or adaptation. Multi-transaction traces, revisiting previously hot rows, varied update density and independent XID consumption are essential follow-up experiments. In particular, an inactive lineage is only reconsidered at its next update; no background migration or demotion is implemented.
+
+The project reports Phase 3 passed on its feasibility criteria. We interpret this as a positive stationary-skew result and reason to continue, not a completed scientific or release gate. The supplied data do not provide drained traffic, all raw repetitions, a space-matched tuned comparator, throughput/latency, independent hardware replication, or the full normative workload matrix. Lower FF65/50 are promising experimental settings, not established production defaults. The new Phase 4A prototype addresses shared ownership and bounded tracked reservations; subsequent allocation and reuse work must still account for growth, fallback slack, concurrency, and VACUUM truncation. No media programming counters have been measured.
+
+
+\section{Phase 4A: shared-memory coordination}
+\subsection{Reservation protocol and resource limits}
+The fourth stacked PostgreSQL 19.0 research patch introduces \texttt{heapnd\_coord}, with a bounded shared pool initialized at postmaster startup via the in-tree shared-memory callback mechanism. Unlike the proposed extension deployment, this build needs no extension preload. The reported implementation uses a hash keyed by \texttt{RelFileLocator}, two lifetime classes, and four reservation lanes per class by default (configurable to eight). The relation pool defaults to 256 entries (8--4096 configurable). Each backend owns a lane for the lifetime of a batch, rather than acquiring the directory lock for every tuple. The protocol is summarized in Figure~\ref{fig:coord}. \cite{heapndfeasfive}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[node distance=5mm, >=Stealth, every node/.style={font=\footnotesize}, state/.style={draw,rounded corners,align=center,minimum width=32mm,minimum height=8mm}]
+\node[state] (free) {FREE};
+\node[state,below=of free] (claim) {CLAIMING\\charge budget};
+\node[state,below=of claim] (extend) {Extend relation\\outside directory lock};
+\node[state,below=of extend] (held) {HELD\\publish token};
+\draw[->] (free) -- (claim);
+\draw[->] (claim) -- (extend);
+\draw[->] (extend) -- (held);
+\draw[->] (held.east) -- ++(7mm,0) |- node[pos=.25,right,align=left]{release /\\refund} (free.east);
+\draw[->,dashed] (extend.west) -- ++(-6mm,0) |- node[pos=.25,left,align=right]{error /\\unclaim} (free.west);
+\end{tikzpicture}
+\caption{Reported reservation lifecycle. In-memory transitions are synchronized; relation extension occurs outside the directory lock. A failed claim uses a fallback rather than entering this lifecycle.}
+\label{fig:coord}
+\end{figure}
+
+Claiming charges the budget under the directory LWLock; extension occurs outside that lock; successful publication transitions the lane to HELD, while an error during acquisition unclaims it. Batch exhaustion, eviction of the owning backend's local state slot, and normal backend exit release ownership. The exit callback uses the PostgreSQL process slot rather than an operating-system PID. Statement errors and subtransaction aborts retain valid backend-local reservations, deliberately separating their lifetime from transaction-owned changes. The reported tests exercise statement-error reuse and callback-supported exit, not every abrupt process-death path.
+
+Reservation serials and entry epochs protect against stale reservation references and entry reuse. The prototype reports atomically published lane tokens on state transitions and eviction only when every lane is free. Truncate/rewrite locator changes were tested; a locator by itself is not a proof of globally unique physical lifetime under eventual identifier reuse. Phase 5 adds candidate activation by another backend and reported checks of relation-size and class eligibility (Section~\ref{sec:directory}); token-race and identity-reuse qualification remain necessary. The owner fast path does not take the directory lock for every insertion.
+
+At the default 32-page batch size, an eight-lane relation can have up to 256 pages (2 MiB at 8 KiB/page) of tracked outstanding reservations. Across relations the configured default global allowance is 8192 pages (64 MiB). Denote the charged pages of all tracked lanes by $R_{\mathrm{tracked}}$ and the configured limit by $B$:
+\begin{equation}
+ R_{\mathrm{tracked}} \le B \quad \text{(at admission)}.
+\end{equation}
+The inequality describes admission under a fixed limit, not immediate reclamation after a configuration reduction. Crucially, a failed shared claim (lane, entry, or budget exhaustion) falls back to a backend-local ephemeral batch. If that batch extends the relation outside the charged pool, its unused pages are not bounded by $B$. Thus total extra allocation must be measured as tracked slack, fallback slack and abandoned or stranded space, with intentional fillfactor reserve and MVCC debt reported separately. A hard global space bound cannot be inferred from this accounting alone. A later allocator must charge all discretionary reservations to a common budget or fall back to ordinary heap allocation without discretionary pre-extension. The report does not supply measured total shared-memory footprint or aggregate fallback exposure.
+
+\subsection{Preliminary concurrency and regression evidence}
+The project reports 12/12 coordination checks passing, 37/37 stamp checks passing, and 243/243 core regressions passing in each of default and observation mode. Table~\ref{tab:coordtests} summarizes the named scenarios; the reported twelve checks are not twelve independent concurrency stress trials. In the six-backend experiment with four lanes, four distinct lanes were used, published ranges were disjoint, two lane misses were observed, and a 200,000-row integrity check passed. The budget and entry exhaustion tests deliberately used small limits. \cite{heapndfeasfive}
+
+\begin{table}[tb]
+\centering\small
+\caption{Reported Phase 4A scenarios and outcomes.}
+\label{tab:coordtests}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}
+\toprule
+Scenario & Observed outcome \\
+\midrule
+Lifecycle & Claim, publish and release ordered \\
+6 writers / 4 lanes & Four lanes, two misses; disjoint published ranges \\
+Normal exit & Owner lane released \\
+Statement ERROR & Reservation reused \\
+64-page budget & Budget miss; inserts completed \\
+8 entries / 10 owners & Entry miss; inserts completed \\
+TRUNCATE / reextend & Stale candidate rejected; no past-EOF read \\
+Coordination off & No shared reservations; steering retained \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Interpretation and remaining obligations}
+The report marks the Phase 4A engineering gate passed within its tested scope. It demonstrates an initial ownership protocol and successful tested fallback behavior, not a proof of unrestricted concurrency, global space safety or metadata-loss recovery. Abrupt termination and postmaster restart, owner-slot reuse, stale-token rejection across eviction, and high-contention multi-relation operation require targeted tests. The report's claim of a bounded SIGKILL leak is not independently established; a PostgreSQL child crash may lead to cluster-wide shared-memory reinitialization. Explicitly test abnormal exit and restart rather than assume callback execution. Full-mode differential and fault-injection qualification remain open. The report also notes that experimental steering may affect catalogs with a matching first attribute; scope must be restricted to intended user relations before production qualification. Configuration remains GUC-driven. Phase 4B reports bulk conformance, but relation-scoped policy and a SQL observability interface remain to be demonstrated. No throughput, tail latency, lock contention, or write-volume comparison of coordination enabled versus disabled is supplied. The next experiment should vary writers, relations, lanes and reservation limits under both resident and storage-pressure workloads, recording fallback allocations, reclaimed slack, claim/release rates, lock waits and drained host traffic.
+
+\section{Phase 4B: class-aware bulk allocation}
+\label{sec:bulk}
+Phase 4B extends the core-patched allocator to the multi-insert path and introduces a hard cap on each class-aware extension request. The reported build uses the allocator, stamp, classifier, coordination, and bulk patches stacked on PostgreSQL 19.0; byte-exact reconstruction of the research source tree is reported \cite{heapndfeassix}.
+
+\paragraph{Packing invariant.} Before this change, the bulk loop could admit a tuple from another class simply because it fit, and its reserve calculation used the relation-wide fillfactor. The new loop records the selected page class, terminates packing on a mismatching subsequent tuple, and reclassifies that tuple on the next outer iteration. It computes reserved free space using the selected class's fillfactor. In reference mode this permits interleaved input classes without intentional mixing within the tested pages. In full lineage mode new lineages are cold and start with zero confidence; this is not insert-time prediction. The disabled path is reported unchanged. The extension request is now capped at the configured batch size (32 pages by default, at most 64), even if a bulk caller estimates a much larger remaining allocation.
+
+The implementation changes experimental defaults to hot FF65 and cold FF100, with FF50 as a more aggressive candidate. This is motivated by the Phase 3 stationary-skew sweep, not a universal optimum. FF65 leaves \emph{more} nominal free space than FF75; the earlier low total footprint arose from restricting reserve to a small subset of the table. Cold FF100 differs from the plan's original FF95 candidate; both must be evaluated. A cap on one extension request does not bound aggregate uncharged fallback slack.
+
+\begin{table}[t]
+\centering\small
+\caption{Reported Phase 4B conformance checks (6/6 passed).}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}\toprule
+Check & Reported observation \\\midrule
+Interleaved COPY & No mixed blocks; all rows present\\
+Reserve packing & Hot/cold rows-per-page ratio approximately 0.61\\
+COPY FREEZE & Frozen tuple hint bits; no mixed blocks\\
+Steering disabled & Stock packing behavior\\
+Batch cap & 16 claims for 4,500 rows; each at batch size\\
+Full stamp mode & All inserts cold and stamp zero\\\bottomrule
+\end{tabularx}
+\label{tab:bulkchecks}
+\end{table}
+
+All six bulk checks, 37 stamp checks, 12 coordination checks and 243 core regression cases in each of default and observation modes are reported passing. Table~\ref{tab:bulkchecks} records the targeted scenarios; this is not exhaustive full-mode differential validation. COPY FREEZE is tested in a transaction that creates the target before loading; results do not imply freezing is legal in arbitrary ingestion. Mixed-class fallback, variable widths, TOAST, concurrent COPY, alternating classes, actual space accounting, and recovery remain qualification obligations. No bulk throughput, p99 or lifecycle-write comparison was supplied. In particular, ending packing at class boundaries could increase partial pages and reduce WAL batching efficiency; test interleaved and clustered input separately. Phase 5 adds reuse of known abandoned ranges (Section~\ref{sec:directory}). The coordination publication protocol provides a starting point, but full historical placement knowledge is not yet implemented.
+
+
+\section{Phase 5: advisory directory and reusable-range discovery}
+\label{sec:directory}
+The seventh stacked research patch, following the allocator, stamp, classifier, coordination, bulk, and FDP patches on PostgreSQL 19.0, implements a fixed-slot candidate directory. The project reports byte-exact reconstruction of the research source tree from this patch stack \cite{heapndfeasseven}. The design unifies ownership and candidate metadata in the existing lanes, rather than introducing a second independently maintained directory. The initial objective is to recover useful allocation slack left by previous backends; it does not require persistent class metadata or relocation of existing tuple versions.
+
+\subsection{Reservation and candidate lifecycle}
+Figure~\ref{fig:dirlife} illustrates the reported transitions. A free lane is claimed and published as an active (HELD) reservation, as in Phase 4A. Backend exit and local cache-slot recycling now deactivate a published reservation into an INACTIVE candidate instead of discarding its range. An abandoned CLAIMING lane is released, with any extended pages remaining visible to normal free-space management, as reported. When class-aware allocation would otherwise extend the relation, the allocator tries at most eight activations of inactive candidates belonging to the requested class. It validates the candidate span against current relation size, and each page must pass ordinary heap acceptance. Rejected candidates are dropped rather than requeued; an exhausted batch is also dropped. Adjacent inactive ranges of the same class may merge into a union span; active reservations are excluded from coalescing. Relation identity is represented by the locator, reservation identity by its serial, and the coalesced logical range by its span. Loss of directory state selects the earlier advisory allocator rather than invalidating stored data.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\small,>=Latex,
+ b/.style={draw,rounded corners=2pt,align=center,minimum height=8mm,text width=2.15cm,fill=black!3}]
+\node[b] (free) at (0,0) {FREE};
+\node[b] (claim) at (3.7,0) {CLAIMING};
+\node[b,fill=blue!7] (held) at (3.7,-1.65) {HELD\\active reservation};
+\node[b,fill=green!8] (idle) at (0,-1.65) {INACTIVE\\reuse candidate};
+\draw[->] (free)--node[above,font=\scriptsize]{claim} (claim);
+\draw[->] (claim)--node[right,font=\scriptsize]{publish} (held);
+\draw[->] ([yshift=2mm]held.west)--node[above,font=\scriptsize]{deactivate} ([yshift=2mm]idle.east);
+\draw[->] ([yshift=-2mm]idle.east)--node[below,font=\scriptsize]{activate} ([yshift=-2mm]held.west);
+\draw[->] (idle)--node[left,font=\scriptsize]{reject/drop} (free);
+\draw[->,dashed] (held.south) -- ++(0,-.37) -| node[pos=.25,below,font=\scriptsize]{exhausted: drop} ([xshift=-.55cm]free.west) -- (free.west);
+\end{tikzpicture}
+\caption{Phase 5's reported lane transitions. Coalescing is allowed only for adjacent same-class inactive spans. An unsuccessful claim also returns to FREE (not shown); validation and fallback remain mandatory.}
+\label{fig:dirlife}
+\end{figure}
+
+\subsection{Preliminary evaluation}
+\begin{table}[t]
+\centering\small
+\caption{Reported directory checks (6/6 passed).}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}\toprule
+Check & Reported observation \\\midrule
+Rediscovery & Later backend inserts 150 rows within an abandoned 32-page hot batch (max block 7)\\
+Coalescing & Adjacent 32-page inactive spans merge into $[0,64)$\\
+TRUNCATE/reextend & Old locator candidates unreachable; no past-EOF read\\
+Coordination off & No activations; steering remains enabled\\
+Class-specific reuse & No mixed blocks in the fixture\\
+Pool exhaustion & Eight misses with eight-entry pool; all inserts complete\\\bottomrule
+\end{tabularx}
+\label{tab:dirchecks}
+\end{table}
+The report marks the Phase 5 gate passed within the tested scope (Table~\ref{tab:dirchecks}). It reports 37/37 stamp, 12/12 coordination (the lifecycle test updated to reflect drop semantics), 6/6 bulk, 5/5 FDP software and 6/6 directory checks, plus 243/243 PostgreSQL regression cases in each of default and observation modes. These counts are separate suite results, not evidence of independent test coverage or exhaustive full-mode equivalence. The rediscovery test demonstrates that a previously published range can be useful to a subsequent backend; no quantitative long-run host-write, allocation latency, or footprint improvement for Phase 5 is reported. L1 heat telemetry remains deferred.
+
+\subsection{Bounds, recovery, and limits of class history}
+A fixed number of directory entries and at most eight activation attempts constrain metadata and candidate-selection work. They do not by themselves bound total inspected pages, since inactive spans can grow through coalescing; the report does not specify a span-size or page-probe cap for merged candidates. Qualification must account for pages inspected, time under shared locks, budget charges and refunds on reactivation, large merged spans, and uncharged fallback allocation. Split or cap spans if necessary, and preserve the batch-size and global reservation contracts. An inactive candidate pins its relation entry against eviction under the reported all-lanes-FREE rule; bounded metadata can thus coexist with declining reuse coverage in a high-cardinality workload. Measure inactive occupancy, age, misses, and eviction pressure; compare a bounded safe policy for dropping cold candidate metadata. No inference of free space or permission to destroy pages follows from a class label.
+
+The tests cover abandoned batches on normal exit and a truncate/re-extension case. They do not establish crash recovery, arbitrary locator reuse, concurrent truncate/activation safety, or metadata-loss behavior for every interleaving. Retained ranges are advisory: eligibility, relation identity and current free space must be checked under stock heap synchronization. The documented activation mechanism is a targeted search over previously published candidates; the wider plan's discovery of arbitrary reusable FSM space is not demonstrated by this report. Phase 6 must test both data correctness and long-duration resource behavior, including concurrent activation of the same candidate, process failure during each transition, directory loss, and reuse after maintenance.
+
+For FDP the fixed slots offer a useful source of known class ranges, but coverage is necessarily partial: exhausted and rejected candidates are dropped, and restarts lose the directory. The slot label represents allocation preference, not measured block-write lifetime or an authoritative map of all live pages. A bounded flush-time resolver must expose unknown coverage explicitly, reject stale identity, and choose default placement on misses. A separate retained, bounded page/range history or a flush-aware estimator may be needed if measured coverage is insufficient; its cost and correctness must be evaluated independently. The current Phase 5 result is therefore an enabling prototype, not a completed FDP-6 implementation.
+
+\section{Device-aware storage with Flexible Data Placement}
+\label{sec:fdp}
+FDP is an independent research track, not a prerequisite for the HeapND tuple allocator. The objective is to reduce device-internal programming for a given host workload, including workloads where the heap allocator provides no benefit. We propose two stages: coarse placement using existing PostgreSQL files, followed by fine placement at page-write submission. The first stage now has a core-patched inode-hint prototype and exploratory file-category measurements; the second remains proposed. The FDP appendix adopts this independent track explicitly \cite{heapndfdpplan}. No hardware-level placement result is available.
+
+\subsection{Device model and external evidence}
+Flexible Data Placement (FDP) extends the NVMe block interface with placement information while leaving address translation, media allocation, and garbage collection under controller control. A reclaim unit (RU) is a device-defined reclamation granularity; a reclaim unit handle (RUH) provides access to a sequence of such units. A host write may carry a placement identifier whose interpretation depends on the namespace configuration and its placement handles and reclaim groups. A placement identifier is not a NAND address, and the existence of multiple handles does not guarantee perfect isolation or predictable latency. Unlike ZNS, FDP does not impose a host-managed sequential-write and zone-reset storage architecture.
+
+Lan et al.\ report near-unit device WAF for RocksDB at 90\% utilization in their favorable experiments after a 13-line filesystem-hint change, and a 31-line MySQL/InnoDB change \cite{lan2026}. Their Table 3 reports WAF of 1.80 without placement, 1.53 with user tables isolated, and 1.24 when doublewrite files are also separated; additional classes provide no measured improvement in that configuration. In their 6,000-warehouse run the reduction is 1.86 to 1.23 at 80\% utilization and 2.04 to 1.77 at 90\%. Their high-utilization RocksDB stress test also shows diminishing gains near saturation. These are workload-, filesystem-, and hardware-specific external measurements, not HeapND results. They motivate class minimization and occupancy sweeps rather than an assumption that WAF approaches one for all workloads. CacheLib's Navy documentation describes FDP segregation of BigHash and BlockCache through NVMe passthrough, and identifies workloads without both engines as unlikely to benefit \cite{cachelibfdp}. This is a relevant implementation precedent, but a cache owns its storage layout and has a different durability contract.
+
+\subsection{Linux integration paths and feasibility gate}
+There are three distinct paths (Figure~\ref{fig:fdppaths}). Linux v6.16 provides an \texttt{io\_uring\_sqe.write\_stream} field, and the raw block-device direct-I/O implementation passes the stream into the BIO \cite{linuxuring,linuxblock}. The v6.16 \texttt{fcntl} dispatcher implements \texttt{F\_SET\_RW\_HINT} at inode scope, but does not implement \texttt{F\_SET\_FILE\_RW\_HINT} \cite{linuxfcntl}. The latter is the call described by Lan et al.\ for their experimental Linux 6.9 filesystem path. A user-space header or a successful hint-setting call does not establish regular-file write-stream propagation, particularly through buffered writeback. The research must pin a kernel and filesystem implementation, check device configuration and trace the directive to the controller; the interface cannot be inferred solely from kernel version. Raw NVMe passthrough is a separate option, not a method for writing a filesystem's allocated blocks directly.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[font=\small, >=Latex, node distance=6mm,
+  b/.style={draw,rounded corners=2pt,align=center,text width=4.25cm,minimum height=9mm,fill=black!3},
+  gate/.style={b,fill=blue!7}]
+\node[b] (a) {A: Existing PostgreSQL files};
+\node[b,right=8mm of a] (b) {B: HeapND page-write requests};
+\node[b,right=8mm of b] (c) {C: Dedicated raw storage manager};
+\node[b,below=of a] (a2) {Stable inode lifetime hints};
+\node[b,below=of b] (b2) {Per-I/O stream selection};
+\node[b,below=of c] (c2) {NVMe command passthrough};
+\node[gate,below=of a2] (a3) {Qualified filesystem and writeback};
+\node[gate,below=of b2] (b3) {Qualified file I/O and block path};
+\node[gate,below=of c2] (c3) {Own LBA allocation and recovery};
+\node[draw,rounded corners,align=center,text width=13.8cm,minimum height=9mm,fill=black!5,below=8mm of b3] (d) {NVMe FDP device: placement identifiers mapped to configured handles and reclaim units};
+\foreach \x/\y in {a/a2,b/b2,c/c2,a2/a3,b2/b3,c2/c3} \draw[->] (\x)--(\y);
+\draw[->] (a3.south)--(a3.south |- d.north);\draw[->] (b3)--(d);\draw[->] (c3.south)--(c3.south |- d.north);
+\end{tikzpicture}
+\caption{Proposed interface hierarchy. A has preliminary software-only validation, B is the intended HeapND integration, C is a separate storage architecture. All paths require end-to-end validation; no hardware results are available.}
+\label{fig:fdppaths}
+\end{figure*}
+
+\subsection{FDP-0: current environment and capability boundary}
+The environment report identifies Linux 7.0.0-44-generic, a WD Blue SN570 (firmware 234100WD, 931.5 GiB reported) and an ADATA/Silicon Motion SM2P41D8Q-512GC1 (476.9 GiB reported). Both block queues report \texttt{max\_write\_streams=0}. The benchmark scratch path is ext4 on LVM and the project path is btrfs on LVM, both on the WD device. The \texttt{nvme} utility and privileged access were unavailable \cite{heapndfdpzero}. The capability inventory is complete, but the device gate failed: the current configuration exposes no usable write streams. This does not constitute a controller-wide FDP capability audit, nor does the kernel version establish filesystem propagation. FDP-3 is blocked pending qualified hardware and access to device telemetry. QEMU may be used to test software placement directives, not physical garbage collection.
+
+\subsection{FDP-1: file-traffic characterization}
+A stock PostgreSQL 19.0 build was profiled on eight workloads, using 200,000 rows, 20,000 steady operations (20 sorts for the sort fixture), one repetition, and a staged precondition/ramp/steady/drain protocol \cite{heapndfdpone}. Table~\ref{tab:fdptraffic} gives the reported steady-phase volumes. Shares normalize WAL, relation and temporary counters, rather than apportion measured device bytes. These accounting quantities are not a conservation identity: WAL generation, logical temp-file size accounting and relation writes have different observation semantics; writes may also reach the block layer outside the window. The sector column is host block-layer traffic, not NAND programming.
+
+\begin{table*}[t]
+\centering\small
+\caption{FDP-1 exploratory steady-window traffic (MB as reported; one repetition per workload). Shares are computed from the three database accounting categories, not measured device traffic.}
+\begin{tabular}{@{}lrrrrrrr@{}}\toprule
+Workload & WAL & Temp & Relation & Host sectors & WAL (\%) & Temp (\%) & Relation (\%)\\\midrule
+Insert &5.2&0&4.8&21.4&52.3&0&47.7\\
+Uniform updates &58.4&0&3.9&117.2&93.7&0&6.3\\
+Indexed updates &60.0&0&4.6&65.4&92.9&0&7.1\\
+Stationary hotspot &8.3&0&4.0&13.1&67.8&0&32.2\\
+Moving hotspot &58.7&0&4.0&63.7&93.6&0&6.4\\
+Bulk &132.0&0&51.7&180.3&71.9&0&28.1\\
+Queue &10.5&0&9.5&10.6&52.5&0&47.5\\
+External sort &0&821.7&0&0.1&0&100&0\\\bottomrule
+\end{tabular}
+\label{tab:fdptraffic}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.049cm,y=0.46cm,font=\footnotesize]
+\foreach \y/\lab/\w/\t in {7/Insert/52.3/0,6/Uniform/93.7/0,5/Indexed/92.9/0,4/Stationary/67.8/0,3/Moving/93.6/0,2/Bulk/71.9/0,1/Queue/52.5/0,0/Sort/0/100}{
+\node[anchor=east] at (-2,\y+0.3){\lab};
+\fill[blue!65!black] (0,\y) rectangle (\w,\y+0.6);
+\fill[orange!85!black] (\w,\y) rectangle ({\w+\t},\y+0.6);
+\fill[gray!55] ({\w+\t},\y) rectangle (100,\y+0.6);
+}
+\foreach \x in {0,25,50,75,100}{\node[anchor=north] at (\x,-0.18){\x};}
+\node at (50,-1.1){Share of accounted database traffic (\%)};
+\fill[blue!65!black] (0,-1.9) rectangle (4,-1.5); \node[anchor=west] at (6,-1.7){WAL};
+\fill[orange!85!black] (28,-1.9) rectangle (32,-1.5); \node[anchor=west] at (34,-1.7){Temp};
+\fill[gray!55] (62,-1.9) rectangle (66,-1.5); \node[anchor=west] at (68,-1.7){Relation};
+\end{tikzpicture}
+\caption{Database-level traffic composition from FDP-1. A file's share of logical accounting is not its share of physical device writes or a measurement of lifetime.}
+\label{fig:fdptraffic}
+\end{figure}
+
+WAL accounts for 52--94\% of the three-category sum for all seven non-sort workloads (Figure~\ref{fig:fdptraffic}). This prioritizes WAL isolation as the first two-class experiment; it does not prove that two classes maximize media savings. Neither file volume nor the ordering of file categories in the MySQL study establishes the invalidation-time distributions. The sort fixture reports about 41 MB of temp traffic per sort, but only 0.1 MB total host block traffic in the steady window, consistent with ephemeral spill files dying in the page cache. It is not a claim that all sorts avoid disk, and the relation and WAL counters do not close the host-byte budget: queue reports 20 MB accounted versus 10.6 MB host, and uniform updates 62.3 versus 117.2 MB. Padding, metadata, buffering, phase timing and accounting differences are plausible mechanisms, not measured attributions. The report provides no per-file host-LBA trace or drain totals. Repeat with controlled dirty-page pressure, asynchronous writeback and longer windows before selecting a temp stream on the basis of device interference.
+
+\paragraph{Instrumentation.} Executor tape spill files are counted through \texttt{pg\_stat\_database.temp\_bytes}, not by the \texttt{pg\_stat\_io} temporary-relation category; the latter represents temporary relations. The harness was extended to sample the former. Stats reporting can lag statement completion; temp-file accounting does not measure submitted physical writes. The report attributes steady relation writes to client backends and drain writes to the checkpointer under a disabled-background-writer configuration and checkpoint boundaries. This motivates flush-submission classification across all writer processes, not a general production attribution claim. The initial measurements are an exploratory workload characterization, not a complete lifetime study; collect block-overwrite and discard traces with censoring and repeated measurements.
+
+\subsection{Stage A: filesystem-level classification}
+PostgreSQL already creates separate files for WAL, relation segments and forks, indexes, TOAST, transaction-status storage and temporary work. This allows a device-placement prototype without a new TableAM or private tuple bits. It has no InnoDB doublewrite equivalent: WAL full-page images are part of a different recovery protocol. Consequently the classes in Table~\ref{tab:fdpclasses} are experimental hypotheses, not a translation of MySQL's policy. Profile actual submitted bytes and overwrite/deallocation intervals for each category; choose a small number of classes according to write volume, locality, lifetime distribution and handle availability. A long-lived table can have frequently overwritten pages; an index or temporary relation cannot be assigned a lifetime from its name alone.
+
+\begin{table}[t]
+\centering\small
+\caption{Initial file-level experiments (not measured lifetimes). The actual mapping is calibrated per device.}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}\toprule
+File family & Candidate policy and rationale\\\midrule
+WAL & Separate; recycled sequential segments\\
+Executor temp & Transient, test separately or merge with WAL\\
+Heap main fork & Default or longer-lived group; heterogeneous\\
+B-tree / TOAST & Profile separately; merge if distributions match\\
+FSM / VM & Default initially; small metadata writes\\
+SLRU & Default initially; measure reuse and truncation\\
+Immutable partitions & Long-lived group if measured stability warrants it\\\bottomrule
+\end{tabularx}
+\label{tab:fdpclasses}
+\end{table}
+
+A research patch now places an OS-independent lifetime policy in the virtual file descriptor and storage-manager layers \cite{heapndfdptwo}. Audit \texttt{storage/file/fd.c}, \texttt{storage/smgr/md.c}, WAL creation/recycle paths in \texttt{access/transam/xlog.c}, and SLRU paths in \texttt{access/transam/slru.c} against the pinned PG19 build. The resolver associates a stable policy with a file identity, not a session. The first implementation can apply an inode hint with \texttt{fcntl(fd,F\_SET\_RW\_HINT,\&hint)} where supported. The exact enumeration and mapping are platform-specific. Reopening a virtual descriptor must preserve or reapply the correct policy. Creation, extension, segment rollover, WAL recycling, recovery, relation rewrites, truncation and tablespace moves all require coverage. Inode-level hints must not be toggled per page: concurrent backends and delayed kernel writeback could misclassify unrelated writes. Defaults are off; a capability or hint-specific failure records a diagnostic and leaves ordinary I/O intact. Actual data-write, sync, and durability failures retain their original error semantics. No change to WAL records, tuple headers, synchronization ordering or physical page formats is needed for this stage.
+
+\subsubsection{FDP-2: implemented file-level hint interface}
+The prototype adds \texttt{write\_placement.h/.c} and a VFD-to-OS-descriptor accessor. It defines categories WAL, TEMP, MAIN, META, and OTHER; MAIN denotes all relation main forks, including indexes and TOAST. Relation kind is not available in the current storage-manager identity, so separate heap/index/TOAST policy is explicitly deferred to FDP-4. Configurable lifetimes map default, short, medium, long and extreme to Linux write-lifetime hints. The implementation calls \texttt{fcntl} with a pointer to a 64-bit hint; a by-value call was observed to fail with EFAULT, whereas the pointer form succeeded on ext4 and btrfs. The report notes locally defined UAPI constants due to Linux/glibc header conflicts; portable builds need guarded ABI checks.
+
+\begin{table}[t]
+\centering\small
+\caption{Implemented FDP-2 call sites and initial configured lifetimes.}
+\begin{tabularx}{\columnwidth}{@{}l l X@{}}\toprule
+Category & Hint & Reported call sites\\\midrule
+WAL & Short & XLogFileInitInternal (reuse/create), XLogFileOpen\\
+TEMP & Short & OpenTemporaryFileInTablespace\\
+MAIN & Long & mdopenfork, mdcreate (main fork)\\
+META & Default & mdopenfork, mdcreate (FSM/VM)\\
+OTHER & Default & Not separately classified in this stage\\\bottomrule
+\end{tabularx}
+\label{tab:hintcalls}
+\end{table}
+
+As summarized in Table~\ref{tab:hintcalls}, WAL initialization/reuse, WAL open, temp creation and relation creation/opening are instrumented. The inode hint survives rename. Enablement is off by default; policy is server-wide with SIGHUP context, while tracing is user-settable. Hint errors are advisory and reported once per category per process when tracing, leaving actual write and sync error handling unchanged. The supplied test report records 5/5 targeted checks: disabled mode, enabled mode (89 MAIN-long, 5 WAL-short and 2 TEMP-short trace events on ext4, no reported failures), policy change, query-backend disable, and clean restart with consistent data. It also reports 37/37 stamp, 12/12 coordination, 6/6 bulk and 243/243 core regression tests in each of disabled and observation modes. These checks validate software hint acceptance and selected lifecycle behavior, not NVMe propagation or crash durability.
+
+\paragraph{Remaining lifecycle issues.} A reload may not update all long-lived auxiliary processes at the same time, and disabling hint application does not by itself clear a previously installed inode hint. When policy changes, stale writers could reapply a different hint; the report's observed identical-value convergence case is not a general proof. Require deterministic instance policy, a restart or explicitly coordinated epoch change, and tests for existing open files, VFD reopen, noninitial relation segments, WAL recycle/recovery, rewrites, truncation and standby operation. Distinguish disabling new hint calls from resetting hints to the default class. Because policy is inode-wide, do not toggle it per page. No claim of a complete kill switch is made until these cases are verified. Default WAL and TEMP both use ``short''; separate WAL and temp streams require distinct effective mappings, verified at the block and NVMe layers. Hint names are not device placement identifiers. Hardware experiments must isolate hint acceptance from mapping, actual traffic, and media amplification.
+
+\subsection{Stage B: HeapND range-aware placement at flush time}
+File-level hints cannot distinguish two pages of different temperature inside the same segment. HeapND's 32--64-page batches can interleave at the single logical EOF; requiring homogeneous segment files would introduce additional allocation slack or a changed mapping format. With qualified per-I/O FDP, logically noncontiguous pages can use a common placement class without modifying TIDs. The intended source of classification is a bounded advisory mapping keyed by physical relation identity, generation, fork and block number. Phase 5 now retains inactive candidates and coalesced spans in the shared slot registry (Section~\ref{sec:directory}), providing a partial source of allocation-class information. Exhausted or rejected lanes are discarded, so the directory is not a comprehensive block-to-class map. FDP-6 must measure byte-weighted lookup coverage at actual writes and either accept default placement for unknown ranges or add bounded historical metadata. Allocation class is not automatically a reliable predictor of LBA overwrite lifetime.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\small,>=Latex,node distance=5mm,
+  b/.style={draw,rounded corners=2pt,align=center,text width=6.8cm,minimum height=8mm,fill=black!3}]
+\node[b] (u) {Tuple update: lineage confidence};
+\node[b,below=of u] (a) {HeapND allocation: class preference};
+\node[b,below=of a] (p) {Dirty shared page: physical block identity};
+\node[b,below=of p,fill=blue!7] (f) {Flush submission: resolve class + generation};
+\node[b,below=of f] (io) {I/O request: homogeneous run or fallback};
+\node[b,below=of io] (dev) {Qualified filesystem / block / NVMe path};
+\foreach \x/\y in {u/a,a/p,p/f,f/io,io/dev} \draw[->] (\x)--(\y);
+\end{tikzpicture}
+\caption{Proposed fine-grained integration. Classification is advisory; PostgreSQL still controls page validation, WAL-before-data ordering and recovery. A missing or stale mapping selects the default stream.}
+\label{fig:fdpflush}
+\end{figure}
+
+The actor modifying a tuple is not necessarily the actor issuing the write. Checkpointer, background writer, eviction, relation extension, local buffers and asynchronous workers must be accounted for. Resolve the placement class at write submission from physical identity (Figure~\ref{fig:fdpflush}); pass the class in a request descriptor through the storage manager and AIO path. Any state used under a buffer lock must be a bounded, nonblocking snapshot or atomic token check, without directory allocation or waiting. Preserve existing pins, lock order, WAL flush-before-data, checksums, partial-I/O handling, retry semantics, and sync accounting. Recheck identity on truncation/rewrite and treat restart, metadata eviction and unknown class as default placement. Propagate hints for recovery writes only when qualified. If only inode-scoped regular-file hints are available, retain Stage A and do not pretend to support per-page streams. A future storage-manager implementation can explore homogeneous files as a separate experiment, not a requirement for Stage A.
+
+\paragraph{I/O combination.} A single device write has a single placement directive. For an adjacent run of pages with class sequence $c_1,\ldots,c_n$, a split-at-class-change policy produces $1+\sum_{j=2}^{n}\mathbf{1}[c_j\ne c_{j-1}]$ requests for a nonempty run, before other I/O limits. Splitting preserves class intent but may increase system calls, BIOs, command count, CPU cost and queue pressure. Compare homogeneous splitting, dominant-byte assignment, and default placement for mixed runs with identical durability settings. Measure request-size distribution, placement mismatch, CPU, IOPS and tail latency; do not equate maximizing purity with maximizing performance.
+
+\paragraph{Flush-aware lifetime signal.} A recurring row is not necessarily a recurring LBA overwrite: many tuple updates can be absorbed into one dirty-buffer lifetime, whereas maintenance can cause rewrites of otherwise cold pages. For a trace of host writes to block $b$, define observed write lifetime $T_b(t)=t_{\mathrm{next\;overwrite/discard}}-t$. This is right-censored when no later event is observed; report the censoring horizon rather than label all such writes permanently cold. Evaluate whether allocation class, distinct page dirtyings, flush intervals, and a bounded range-level estimator predict $T_b$. An offline future-block-invalidation reference provides a separate comparator from the future-row-update reference in the tuple study. Optional L1 telemetry may help only if physical flushes are measured separately from logical modification counts. Metadata loss changes efficiency, not visibility or durability. No proactive relocation is required.
+
+\subsection{Coupled amplification and an evaluation model}
+The accounting identity $N/L=A_h A_d$ provides the basis for a combined treatment, not an assumption of independent effects. For illustration, suppose host amplification falls from 5 to 3.5 and device WAF from 2 to 1.2. The product falls from 10 to 4.2, a 58\% reduction in programmed bytes per logical byte. This is a hypothetical calculation, not a projection from the current data. Device WAF depends on the changed host stream; its interaction with HeapND must be estimated directly.
+
+Let $n_{ij}$ denote media bytes per committed operation, $i\in\{0,1\}$ indicating conventional heap or HeapND and $j\in\{0,1\}$ indicating default or qualified FDP placement within a matched device configuration. The interaction on the additive scale is
+\begin{equation}
+ I=n_{11}-n_{10}-n_{01}+n_{00}.
+\end{equation}
+A negative $I$ indicates additional savings relative to additive effects for this workload; it is not required for both mechanisms to be valuable. Also report each main treatment contrast, host bytes and device WAF. A multiplicative comparison can use log-ratios when all values are positive. A conventional FDP-disabled device mode is an additional control, since activating FDP may itself change the controller's behavior. The primary placement comparison holds device mode fixed.
+
+\subsection{Hardware qualification and experimental programme}
+The hardware gate precedes the database performance claims. Inventory the controller, firmware, namespace, endurance group, available handles, reclaim-unit configuration, block queue capabilities, kernel, filesystem and intervening device-mapper/RAID layers. For two disposable ordinary files, generate distinct overwrite patterns and observe application hint, filesystem writeback or direct I/O, BIO stream, and NVMe placement directive. Verify distinct configured handles and measure the byte fraction actually reaching each; exercise unsupported or invalid hints and default fallback. Repeat for buffered and direct I/O on candidate ext4/XFS stacks. QEMU FDP emulation can validate command/interface behavior but cannot validate physical media WAF \cite{cachelibfdp}. Never issue passthrough writes to LBAs owned by a mounted filesystem; a raw-device design would need crash-consistent mapping, allocation, recovery and synchronization of its own. Destructive configuration or preconditioning is restricted to an isolated disposable test namespace.
+
+\begin{table*}[t]
+\centering\small
+\caption{Proposed FDP research stages, independent of completion of the HeapND allocator. Each gate concerns evidence, not a calendar milestone.}
+\begin{tabularx}{\textwidth}{@{}l l X@{}}\toprule
+Stage & Focus & Deliverable and exit criterion\\\midrule
+FDP-0 & Inventory done; gate blocked & Current queues expose zero streams; repeat on FDP hardware and verify propagation\\
+FDP-1 & Initial characterization done & Eight single-run traffic profiles; LBA-invalidation distributions and replication outstanding\\
+FDP-2 & Hint prototype done & Inode acceptance and five targeted checks; lifecycle coverage incomplete\\
+FDP-3 & Device benchmark blocked & Qualified device, verified stream mapping, controlled device-mode and policy comparison\\
+FDP-4/5 & Granularity & Relation policy and per-I/O feasibility; buffered/direct/AIO tests; mixed-run cost\\
+FDP-6 & HeapND integration & Phase 5 candidate directory available; qualify coverage, bounded flush lookup and loss-safe defaults\\
+FDP-7 & Joint qualification & Factorial experiments, full drain and device telemetry, recovery and latency gates\\
+FDP-8 & Adaptive policies & Handle sharing, class merging, phase changes and multi-tenant interference\\\bottomrule
+\end{tabularx}
+\label{tab:fdproadmap}
+\end{table*}
+
+The adopted P0--P7 matrix comprises conventional device mode; FDP-enabled default placement; separate WAL; WAL plus temporary traffic; WAL, relation-main and temporary traffic; measured relation lifetime grouping; range-aware grouping; and combined file/range placement. Independent heap/index/TOAST grouping requires FDP-4. Compare two or three handles before using additional handles; hold host overprovisioning, namespace size and free capacity comparable. Use pgbench and a disclosed TPC-C-like workload, append-only ingestion, stationary and moving hotspots, uniform updates, queue/TTL, large sorts, VACUUM/FREEZE and mixed concurrent workloads. Include cold archive data mixed with transient writes. Test several working-set-to-cache ratios and utilization targets (e.g., 50, 70, 80, 90\%), distinguishing filesystem occupancy from namespace and actual media occupancy. Precondition the device to a documented state, rotate treatment order, and run sufficiently long to encounter steady garbage collection; account for discard, wear history, temperature and unrelated traffic. Keep logical work, durability and completed-operation accounting equivalent; compare steady windows and identical drain procedures, with residual host and device debt recorded. Table~\ref{tab:fdproadmap} summarizes the dependencies.
+
+Use interval deltas from documented media and host counters, where supported, including FDP statistics (Host Bytes with Metadata Written, HBMW; Media Bytes with Metadata Written, MBMW) or validated vendor telemetry \cite{nvmefdpstats}. For a common scope and nonzero host delta,
+\begin{equation}
+ A_d=\frac{\Delta\mathrm{MBMW}}{\Delta\mathrm{HBMW}}.
+\end{equation}
+Verify units and metadata inclusion, scope (endurance group versus namespace), resets, counter saturation and refresh behavior; isolate other writers. SMART host data units alone cannot supply the numerator. Collect host bytes, WAL and FPI bytes, IOPS, actual NVMe directive distribution, handle activity, device WAF, TPS, latency percentiles up to p99.9 or p99.99 with adequate samples, fsync latency, relation footprint and outstanding maintenance. Counter sampling must not itself distort timing. Success requires reproducible media-byte reduction with declared uncertainty, preserved recovery behavior and acceptable performance/space costs. Negative results, including near-saturation loss of benefit and non-propagating interfaces, are outcomes rather than reasons to omit a treatment.
 
 \section{Hypotheses and planned evaluation}
-\paragraph{H1 (placement potential).} At least one preregistered representative skewed workload exhibits a reproducible host-write reduction of 15\% or more under Oracle B compared with the best tuned, space-controlled heap baseline. A negative result stops this host-write research line unless another declared benefit is established.
-\paragraph{H2 (classification utility).} The two-bit classifier captures at least 80\% of substantial oracle benefit without violating resource and performance bounds. Define capture $C=(H_b-H_l)/(H_b-H_o)$ using host bytes per committed operation for baseline, learned and oracle treatments. This ratio is meaningful only when the oracle improvement is substantial and reproducible. No-decay and randomized controls isolate the contributions of history and intelligent classification.
+\paragraph{H1 (placement potential).} At least one preregistered representative skewed workload exhibits a reproducible host-write reduction of 15\% or more under Reference B compared with the best tuned, space-controlled heap baseline. A negative result stops this host-write research line unless another declared benefit is established.
+\paragraph{H2 (classification utility).} The two-bit classifier captures at least 80\% of substantial reference-classifier benefit without violating resource and performance bounds. Define capture $C=(H_b-H_l)/(H_b-H_o)$ using host bytes per committed operation for baseline, learned and reference treatments. This ratio is meaningful only when the reference improvement is substantial and reproducible. No-decay, one-class, and randomized controls are needed to isolate the contributions of history, allocation, and intelligent classification.
 \paragraph{H3 (maintenance locality).} For stable append ranges and legal visibility horizons, a maintenance-locality policy reduces drained host traffic relative to normal scheduling without increasing residual maintenance debt or compromising anti-wraparound obligations. This is independent of H1 and H2.
 \paragraph{H4 (device placement).} With end-to-end placement support and independently measured media writes, lifetime hints reduce physical NAND bytes per operation versus the same database layout without hints. Unchanged host writes do not falsify H4; lower host writes alone do not establish it.
+\paragraph{H5 (range-aware placement).} A flush-aware range policy reduces media bytes per operation relative to the best file-level policy at matched host workload and device configuration. Compare against allocation class alone, a future-block-invalidation reference, and default placement.
+\paragraph{H6 (class and aggregation cost).} A small number of measured lifetime classes captures most attainable device benefit; finer classes and request splitting can impose costs that offset the improvement. Sweep class count and combination policy.
+\paragraph{H7 (joint effect).} The combined HeapND and FDP treatment reduces media bytes per operation relative to both mechanisms alone under at least one preregistered representative workload. A factorial comparison and interaction estimate test this proposition.
 
 \subsection{Experimental protocol}
-Treatments include heap FF100/90/75 and measured space-matched heap, stable LogAM default/tuned, one-class allocator, randomized placement, both oracle variants, no-decay and XID decay, and later directory/reuse and optional telemetry. Hot fillfactor is swept across 95/85/75/65/50, with cold initially 95. Workloads cover insertion, reads, uniform/skewed/moving updates, indexed and unindexed changes, variable-width and TOAST data, bulk operations, long snapshots, queue/TTL, transaction batching and independent XID consumption. Test both resident and storage-pressure configurations, multiple writer counts, and later representative OLTP workloads. Keep schema, logical workload, durability settings and initial logical state equivalent; Oracle A's deliberately different physical layout is explicitly labeled. Match actual space where possible.
+Treatments include heap FF100/90/75 and measured space-matched heap, the initial placement-only prototype (default/tuned), one-class allocator, randomized placement, both idealized placement variants, no-decay and XID decay, and the implemented candidate-reuse mechanism (with/without reuse), followed by optional telemetry. Hot fillfactor is swept across 95/85/75/65/50, with cold FF95 as the original candidate and FF100 as the Phase 4B experimental default. Workloads cover insertion, reads, uniform/skewed/moving updates, indexed and unindexed changes, variable-width and TOAST data, bulk operations, long snapshots, queue/TTL, transaction batching and independent XID consumption. Test both resident and storage-pressure configurations, multiple writer counts, and later representative OLTP workloads. Keep schema, logical workload, durability settings and initial logical state equivalent; Reference A's deliberately different physical layout is explicitly labeled. Match actual space where possible.
 
-Randomize treatment order within hardware/session blocks, retain all raw runs, report variance and intervals across independent runs, and separate tuning from held-out confirmation. The Phase 0B three-run medians are pilot observations, not a sufficient sample for strong generalization. Determine confirmation repetitions by pilot variance and minimum detectable effect. Record exact PostgreSQL/extension commits, compiler options, OS/kernel/filesystem, drive firmware and capacity/occupancy, device conditioning, checkpoint and vacuum settings, transaction schedules and instrumentation overhead. Record actual host block counters without double-counting WAL. Use consistent foreground and drain boundaries and report residual dead tuples, dirty buffers and other debt. Run production-like autovacuum tests in addition to diagnostic disabled-autovacuum tests.
+Randomize treatment order within hardware/session blocks, retain all raw runs, report variance and intervals across independent runs, and separate tuning from held-out confirmation. The Phase 0B and Phase 3 three-run medians are exploratory observations, not a sufficient sample for strong generalization. Determine confirmation repetitions by pilot variance and minimum detectable effect. Record exact PostgreSQL/extension commits, compiler options, OS/kernel/filesystem, drive firmware and capacity/occupancy, device conditioning, checkpoint and vacuum settings, transaction schedules and instrumentation overhead. Record actual host block counters without double-counting WAL. Use consistent foreground and drain boundaries and report residual dead tuples, dirty buffers and other debt. Run production-like autovacuum tests in addition to diagnostic disabled-autovacuum tests.
 
 Measure classifier precision/recall at decision points; placement matches, mismatches and unknowns; byte- and tuple-weighted purity; migration opportunities and subsequent same-page updates; distinct dirty working sets, WAL/FPI bytes, flushes, extension, latency, throughput and space. Observe each causal link separately. Correctness qualification includes differential logical tests, fault injection, physical and logical replication, PITR, conversion, structural verification, concurrency and metadata exhaustion. The provisional research targets are at most 5\% throughput regression for uniform/insert/read workloads, at most 10\% p99 regression, at most 10\% excess space over calibrated packing, and bounded moving-hotspot growth. All correctness failures block release.
 
 \section{Current stage and next steps}
-Phase 0B is reported complete as a harness milestone, not as completion of the full normative workload matrix; only seven workloads and three treatments have been reported. Phase 0A counter hardening is documented in 1.4; full independent release qualification requires confirming the exact artifact. Phase 1 will first evaluate the oracle with minimal class-aware allocation. A core-patched research instrument may establish the optimization's value; extension-local feasibility is an independent gate, requiring source provenance, private dependency inventory and ongoing maintenance cost. Only after positive evidence will the project qualify the persistent two-bit format (Phase 2), compare classifier policies (Phase 3), implement bounded coordination and placement (Phase 4), discover reusable ranges (Phase 5), and qualify the full mechanism (Phase 6). Maintenance implementation and FDP/device experiments are independent Phase 7 research; ZNS remains a separate architecture. No Phase 1 oracle result is yet supplied.
+Phase 0B produced the benchmark harness and maintenance measurements. Phase 1 produced a source-dependency inventory and a small in-tree allocator patch. Phase 2 produced the two-bit research implementation and preliminary correctness tests; Phase 3 produced replicated stationary-skew, uniform, and moving-skew experiments. Phase 4A introduces the shared coordination registry, and Phase 4B adds class-aware bulk packing and per-request extension limits. Phase 5 introduces reuse of released same-class candidate spans and inactive-range coalescing. Internal reports mark Phases 2, 3, 4A, 4B and 5 passed within their test scopes. The FDP inventory, file-traffic pilot and software hint prototype are complete; the FDP device capability gate is not met. We distinguish those engineering milestones from full academic validation. Extension-local deployment is still unresolved, and the estimated 2.5k-line source fork remains a maintenance risk. The next research priorities are:
+\begin{enumerate}
+\item Archive exact patches, driver, raw per-run counters, operation counts and build metadata. Repeat the positive hotspot result with matched-space heap, a one-class allocator, a common-initial-layout reference, and drain/debt accounting. Report uncertainty and per-treatment throughput and latency.
+\item Test multi-transaction recurrence and decay using varying revisit intervals, burst density, moving and revisited hotspots, long transactions, and unrelated XID allocations. Separate prediction quality at steering opportunities from physical co-location and actual flush behavior.
+\item Validate Phase 4A under abnormal exit, restart, contention and metadata reuse; account for uncharged fallback slack and quantify coordination overhead. Validate the implemented Phase 4B bulk conformance with broader workload and lifecycle tests; develop relation-scoped policy and SQL observability, and compare FF65 and FF50 with the wider sweep rather than treating the experimental default as a production recommendation. Qualify the Phase 5 candidate directory under sustained churn, coalescing, high relation cardinality, reactivation and metadata loss; quantify space and host-write benefits and compare general bounded FSM-based discovery if needed.
+\item Complete Phase 6 logical differential, structural, concurrent, format/upgrade and fault-injection qualification and larger storage-pressure experiments. Evaluate whether a maintainable extension-local implementation is justified; preserve the F0 baseline.
+\item Preserve FDP-0/1/2 artifacts and expand the characterization to device-attributed traffic and invalidation times. Acquire an FDP-capable test device, qualify the buffered/direct-I/O propagation chain, complete file-policy lifecycle testing and execute FDP-3 with controlled policies and device telemetry. Integrate the generation-aware range lookup and flush path using the Phase 5 directory where coverage permits, after per-I/O capability is verified; measure the combined treatments.
+\item Pursue maintenance scheduling and expiration locality as independent research lines. ZNS and raw NVMe storage management remain separate architectures. Measure physical NAND traffic before making endurance claims.
+\end{enumerate}
 
 \section{Threats to validity and reproducibility}
-Internal validity is threatened by background I/O, deferred maintenance, checkpoint timing, changing physical layout, workload retries, unequal operation counts, and instrumentation overhead. External validity is limited by preliminary small fixtures, single-device measurements and diagnostic settings. Construct validity is threatened by conflating recurrence, version lifetime, page invalidation and physical media activity; the four accounting ratios and separate oracle definitions address this distinction. A further threat is that a reference core patch may not be maintainable as an extension. The current paper has only internal summary reports rather than raw trials, so no confidence intervals or independently verified performance claims are made. We propose publishing exact code revisions, workload generators, per-run results, analysis scripts, device metadata and negative results in an archival artifact, with no destructive benchmarks against non-scratch databases. The supplied source reports are internal references and should be replaced by publicly accessible versioned artifacts when available.
+Internal validity is threatened by background I/O, deferred maintenance, checkpoint timing, changing physical layout, workload retries, unequal operation counts, and instrumentation overhead. External validity is limited by small fixtures, diagnostic settings with autovacuum off, and the absence of multi-device confirmation. The reference's initial-placement advantage and approximate key-set labels, randomized row-budget rather than request-budget matching, inert XID clock and missing one-class control threaten causal interpretation. The current results do not independently identify class grouping, reserve sizing, extension batching, WAL generation and filesystem traffic. A high HOT ratio or stamp purity is not sufficient evidence of lower lifecycle or NAND writes. Phase 2 reports only a subset of the full physical-format audit; the regression differences and tail-truncation defect require further qualification. The research build allows threshold one despite the normative range of two to three. Phase 4A tests are limited to reported scenarios: the effects of uncharged fallback allocations, abnormal exit, identity reuse, and lock contention remain unquantified. These issues constrain the claims that can be drawn from the stationary-hotspot observations. For FDP, device-specific garbage collection, occupancy, firmware, counter scope, filesystem allocation and delayed writeback create additional threats. The published external FDP results cannot be transferred numerically to PostgreSQL. The FDP-1 single-run database-category shares are not device attribution, and only inode acceptance is established in FDP-2. The two reported devices expose no streams; no device WAF, actual placement identifier or regular-file-to-NVMe propagation result is available. Phase 4B packing checks do not prove globally bounded discretionary space or full-mode correctness. Phase 5 demonstrates targeted candidate reuse, not arbitrary free-space discovery, comprehensive historical class coverage, asymptotic scalability, or crash safety. Coalesced-span work bounds, reactivation accounting, and candidate-pinned entries require quantitative stress tests; reload convergence and persistent inode hints are open lifecycle issues.
+
+The manuscript uses internal summary reports rather than raw trials or the research patches. The reported repetitions and variability screens cannot be independently reproduced from those summaries alone. No confidence intervals, significance claims, or independently verified production performance claims are made. The archival artifact should contain exact source hashes, reproduction instructions, workload generators, per-run foreground and drain counters, residual debt, device metadata and analysis scripts. Negative results and unsuccessful parameter settings should be retained. Publicly accessible, versioned research artifacts should replace the internal references before publication.
 
 \section{Conclusion}
-The central research challenge is to reduce total storage work while preserving PostgreSQL's established correctness architecture. Preliminary evidence indicates that rearranging writes alone has not reduced host traffic on the tested ordinary NVMe device, that tuned heap is a strong comparator, and that maintenance can generate substantial additional WAL even for newly appended data. These observations justify, but do not prove, lifetime-aware placement and maintenance locality. An oracle-first programme allows a negative result to prevent unnecessary complexity, while a positive result establishes a disciplined basis for qualifying a lightweight classifier and device-aware integration. We treat the separation of database and NAND amplification as a prerequisite for credible claims about endurance.
+HeapND explores whether a mature MVCC heap can reduce storage work without replacing its established correctness architecture. Earlier placement-only observations show little host-traffic advantage, while maintenance generates additional WAL even for freshly appended data. The current in-tree two-bit prototype and three-repetition stationary-hotspot comparison provide preliminary evidence that selective fillfactor and recurring-update classification can jointly improve HOT behavior and steady-window write volume. At learned FF50, reported WAL and host bytes per operation are 28.1\% and 46.3\% below heap FF90, close to the implemented reference policy. The uniform and moving controls, randomized allocation effects, and inactive decay clock define important limitations. The shared-memory reservation prototype adds preliminary concurrency evidence, but tracked reservation bounds must not be confused with a bound on total discretionary allocation. We do not claim general workload superiority, lifecycle or NAND savings, or production readiness. A reference-first methodology, separate attribution of storage layers, and incremental correctness qualification offer a disciplined basis for continued research. Phase 4B reports class-aware COPY packing and bounded extension requests. Phase 5 reports successful same-class reuse and inactive-span coalescing in six targeted tests, extending the advisory allocator without changing page authority. Long-duration space and recovery qualification and flush-time classification coverage remain open. The parallel FDP study has begun: file-traffic characterization motivates WAL separation, and an advisory file-hint prototype passes targeted software checks. The hardware gate remains blocked, so no physical placement or WAF benefit is established. The proposed fine-grained integration resolves physical page identity at flush submission and requires verified filesystem-to-device stream propagation. The host and device factors are multiplicative in the accounting model but their empirical interaction is unknown. The strongest next contributions will establish the workloads in which benefits persist, identify the causal mechanisms, and quantify the costs of integration and maintenance.
 
-\bibliographystyle{plain}
+\begingroup
+\footnotesize
+\let\originalbibliography\thebibliography
+\renewcommand{\thebibliography}[1]{\originalbibliography{#1}\setlength{\itemsep}{2pt}\setlength{\parsep}{0pt}}
+\bibliographystyle{plainurl}
 \bibliography{references}
+\endgroup
 \end{document}

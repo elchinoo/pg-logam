@@ -1,0 +1,13 @@
+# 0B staged runner: workloads=[wl-upd-uni] treatments=[heap:100] reps=3
+# rows=200000 steady_ops=20000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.cFHJ6I
+# stamp: mode=full stamp_hot=2 decay=xid/100000 hot_ff=75 cold_ff=100 batch=32
+# stamp-purity wl-upd-uni heap:100 rep1
+#   6690|118|6636|1404|200000
+# stamp-purity wl-upd-uni heap:100 rep2
+#   6689|116|6639|1316|200000
+# stamp-purity wl-upd-uni heap:100 rep3
+#   6690|105|6639|1325|200000
+# summary (median of 3 reps; per-op values = totals / ops)
+workload           treatment  logical_KB     WAL_B/op    writes/op    sect_B/op   WALdrain_B  sectdrain_B   avgrow_B hot_ratio newpage/op
+wl-upd-uni         heap:100         3906         3069            0         3070        10776     58796714        275     0.18       0.82
+# done

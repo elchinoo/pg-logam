@@ -1,0 +1,27 @@
+NOTICE:  table "wt" does not exist, skipping
+# stock wl-insert fp=2996cfd8124a5acd9114589cf9b0b92b|10000 vh=skip
+# stock wl-upd-uni fp=f950e8af5fd1ce8adc4a331b2adcf2bb|50000 vh=skip
+# stock wl-upd-idx fp=81918cc65aefd1a3639427d1057de7fe|50000 vh=skip
+# stock wl-hotspot-1 fp=89823ae0bd5979449f9932020a797841|50000 vh=skip
+# stock wl-hotspot-moving fp=3eb623037c2425b4d8a1a00aba3aa0bf|50000 vh=skip
+# stock wl-bulk fp=ece108ebdc2f0eab5529aa05f3a4b6e5|50000 vh=skip
+# stock wl-queue fp=06b201b6bf4685df64a8fb1d8fb3420e|10000 vh=skip
+NOTICE:  table "wt" does not exist, skipping
+# heapnd wl-insert fp=2996cfd8124a5acd9114589cf9b0b92b|10000 vh=t
+# heapnd wl-upd-uni fp=f950e8af5fd1ce8adc4a331b2adcf2bb|50000 vh=t
+# heapnd wl-upd-idx fp=81918cc65aefd1a3639427d1057de7fe|50000 vh=t
+# heapnd wl-hotspot-1 fp=89823ae0bd5979449f9932020a797841|50000 vh=t
+# heapnd wl-hotspot-moving fp=3eb623037c2425b4d8a1a00aba3aa0bf|50000 vh=t
+# heapnd wl-bulk fp=ece108ebdc2f0eab5529aa05f3a4b6e5|50000 vh=t
+# heapnd wl-queue fp=06b201b6bf4685df64a8fb1d8fb3420e|10000 vh=t
+# == differential comparison ==
+workload           fp-equal count-eq verify_heap
+wl-insert              PASS     PASS        PASS
+wl-upd-uni             PASS     PASS        PASS
+wl-upd-idx             PASS     PASS        PASS
+wl-hotspot-1           PASS     PASS        PASS
+wl-hotspot-moving      PASS     PASS        PASS
+wl-bulk                PASS     PASS        PASS
+wl-queue               PASS     PASS        PASS
+PASS differential: fingerprints identical, verify_heap clean
+# raw: /proj/pgsql/pg-logam/build/validation/differential-final/raw.csv

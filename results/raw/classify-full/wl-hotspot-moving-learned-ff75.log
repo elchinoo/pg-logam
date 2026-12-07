@@ -1,0 +1,13 @@
+# 0B staged runner: workloads=[wl-hotspot-moving] treatments=[heap:100] reps=3
+# rows=200000 steady_ops=20000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.gBmacU
+# stamp: mode=full stamp_hot=2 decay=xid/100000 hot_ff=75 cold_ff=100 batch=32
+# stamp-purity wl-hotspot-moving heap:100 rep1
+#   6694|118|6642|1339|200000
+# stamp-purity wl-hotspot-moving heap:100 rep2
+#   6699|126|6646|1380|200000
+# stamp-purity wl-hotspot-moving heap:100 rep3
+#   6695|122|6642|1349|200000
+# summary (median of 3 reps; per-op values = totals / ops)
+workload           treatment  logical_KB     WAL_B/op    writes/op    sect_B/op   WALdrain_B  sectdrain_B   avgrow_B hot_ratio newpage/op
+wl-hotspot-moving  heap:100         3906         3079            0         3146          690     58952362        277     0.19       0.82
+# done

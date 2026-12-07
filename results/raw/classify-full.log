@@ -1,0 +1,24 @@
+# Phase 3 classifier comparison: rows=200000 ops=20000 reps=3 hot=2000 seg=25000 out=/tmp/classify-full
+# workloads: wl-hotspot-1 wl-upd-uni wl-hotspot-moving ; sweep: 95 85 75 65 50
+# done wl-hotspot-1 skip (13:31:07)
+# done wl-hotspot-1 refB-ff95 (13:46:10)
+# done wl-hotspot-1 refB-ff85 (14:00:57)
+# done wl-hotspot-1 refB-ff75 (14:15:21)
+# done wl-hotspot-1 refB-ff65 (14:29:49)
+# done wl-hotspot-1 refB-ff50 (14:44:19)
+# done wl-hotspot-1 refC-ff75 (14:58:50)
+# done wl-hotspot-1 learned-ff95 (15:13:43)
+# done wl-hotspot-1 learned-ff85 (15:28:33)
+# done wl-hotspot-1 learned-ff75 (15:43:28)
+# done wl-hotspot-1 learned-ff65 (15:58:15)
+# done wl-hotspot-1 learned-ff50 (16:13:58)
+# done wl-upd-uni skip (16:49:42)
+# done wl-upd-uni refB-ff75 (17:06:52)
+# done wl-upd-uni refC-ff75 (17:23:55)
+# done wl-upd-uni learned-ff75 (17:40:50)
+# done wl-hotspot-moving skip (18:14:10)
+# done wl-hotspot-moving refB-ff75 (18:31:00)
+# done wl-hotspot-moving refC-ff75 (18:48:14)
+# done wl-hotspot-moving learned-ff75 (19:05:10)
+# all raw rows: /tmp/classify-full/all.csv ; per-run logs: /tmp/classify-full/*.log
+# classify driver done

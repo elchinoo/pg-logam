@@ -1,0 +1,19 @@
+workload             WAL_MB temp_MB  rel_MB  chkpt%   bgw% client% iowkr% sectors_MB  wal% temp%  rel%
+wl-insert               5.2     0.0     4.8     0.0    0.0   100.0    0.0       21.4  52.3   0.0  47.7
+wl-upd-uni             58.4     0.0     3.9     0.0    0.0   100.0    0.0      117.2  93.7   0.0   6.3
+wl-upd-idx             60.0     0.0     4.6     0.0    0.0   100.0    0.0       65.4  92.9   0.0   7.1
+wl-hotspot-1            8.3     0.0     4.0     0.0    0.0   100.0    0.0       13.1  67.8   0.0  32.2
+wl-hotspot-moving      58.7     0.0     4.0     0.0    0.0   100.0    0.0       63.7  93.6   0.0   6.4
+wl-bulk               132.0     0.0    51.7     0.0    0.0   100.0    0.0      180.3  71.9   0.0  28.1
+wl-queue               10.5     0.0     9.5     0.0    0.0   100.0    0.0       10.6  52.5   0.0  47.5
+wl-sort                 0.0   821.7     0.0     0.0    0.0   100.0    0.0        0.1   0.0 100.0   0.0
+
+policy candidates (measured shares >= 10% marked *):
+  wl-insert: P2 WAL, P4 relation*
+  wl-upd-uni: P2 WAL
+  wl-upd-idx: P2 WAL
+  wl-hotspot-1: P2 WAL, P4 relation*
+  wl-hotspot-moving: P2 WAL
+  wl-bulk: P2 WAL, P4 relation*
+  wl-queue: P2 WAL, P4 relation*
+  wl-sort: P2 WAL, P3 temp*

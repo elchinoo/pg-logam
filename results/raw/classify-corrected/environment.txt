@@ -1,0 +1,14 @@
+2026-12-02T18:19:01+08:00
+Linux 7.0.0-44-generic
+/dev/mapper/vg--vlb-lv--tmp ext4
+ '--prefix=/proj/pgsql/pg-logam/build/install/stock' '--enable-cassert' '--enable-debug' '--without-icu'
+c2a3c19163206a4dc90dd42e794ef860087cd56b330ff61ef82db66f07f30420  build/install/stock/bin/postgres
+ '--prefix=/proj/pgsql/pg-logam/build/install/heapnd' '--enable-cassert' '--enable-debug' '--without-icu'
+0405ca7079f84d1f8096dabd7a160bedd734e3b2afbb272c515b04e774b883f0  build/install/heapnd/bin/postgres
+3eb84174b62a58bf9eef9108e4ce425405c06f501ec3d6ca8ed4bb3831295ed5  bench/workloads/wl-hotspot-1.sql
+7696c5c91c12a3099d70f3d4ca51be49c347d5850bf6aea8c9fee21c0ec12c18  bench/workloads/wl-hotspot-moving.sql
+9505583b8eff210d531780c8ca7fe432c32ce43d44ff291a7a462088cebfd08d  bench/workloads/wl-upd-uni.sql
+558d52a9c2ea998f029b9ddb888c0797f75167397babcf0d4b9eceebe11a50b0  bench/core/classify.sh
+d8148aa74341224f3098c6130d86c027b8f2000c919513747548bff061677e23  bench/core/workload.sh
+/sys/block/nvme0n1/queue/max_write_streams 0
+/sys/block/nvme1n1/queue/max_write_streams 0

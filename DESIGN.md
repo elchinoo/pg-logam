@@ -1,5 +1,10 @@
 # HeapND: evolving PostgreSQL heap storage for NAND/NVMe drives
 
+See the [repository map](README.md) for the current build and test layout.
+This document records the extension's design and experiments. The [research
+contract](plan/plan-04.md) describes the additional PostgreSQL 19 core work,
+including the lifetime classifier and class-aware allocator.
+
 Status: placement AM (Phase 1), page-range recycling, and delta counters (Phase 2) are implemented
 and tested on PostgreSQL **17.5 and 19.0** (19.0 built with `--enable-cassert`) from one source file.
 Phase 3 is design only. PG 18: the suites pass on 18.7 (Linux x86-64, assert build), and the build still
@@ -95,7 +100,7 @@ re-reads the page's real free space and **admits it only if it still meets the p
 (90% free for a run, `reuse_min_free_pct` for sparse); otherwise the FSM entry is corrected and the page
 skipped. Once admitted a page is filled normally; the threshold is about admission, not every tuple.
 Reproduced before the fix: a second backend put rows on a page the first had filled to ~200 rows, so a
-"recycling" table behaved like a scattered-hole filler. (`sql/heapnd.sql`, and `stale_fsm_entries`.)
+"recycling" table behaved like a scattered-hole filler. (`test/regression/sql/heapnd.sql`, and `stale_fsm_entries`.)
 
 **Policy changes.** Every placement GUC change, including the revert of a `SET LOCAL` after a savepoint
 rollback, bumps a policy generation; a cursor that notices drops its recycled/sparse range and sweep state
@@ -229,7 +234,7 @@ realistic 512 MB cache heapnd's lead at 64 clients is 9% (heap does better with 
 statement are equal for both AMs (no fragmentation). Re-run after the layout/alignment work:
 18.6k vs 14.2k (8 clients), 12.8k vs 11.7k (64), unchanged within noise. PG 17.5 (older ranges): 24.2k vs 17.0k, 13.7k vs 11.9k.
 
-## 6a. What each part contributes (`bench/baseline.sh`, `bench/bulk.sh`)
+## 6a. What each part contributes (`bench/legacy/baseline.sh`, `bench/legacy/bulk.sh`)
 
 **Controlled baseline.** Insert-only, 200-row statements, fresh connections and tables, 3 repetitions in
 rotating order, median tps, `shared_buffers=512MB`, `fsync=off`, autovacuum off. Variants isolate one change each:
@@ -269,12 +274,12 @@ policy was 602 ms in the recycle case**: a partial FSM sweep was treated as "not
 and every probe past the end of the FSM re-opened the file (found by sampling the backend, where `open()` was the
 top function at 34-60% of samples). Both are in section 4.
 
-## 7. Bloat versus SSD writes (`bench/ttl.sh`)
+## 7. Bloat versus SSD writes (`bench/legacy/ttl.sh`)
 
 Each cycle inserts 100k rows and expires old ones; ~300k rows stay live (~40 MB); 12 cycles, PG 19.0,
 `shared_buffers=16MB`, autovacuum off, one run per cell. Writes = relation writes from `pg_stat_io`.
 
-**Recycling-parameter grid** (`GRID=1 bench/ttl.sh`; 12 cycles; one run per cell; "total" = written + extended, per
+**Recycling-parameter grid** (`GRID=1 bench/legacy/ttl.sh`; 12 cycles; one run per cell; "total" = written + extended, per
 cycle in parentheses). `pg_stat_io` counts file extension separately from writes; both are shown, and "total"
 is what to compare where extension zero-fills (macOS here).
 
@@ -322,7 +327,7 @@ that is delete+insert, which fails unique constraints inside one statement, fire
 logical decoding; an `UPDATE` would put the new version back on the same sparse page. A correct
 relocator needs a heap-level primitive that does not exist in 17.5 or 19.0.
 
-## 7a. Data-page writes: churn and counters (`bench/io.sh`, PG 19.0)
+## 7a. Data-page writes: churn and counters (`bench/legacy/io.sh`, PG 19.0)
 
 `shared_buffers=16MB`, tables ~10x larger, `pg_stat_io`, autovacuum off. **Writes and extensions are shown
 separately**: my earlier tables summed writes only, and a third review pointed out that extension is counted
@@ -390,7 +395,7 @@ read a state row per insert, a hot spot.)
    snapshot still sees both the old base row and the not-yet-deleted deltas and reads 150 (`test/stress.sh`,
    check 5). A later version kept `TRUNCATE` as an opt-in `reclaim => 'truncate'`; the fourth review pointed out
    that an application cannot know no older snapshot exists anywhere in the database, so **that mode is removed
-   from the API.** `bench/unsafe_fold.sql` has a benchmark-only copy, used to price the safe default. Cost of
+   from the API.** `bench/legacy/unsafe_fold.sql` has a benchmark-only copy, used to price the safe default. Cost of
    the default, measured with autovacuum on (8 clients, 500k keys): throughput unchanged (40.6k / 39.6k tps vs
    40.3k / 40.7k for `TRUNCATE`), **WAL per increment +14%** (291-293 B vs 251-260 B), data-page writes ~+10%.
    Fold under a reader that holds the view for 6 s finishes in under 100 ms and readers never stall (no strong
@@ -623,7 +628,7 @@ updates: identical; `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` under l
    `COPY ... (FREEZE)`, `CREATE TABLE AS` and materialized views: COPY FREEZE is verified (the frozen load in
    section 12 ran on heapnd with no later rewrites); CTAS and matview refresh insert row by row through
    `tuple_insert` with a BulkInsertState, which heapnd deliberately leaves to heap (no range placement;
-   pinned by a regression test, `sql/heapnd.sql`).
+   pinned by a regression test, `test/regression/sql/heapnd.sql`).
 7. Version dependence: the `rd_tableam` swap and the `heap_getnext` guard are not a public contract.
    Re-run `make installcheck` on each major version. The build now refuses PostgreSQL older than 17 and
    warns on 18 (the suites pass on 18.7 here and on the reviewer's 18.4, section 14f; the warning stays as
@@ -689,9 +694,9 @@ test/qualify.sh     # throwaway clusters, no running server needed: streaming re
                     # PG_CONFIGS="...17... ...18... ...19..." test/qualify.sh [area]...
 ```
 
-`heapnd--1.1.sql`, `heapnd--1.2.sql` and `heapnd--1.3.sql` are **generated** by `make` (PGXS `DATA_built`) from the
-numbered scripts (`heapnd--1.0.sql`, `heapnd--1.0--1.1.sql`, `heapnd--1.1--1.2.sql`, `heapnd--1.2--1.3.sql`): edit those, never the generated files, and
-never change a script of a version that has been published (add a new version instead). A server-version
+The complete install scripts after 1.0 are generated in [extension/](extension/)
+by PGXS from the numbered upgrade scripts. Edit the inputs and add another
+version for published changes. A server-version
 change needs `make clean` first: a library built for one major version loads into another only to fail at
 `dlopen` (it happened here).
 
@@ -712,16 +717,16 @@ SET heapnd.warmup_kb = 64;                            -- default; tuples a backe
 On macOS, if the SDK path recorded in `pg_config` no longer exists, add `PG_SYSROOT=$(xcrun --show-sdk-path)`.
 
 Benchmarks (all need a running server; I/O ones need `autovacuum=off` and a small `shared_buffers`):
-`bench/baseline.sh` (what each part of heapnd contributes to insert throughput), `bench/bulk.sh` (COPY policies),
-`bench/ttl.sh` (bloat vs I/O; `GRID=1` sweeps the recycling parameters), `bench/insert_scale.sh` (contention and
-wait events), `bench/io.sh` (data-page writes), `bench/hintbits.sh` (post-load rewrites), `bench/counter.sh`,
-`bench/hotrow.sh`, `bench/churn_diag.sh` (variance diagnostics), `bench/churn.sh` (WAL),
-`bench/device.sh` (host device writes on a target partition vs WAL/pg_stat_io; section 16a),
-`bench/unsafe_fold.sql` (benchmark-only TRUNCATE fold; not part of the extension).
+`bench/legacy/baseline.sh` (what each part of heapnd contributes to insert throughput), `bench/legacy/bulk.sh` (COPY policies),
+`bench/legacy/ttl.sh` (bloat vs I/O; `GRID=1` sweeps the recycling parameters), `bench/legacy/insert_scale.sh` (contention and
+wait events), `bench/legacy/io.sh` (data-page writes), `bench/legacy/hintbits.sh` (post-load rewrites), `bench/legacy/counter.sh`,
+`bench/legacy/hotrow.sh`, `bench/legacy/churn_diag.sh` (variance diagnostics), `bench/legacy/churn.sh` (WAL),
+`bench/device/device.sh` (host device writes on a target partition vs WAL/pg_stat_io; section 16a),
+`bench/legacy/unsafe_fold.sql` (benchmark-only TRUNCATE fold; not part of the extension).
 The benchmarks drop fixed-name tables and the I/O ones reset GLOBAL statistics (`pg_stat_reset_shared`),
-so they refuse to run unless you confirm the target is disposable: `HEAPND_BENCH_UNSAFE=1 bench/ttl.sh`.
+so they refuse to run unless you confirm the target is disposable: `HEAPND_BENCH_UNSAFE=1 bench/legacy/ttl.sh`.
 
-## 12. Hint bits and freezing: where the other writes come from (`bench/hintbits.sh`)
+## 12. Hint bits and freezing: where the other writes come from (`bench/legacy/hintbits.sh`)
 
 The question that decides whether Phase 3 is worth building: for an insert-only table, how much write
 volume comes from placement, and how much from what happens *after* the load? PG 19.0, data checksums on
@@ -877,7 +882,7 @@ before, each concrete claim was run before being fixed.
 | 14 keep the `rd_tableam` swap, test it | agreed; tests added for expression/partial indexes, an error in an index expression, cancellation |
 | 14.1 diagnostic extensions | tested on 19.0: amcheck B-tree, pageinspect, pg_visibility work; `verify_heapam` and `pgstattuple` do not (section 10) |
 | 15 do not expand the counters | agreed |
-| **16 remove the TRUNCATE mode from the API** | agreed and done; benchmark-only copy in `bench/unsafe_fold.sql` |
+| **16 remove the TRUNCATE mode from the API** | agreed and done; benchmark-only copy in `bench/legacy/unsafe_fold.sql` |
 | **17 upgrade compatibility broken** | **True, and 1.1 had been published twice with different contents**; version 1.2 upgrades both (tested), plus `heapnd_counter_migrate()` |
 | 18 counter arithmetic only partly corrected | accepted as documented: the view and `get` add exactly; the fold's per-key generation sum must fit bigint. `sum(d::numeric)` would change nothing in behaviour (sum of bigint is already numeric) |
 | 19 NULL handling incomplete; `lock_wait = 0` disables the timeout | true: all listed inputs validated; non-positive `lock_wait` rejected |
@@ -910,7 +915,7 @@ before I started; I verified each against the current tree.
 | **C3 `admitted_blk` is zero after `memset`, so block 0 can skip the admission check** | **True** (source), fixed in de77e9a (cursor creation, relation reset, policy reset, shrink and every new range set it to `InvalidBlockNumber`); the regression test, "stale FSM entry for block zero", passes here on 17.5 and 19.0 |
 | **C4 the retry guard never tries its last acquired range** | **True**, fixed in de77e9a (an existing range plus up to four acquired ranges are all tried). Separate counters for acquisition/admission/attempt/consumption: not built |
 | C5 the extension lock is held across several allocations; test ENOSPC, segments, low buffers, cancellation | accepted as unqualified, unchanged. Not run: ENOSPC part-way through a range, segment crossing, cancellation during extension. Temp relations and the normal path are tested |
-| C6 cursor lifecycle needs adversarial coverage | partly added: temporary relations, `VACUUM FULL`, `CLUSTER`, `SET ACCESS METHOD` heap <-> heapnd with TOAST, partition attach/detach, parallel/TID-range/bitmap/sample scans (`sql/heapnd.sql`, all correct). **Not tested:** prepared transactions, OID reuse, tablespace moves, many-backend eviction |
+| C6 cursor lifecycle needs adversarial coverage | partly added: temporary relations, `VACUUM FULL`, `CLUSTER`, `SET ACCESS METHOD` heap <-> heapnd with TOAST, partition attach/detach, parallel/TID-range/bitmap/sample scans (`test/regression/sql/heapnd.sql`, all correct). **Not tested:** prepared transactions, OID reuse, tablespace moves, many-backend eviction |
 | C7 range COPY may duplicate tuple sizing and add overhead | not benchmarked further; `bulk_policy = native` exists and equals `range` on fresh loads (section 6a) |
 | **C8 fallback clears a caller's `TABLE_INSERT_SKIP_FSM`** | **True**, fixed in de77e9a (the caller's `options` pass through). `reuse_free_space = on` leaves the cloned AM, TOAST choice and index wrappers in place, as stated |
 | C9 the `rd_tableam` swap and layout assertions | agreed (section 10, item 7). Both majors compile clean with `-Wall -Wextra -Werror` here; PG 18: suites pass on 18.7 here and on the reviewer's 18.4 (section 14f) |
@@ -948,7 +953,7 @@ than reworded: CTAS and matview refresh really do bypass placement (row-by-row `
 BulkInsertState), so the original text stands, now pinned by a test; the stress check whose title still said
 "truncate fallback"; section numbering (11 now exists, and the old 16/17 swap is resolved); the benchmark
 scripts now refuse to run unless `HEAPND_BENCH_UNSAFE=1` (they reset global I/O statistics and drop fixed-name
-tables, section 11); `bench/counter.sh` no longer divides by zero when pgbench fails; the 1.3 fold lost a
+tables, section 11); `bench/legacy/counter.sh` no longer divides by zero when pgbench fails; the 1.3 fold lost a
 redundant inner exception block (the outer handler already names the key and rolls everything back); and
 `test/upgrade.sh`'s fixture substitution is documented in 14e.
 
@@ -1010,7 +1015,7 @@ What this does and does not show:
   local 18.7 run of these suites (section 14f).
 
 
-## 16a. Device-level writes on a client NVMe (`bench/device.sh`, PG 19.0, Linux)
+## 16a. Device-level writes on a client NVMe (`bench/device/device.sh`, PG 19.0, Linux)
 
 First host-byte measurement off the macOS laptop: a throwaway cluster on an otherwise idle ext4
 partition of an ADATA SM2P41D8Q-512GC1 (PCIe 4.0, 3D TLC, DRAM-less, no PLP; firmware X1106A00),
@@ -1048,7 +1053,7 @@ Medians of 3 alternated reps, PG 19.0:
   `background worker`/`bulkread` and by-type deltas can undercount in-flight worker completions;
   the sysfs counter is the comparison basis. The TTL fixture vacuums every cycle (operator-paced
   reclaim); the footprint divergence of section 7 appears under autovacuum pacing, a regime not
-  re-run here. Method and raw fields: `bench/device.sh` header and fixtures (`bench/device-*.sql`).
+  re-run here. Method and raw fields: `bench/device/device.sh` header and fixtures (`bench/device-*.sql`).
 
 ## 16b. Benchmark foundation: staged protocol, WA capture, maintenance timeline (0B)
 
@@ -1056,12 +1061,12 @@ New harness (bench/harness.sh, wa.sql, workload.sh, wl-*.sql, maint.sh, mt.sql) 
 hot/cold evaluation program: every fixture runs precondition -> ramp -> checkpoint ->
 steady-state -> defined drain checkpoint -> debt measurement, so deferred work (dirty buffers,
 writeback, vacuum debt) is measured at the boundaries instead of masquerading as a write
-reduction. bench/wa.sql snapshots WAL LSN, pg_stat_io, pg_stat_checkpointer and per-table
+reduction. bench/core/wa.sql snapshots WAL LSN, pg_stat_io, pg_stat_checkpointer and per-table
 tuple counters per phase and diffs them; workloads (insert, upd-uni, upd-idx, hotspot-1,
 hotspot-moving, bulk, queue) carry explicit logical-operation accounting so results normalize
 per committed operation. Detailed results: tmp/bench-02.md (not committed).
 
-The maintenance timeline (bench/maint.sh, PG 19.0, 100k rows ~25MB) reproduces section 12's
+The maintenance timeline (bench/core/maint.sh, PG 19.0, 100k rows ~25MB) reproduces section 12's
 three-write story in a controlled way and adds a PG 19 nuance: a sequential scan calls
 heap_page_prune_opt on every page (heapam.c:639), so the first read after an append WAL-logs
 an XLOG_HEAP2_PRUNE record per page (~21-25MB WAL for 3031 pages) that sets both

@@ -1,0 +1,6 @@
+== mode=random, 6 cycles, shared_buffers=16MB ==
+heap                               table=  54 MB  live= 300178 rows  written= 872 MB + extended=  54 MB =  926 MB  (154 MB/cycle)
+logam append-only (recycle off)    table= 122 MB  live= 299490 rows  written=1068 MB + extended= 122 MB = 1190 MB  (198 MB/cycle)
+logam recycling (default)          table= 122 MB  live= 300208 rows  written=1068 MB + extended= 122 MB = 1190 MB  (198 MB/cycle)
+logam + sparse reuse >= 50% empty  table=  77 MB  live= 300340 rows  written= 892 MB + extended=  77 MB =  969 MB  (161 MB/cycle)
+logam + sparse reuse >= 70% empty  table= 100 MB  live= 299976 rows  written=1015 MB + extended= 100 MB = 1115 MB  (185 MB/cycle)

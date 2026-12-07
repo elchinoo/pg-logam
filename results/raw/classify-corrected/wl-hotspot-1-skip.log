@@ -1,0 +1,12 @@
+# 0B staged runner: workloads=[wl-hotspot-1] treatments=[heap:100 heap:95 heap:90 heap:85 heap:75 heap:65 heap:50] reps=3
+# rows=200000 steady_ops=20000 payload=200 sb=128MB autovacuum=off dir=/tmp/heapnd-0b.7UDCxp
+# summary (median of 3 reps; per-op values = totals / ops)
+workload           treatment  logical_KB     WAL_B/op    writes/op    sect_B/op   WALdrain_B  sectdrain_B   avgrow_B hot_ratio newpage/op
+wl-hotspot-1       heap:100         3906          433            0          435        10776      6142634        273     0.20       0.80
+wl-hotspot-1       heap:95          3906          416            0          417        10768      6149461        289     0.25       0.75
+wl-hotspot-1       heap:90          3906          407            0          409        10768      6135808        297     0.27       0.73
+wl-hotspot-1       heap:85          3906          391            0          393        10768      6135808        317     0.32       0.68
+wl-hotspot-1       heap:75          3906          366            0          368        10768      6156288        352     0.39       0.61
+wl-hotspot-1       heap:65          3906          333            0          335        10776      6195882        413     0.49       0.51
+wl-hotspot-1       heap:50          3906          290            0          291        10776      6247765        535     0.61       0.39
+# done

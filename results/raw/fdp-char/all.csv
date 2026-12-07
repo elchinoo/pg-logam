@@ -1,0 +1,16 @@
+wl-insert|steady|5502136|0||||||43736
+wl-insert|drain|10784||||||||10560
+wl-upd-uni|steady|61238648|0||||||240104
+wl-upd-uni|drain|10768||||||||114408
+wl-upd-idx|steady|62864096|0||||||133896
+wl-upd-idx|drain|10768||||||||116552
+wl-hotspot-1|steady|8730072|0||||||26800
+wl-hotspot-1|drain|10768||||||||11992
+wl-hotspot-moving|steady|61574712|0||||||130392
+wl-hotspot-moving|drain|10768||||||||114984
+wl-bulk|steady|138363216|0||||||369256
+wl-bulk|drain|10760||||||||212752
+wl-queue|steady|11035976|0||||||21728
+wl-queue|drain|10768||||||||20392
+wl-sort|steady|32432|861659136||||||128
+wl-sort|drain|10840||||||||704

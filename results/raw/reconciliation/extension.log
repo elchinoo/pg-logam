@@ -1,0 +1,155 @@
+waiting for server to start.... done
+server started
+make -C extension installcheck
+make[1]: Entering directory '/proj/pgsql/pg-logam/extension'
+echo "# +++ regress install-check in  +++" && /proj/pgsql/pg-logam/build/install/stock/lib/pgxs/src/makefiles/../../src/test/regress/pg_regress --inputdir=./ --bindir='/proj/pgsql/pg-logam/build/install/stock/bin'    --inputdir=/proj/pgsql/pg-logam/extension/../test/regression --dbname=contrib_regression heapnd counter
+# +++ regress install-check in  +++
+# using postmaster on /proj/pgsql/pg-logam/build/validation/stock.QaBaSC, port 55805
+ok 1         - heapnd                                   1980 ms
+ok 2         - counter                                   434 ms
+1..2
+# All 2 tests passed.
+make[1]: Leaving directory '/proj/pgsql/pg-logam/extension'
+OK    amcheck bt_index_check on a heapnd index: works
+OK    amcheck verify_heapam: refuses (ERROR:  only heap AM is supported)
+OK    pageinspect heap_page_items: works
+OK    pgstattuple: refuses (ERROR:  only heap AM is supported)
+OK    pgstattuple_approx: refuses (ERROR:  only heap AM is supported)
+OK    pg_visibility_map: works
+OK    pg_check_visible / pg_check_frozen: works
+7 as expected, 0 skipped
+PASS dependent view survives the current 1.1 to 1.3 upgrade path
+PASS autocommit lock timeout returns -1
+PASS autocommit releases advisory lock
+NOTICE:  heapnd_counter_fold(review_hits): gave up waiting for a lock; nothing changed
+PASS caught lock timeout returns -1 inside an explicit transaction
+PASS open explicit transaction still holds advisory lock after caught timeout
+PASS busy path returns -1 even after the partition locks are released
+PASS commit releases advisory lock
+NOTICE:  heapnd_counter_fold(review_hits): gave up waiting for a lock; nothing changed
+PASS rolled-back savepoint releases advisory lock
+PASS another transaction can lock after rollback to savepoint
+PASS 100 microsecond wait returns -1 before the statement timeout
+PASS short timeout in autocommit releases advisory lock
+PASS the counter total fits bigint
+PASS representable total folds even if the pending subtotal alone exceeds bigint
+PASS out-of-range final total fails and leaves the delta intact
+PASS an error rolled back by the caller releases the lock while the outer transaction stays open
+PASS 1.3 rejects an unrelated replacement view in a stale registry
+PASS ordinary role owning its schema cannot create a counter with default grants
+PASS  [orig] counter works before the upgrade
+PASS  [orig] ALTER EXTENSION UPDATE reports no error (with a view depending on a function)
+PASS  [orig] extension is at 1.5
+PASS  [orig] the dependent view still works
+PASS  [orig] fold keeps its OID and grants
+PASS  [orig] heapnd_counter_get keeps its OID
+PASS  [orig] existing counter still reads the same
+PASS  [orig] fold works (3-argument signature) and returns the keys folded
+PASS  [orig] total unchanged by the fold
+PASS  [orig] no leftover pending rows
+PASS  [orig] old counter keeps working before it is migrated
+PASS  [orig] heapnd_counter_migrate() migrates it
+PASS  [orig] migrating again is harmless
+PASS  [orig] existing view now adds exactly (numeric)
+PASS  [orig] delta partitions got the autovacuum settings
+PASS  [orig] TRUNCATE mode is gone (4-argument fold does not exist)
+PASS  [orig] exactly one heapnd_counter_fold
+PASS  [orig] heapnd_stats() is the (name,value) version
+PASS  [orig] new counters work after the upgrade
+PASS  [later] counter works before the upgrade
+PASS  [later] ALTER EXTENSION UPDATE reports no error (with a view depending on a function)
+PASS  [later] extension is at 1.5
+PASS  [later] the dependent view still works
+PASS  [later] fold keeps its OID and grants
+PASS  [later] heapnd_counter_get keeps its OID
+PASS  [later] existing counter still reads the same
+PASS  [later] fold works (3-argument signature) and returns the keys folded
+PASS  [later] total unchanged by the fold
+PASS  [later] no leftover pending rows
+PASS  [later] old counter keeps working before it is migrated
+PASS  [later] heapnd_counter_migrate() migrates it
+PASS  [later] migrating again is harmless
+PASS  [later] existing view now adds exactly (numeric)
+PASS  [later] delta partitions got the autovacuum settings
+PASS  [later] TRUNCATE mode is gone (4-argument fold does not exist)
+PASS  [later] exactly one heapnd_counter_fold
+PASS  [later] heapnd_stats() is the (name,value) version
+PASS  [later] new counters work after the upgrade
+PASS  [1.2] the fold of the published 1.2 cannot fold a representable total (known defect)
+PASS  [1.2] ALTER EXTENSION UPDATE reports no error
+PASS  [1.2] heapnd_counter_get keeps its OID
+PASS  [1.2] the dependent view still works
+PASS  [1.2] the view shows the representable total
+PASS  [1.2] the fold now folds it
+PASS  [1.2] and the total is unchanged
+PASS  function catalog of an upgrade from orig equals a fresh 1.5 install
+PASS  function catalog of an upgrade from later equals a fresh 1.5 install
+PASS  function catalog of an upgrade from pub equals a fresh 1.5 install
+ALL UPGRADE CHECKS PASSED
+== 1. fold gives lock_timeout back even when it gives up on a lock
+PASS  gave up (-1) and lock_timeout restored
+== 1b. a submillisecond lock_wait still times out (it used to become 0 ms = no timeout at all)
+PASS  gave up (-1)
+PASS  and did not wait for the holder (ms) (24 <= 1500)
+== 2. exact sum: writers + batch writers + 2 unforced + 1 forced fold + a reader, 1 s window
+PASS  view sum equals increments issued
+PASS  no fold or read errors
+PASS  readers never saw the total decrease
+== 3. fold does not stall behind a long reader (DELETE reclaim takes no strong lock)
+PASS  fold finished while a reader held the view (ms) (115 <= 1500)
+PASS  fold folded all keys
+PASS  total exact afterwards
+== 4. stale cursors: inserts racing DELETE+VACUUM (tail truncation), TRUNCATE, VACUUM FULL
+PASS  no failed transactions
+PASS  no maintenance errors
+PASS  sequential count equals index count
+== 5. a REPEATABLE READ snapshot older than a fold still sees the pre-fold total (MVCC-safe reclaim)
+PASS  old snapshot reads 150, not 100
+PASS  fresh reader reads 150
+== 6. insert, ROLLBACK TO SAVEPOINT, VACUUM truncates the tail, insert again in the same transaction
+PASS  second insert succeeds (no stale block count)
+== cleanup
+ALL CHECKS PASSED
+waiting for server to shut down.... done
+server stopped
+waiting for server to start.... done
+server started
+make -C extension installcheck
+make[1]: Entering directory '/proj/pgsql/pg-logam/extension'
+echo "# +++ regress install-check in  +++" && /proj/pgsql/pg-logam/build/install/heapnd/lib/pgxs/src/makefiles/../../src/test/regress/pg_regress --inputdir=./ --bindir='/proj/pgsql/pg-logam/build/install/heapnd/bin'    --inputdir=/proj/pgsql/pg-logam/extension/../test/regression --dbname=contrib_regression heapnd counter
+# +++ regress install-check in  +++
+# using postmaster on /proj/pgsql/pg-logam/build/validation/heapnd.ivTxcq, port 55805
+ok 1         - heapnd                                   1928 ms
+ok 2         - counter                                   429 ms
+1..2
+# All 2 tests passed.
+make[1]: Leaving directory '/proj/pgsql/pg-logam/extension'
+OK    amcheck bt_index_check on a heapnd index: works
+OK    amcheck verify_heapam: refuses (ERROR:  only heap AM is supported)
+OK    pageinspect heap_page_items: works
+OK    pgstattuple: refuses (ERROR:  only heap AM is supported)
+OK    pgstattuple_approx: refuses (ERROR:  only heap AM is supported)
+OK    pg_visibility_map: works
+OK    pg_check_visible / pg_check_frozen: works
+7 as expected, 0 skipped
+PASS dependent view survives the current 1.1 to 1.3 upgrade path
+PASS autocommit lock timeout returns -1
+PASS autocommit releases advisory lock
+NOTICE:  heapnd_counter_fold(review_hits): gave up waiting for a lock; nothing changed
+PASS caught lock timeout returns -1 inside an explicit transaction
+PASS open explicit transaction still holds advisory lock after caught timeout
+PASS busy path returns -1 even after the partition locks are released
+PASS commit releases advisory lock
+NOTICE:  heapnd_counter_fold(review_hits): gave up waiting for a lock; nothing changed
+PASS rolled-back savepoint releases advisory lock
+PASS another transaction can lock after rollback to savepoint
+PASS 100 microsecond wait returns -1 before the statement timeout
+PASS short timeout in autocommit releases advisory lock
+PASS the counter total fits bigint
+PASS representable total folds even if the pending subtotal alone exceeds bigint
+PASS out-of-range final total fails and leaves the delta intact
+PASS an error rolled back by the caller releases the lock while the outer transaction stays open
+PASS 1.3 rejects an unrelated replacement view in a stale registry
+PASS ordinary role owning its schema cannot create a counter with default grants
+waiting for server to shut down.... done
+server stopped

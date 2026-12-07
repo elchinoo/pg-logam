@@ -1,29 +1,37 @@
-EXTENSION = heapnd
-MODULES = heapnd
-# 1.1, 1.2 and 1.3 install scripts are generated: a full install of version N is the install script of
-# the previous version plus the upgrade script, so a fresh install and an upgrade cannot differ.
-DATA = heapnd--1.0.sql heapnd--1.0--1.1.sql heapnd--1.1--1.2.sql heapnd--1.2--1.3.sql heapnd--1.3--1.4.sql heapnd--1.4--1.5.sql
-DATA_built = heapnd--1.1.sql heapnd--1.2.sql heapnd--1.3.sql heapnd--1.4.sql heapnd--1.5.sql
-REGRESS = heapnd counter
-PG_CONFIG ?= pg_config
-PGXS := $(shell $(PG_CONFIG) --pgxs)
-include $(PGXS)
+.DEFAULT_GOAL := all
 
-# rebuild when the compatibility header changes
-heapnd.o: heapnd_compat.h
+.PHONY: all install installcheck check clean uninstall install-strip
+all install installcheck check clean uninstall install-strip:
+	+$(MAKE) -C extension $@
 
-# edit heapnd--1.0.sql or one of the heapnd--X--Y.sql upgrade scripts, never the generated files
-heapnd--1.1.sql: heapnd--1.0.sql heapnd--1.0--1.1.sql
-	{ cat heapnd--1.0.sql; echo; grep -v '^\\echo' heapnd--1.0--1.1.sql; } > $@
+.PHONY: postgres stock verify-postgres
+postgres:
+	tools/build-postgres.sh heapnd
 
-heapnd--1.2.sql: heapnd--1.1.sql heapnd--1.1--1.2.sql
-	{ cat heapnd--1.1.sql; echo; grep -v '^\\echo' heapnd--1.1--1.2.sql; } > $@
+stock:
+	tools/build-postgres.sh stock
 
-heapnd--1.3.sql: heapnd--1.2.sql heapnd--1.2--1.3.sql
-	{ cat heapnd--1.2.sql; echo; grep -v '^\\echo' heapnd--1.2--1.3.sql; } > $@
+verify-postgres:
+	tools/verify-postgres.sh
 
-heapnd--1.4.sql: heapnd--1.3.sql heapnd--1.3--1.4.sql
-	{ cat heapnd--1.3.sql; echo; grep -v '^\\echo' heapnd--1.3--1.4.sql; } > $@
+PYTHON ?= python3
+RESEARCH_TASKS := build-stock build-heapnd verify-source test-postgres test-extension \
+	test-core qualify differential classifier adaptive workload performance maintenance \
+	expiry heat fdp device trace-export trace
 
-heapnd--1.5.sql: heapnd--1.4.sql heapnd--1.4--1.5.sql
-	{ cat heapnd--1.4.sql; echo; grep -v '^\\echo' heapnd--1.4--1.5.sql; } > $@
+RESEARCH_TASKS += $(addprefix legacy-,baseline bulk churn churn_diag counter hintbits hotrow insert_scale io ttl)
+
+.PHONY: research-list $(addprefix research-,$(RESEARCH_TASKS))
+research-list:
+	$(PYTHON) tools/research.py list
+
+$(addprefix research-,$(RESEARCH_TASKS)): research-%:
+	$(PYTHON) tools/research.py run $* $(RESEARCH_ARGS)
+
+
+.PHONY: research-verify research-report
+research-verify:
+	$(PYTHON) tools/research.py verify "$(RUN)"
+
+research-report:
+	$(PYTHON) bench/core/classify-gates.py "$(CSV)" $(REPORT_ARGS)

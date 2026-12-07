@@ -1,0 +1,96 @@
+--- pg19-heapnd-p12345678/src/include/access/heapnd_stamp.h	2026-12-02 02:25:04.105440856 +0800
++++ research-noadapt/src/include/access/heapnd_stamp.h	2026-12-02 02:13:46.611731535 +0800
+@@ -49,6 +49,7 @@
+ /* heapnd.decay_mode values (plan-04 section 4.1) */
+ #define HEAPND_DECAY_NONE	0
+ #define HEAPND_DECAY_XID		1
++#define HEAPND_DECAY_ADAPTIVE	2	/* window in update-time (Phase 7.3) */
+ 
+ /*
+  * heapnd.classifier values (plan-04 section 10.4): the reference classifier
+--- pg19-heapnd-p12345678/src/backend/access/heap/hio.c	2026-12-02 02:25:04.122494831 +0800
++++ research-noadapt/src/backend/access/heap/hio.c	2026-12-02 02:13:46.611731535 +0800
+@@ -58,6 +58,7 @@
+ const struct config_enum_entry heapnd_decay_mode_options[] = {
+ 	{"none", HEAPND_DECAY_NONE, false},
+ 	{"xid", HEAPND_DECAY_XID, false},
++	{"adaptive", HEAPND_DECAY_ADAPTIVE, false},
+ 	{NULL, 0, false}
+ };
+ 
+--- pg19-heapnd-p12345678/src/backend/access/heap/heapam.c	2026-12-02 02:25:04.122661743 +0800
++++ research-noadapt/src/backend/access/heap/heapam.c	2026-12-02 02:24:34.509635729 +0800
+@@ -233,6 +233,24 @@
+ 	return XidFromFullTransactionId(heapnd_clock_sample);
+ }
+ 
++/*
++ * Adaptive decay window (Phase 7.3 research prototype).  In xid mode the
++ * window is a cadence threshold measured in XIDs: rows updated at least once
++ * per window climb, the rest decay.  XID burn (other database activity:
++ * vacuums, DDL, competing workloads) advances the XID clock without heapnd
++ * updates and decays stamps spuriously.  Adaptive mode measures the window
++ * in update-time instead: window_eff = heapnd.decay_window x D_hat, where
++ * D_hat is the mean XIDs per heapnd update, measured per backend every
++ * HEAPND_ADAPT_SAMPLE updates.  Until the first sample completes, the fixed
++ * heapnd.decay_window applies.  Per-backend estimates diverge when backends
++ * see non-uniform update mixes; the benchmark is single-session, and the
++ * limitation is documented in feas-11.
++ */
++#define HEAPND_ADAPT_SAMPLE	4096
++static uint64 heapnd_adapt_updates = 0;
++static TransactionId heapnd_adapt_start = InvalidTransactionId;
++static uint32 heapnd_adapt_window = 0;
++
+ static uint8
+ heapnd_stamp_compute_next(const HeapTupleHeaderData *oldhdr)
+ {
+@@ -268,7 +286,39 @@
+ 	}
+ 
+ 	/* core 32-bit circular age semantics; clock >= xmin here */
+-	decay = (uint32) (clock - xmin) / (uint32) heapnd_decay_window;
++	if (heapnd_decay_mode == HEAPND_DECAY_ADAPTIVE)
++	{
++		uint32		window;
++		uint64		weff;
++		uint32		elapsed;
++		uint32		dhat;
++
++		if (!TransactionIdIsNormal(heapnd_adapt_start) ||
++			TransactionIdPrecedes(clock, heapnd_adapt_start))
++			heapnd_adapt_start = clock;
++		if (++heapnd_adapt_updates >= HEAPND_ADAPT_SAMPLE)
++		{
++			elapsed = (uint32) (clock - heapnd_adapt_start);
++			if (elapsed == 0)
++				elapsed = 1;
++			dhat = elapsed / (uint32) heapnd_adapt_updates;
++			if (dhat == 0)
++				dhat = 1;
++			weff = (uint64) dhat * (uint64) heapnd_decay_window;
++			heapnd_adapt_window = weff > UINT32_MAX ? UINT32_MAX : (uint32) weff;
++			if (heapnd_adapt_window == 0)
++				heapnd_adapt_window = 1;
++			heapnd_adapt_updates = 0;
++			heapnd_adapt_start = clock;
++		}
++		window = heapnd_adapt_window != 0 ?
++			heapnd_adapt_window : (uint32) heapnd_decay_window;
++		if (window == 0)
++			window = 1;
++		decay = (uint32) (clock - xmin) / window;
++	}
++	else
++		decay = (uint32) (clock - xmin) / (uint32) heapnd_decay_window;
+ 	if (decay >= sold)
+ 		return 1;
+ 	return Min(sold - decay + 1, HEAPND_STAMP_MAX);
+@@ -4336,7 +4386,6 @@
+ 	 */
+ 	if (heapnd_stamp_mode != HEAPND_STAMP_MODE_OFF)
+ 		heapnd_stamp_set(heaptup->t_data, heapnd_newstamp);
+-
+ 	newpage = BufferGetPage(newbuf);
+ 
+ 	/*

@@ -1,0 +1,7 @@
+# T1 crash recovery with stamps
+PASS T1 crash recovery: rows=50000, verify=t, stamped=2000
+# T2 PITR restore to named point
+PASS T2 PITR: restored state at target (rows=20000 y=500 z=0)
+# T4 logical replication smoke
+PASS T4 logical replication: initial+updates flow (rows=5000, y=100); stamps-unaffected (100 nonzero bits)
+# --- done: 3 passed, 0 failed

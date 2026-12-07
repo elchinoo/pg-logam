@@ -7,6 +7,7 @@
 # Needs a running server, write access to the server's extension directory (temporary versions
 # are created there and removed), and git history containing the two published variants.
 # Usage: PGHOST=.. PGPORT=.. PG_CONFIG=.. test/upgrade.sh
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 FAIL=0; PGC=${PG_CONFIG:-pg_config}
 EXTDIR="$($PGC --sharedir)/extension"; T=$(mktemp -d)
 ok() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1 (got '$2', want '$3')"; FAIL=1; fi; }
@@ -19,21 +20,21 @@ trap cleanup EXIT
 # History predates the logam -> heapnd rename: the files live at their old
 # paths in the old commits, and their content is renamed on the fly so it
 # installs under the new name against the new library.
-hist() { git show "$1:$2" | sed 's/\blogam_/heapnd_/g; s/\blogam\b/heapnd/g; s/\bLogAM\b/HeapND/g'; }
+hist() { git -C "$ROOT" show "$1:$2" | sed 's/\blogam_/heapnd_/g; s/\blogam\b/heapnd/g; s/\bLogAM\b/HeapND/g'; }
 mkv() { # name commit
-  { cat heapnd--1.0.sql; echo; hist "$2" logam--1.0--1.1.sql | grep -v '^\\echo'; } > "$EXTDIR/heapnd--$1.sql"
+  { cat "$ROOT/extension/heapnd--1.0.sql"; echo; hist "$2" logam--1.0--1.1.sql | grep -v '^\\echo'; } > "$EXTDIR/heapnd--$1.sql"
   # the new library no longer exports the old \"heapnd_stats\" symbol (on purpose, see heapnd.c), so a
   # CREATE FUNCTION naming it cannot be installed any more; use a harmless existing symbol with the old
   # declaration so the catalog entry that the upgrade must remove is still the published one
   sed -i.bak "s/'heapnd_stats'/'heapnd_stats_rows'/" "$EXTDIR/heapnd--$1.sql" && rm -f "$EXTDIR/heapnd--$1.sql.bak"
-  cp heapnd--1.1--1.2.sql "$EXTDIR/heapnd--$1--1.2.sql"
+  cp "$ROOT/extension/heapnd--1.1--1.2.sql" "$EXTDIR/heapnd--$1--1.2.sql"
 }
 mkv 1.1orig  520b6b0      # original: 3-argument TRUNCATE fold, no heapnd_stats
 mkv 1.1later 887b2d7      # second publish: 4-argument fold with reclaim, heapnd_stats() record function
 # the published 1.2 (fa1a048): its generated install script, plus the current 1.2 -> 1.3 script
 { hist fa1a048 logam--1.0.sql; echo; hist fa1a048 logam--1.0--1.1.sql | grep -v '^\\echo'; echo; hist fa1a048 logam--1.1--1.2.sql | grep -v '^\\echo'; } > "$EXTDIR/heapnd--1.2pub.sql"
-cp heapnd--1.2--1.3.sql "$EXTDIR/heapnd--1.2pub--1.3.sql"
-CUR=$(sed -n "s/^default_version *= *'\(.*\)'/\1/p" heapnd.control)
+cp "$ROOT/extension/heapnd--1.2--1.3.sql" "$EXTDIR/heapnd--1.2pub--1.3.sql"
+CUR=$(sed -n "s/^default_version *= *'\(.*\)'/\1/p" "$ROOT/extension/heapnd.control")
 
 for d in up_fresh up_orig up_later up_pub; do dropdb --if-exists $d >/dev/null 2>&1; createdb $d; done
 psql -X -q -d postgres -c "DROP ROLE IF EXISTS up_role" -c "CREATE ROLE up_role" >/dev/null 2>&1

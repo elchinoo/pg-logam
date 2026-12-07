@@ -1,0 +1,6 @@
+# All 243 tests passed.
+make[1]: Leaving directory '/proj/pgsql/pg19-oracle-src/src/test/regress'
+OBSERVATION_EXIT=0
+make[1]: Leaving directory '/proj/pgsql/pg19-oracle-src/src/test/regress'
+make: *** [GNUmakefile:69: check] Error 2
+FULL_EXIT=0

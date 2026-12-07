@@ -17,7 +17,7 @@
 #
 # The newest PG_CONFIGS entry runs everything except upgrade, which walks the list pairwise, oldest
 # first:
-#   PG_CONFIGS="/proj/pgsql/install/17.12/bin/pg_config /proj/pgsql/install/18.7/bin/pg_config /proj/pgsql/install/19.0/bin/pg_config" \
+#   PG_CONFIGS="/path/to/17/bin/pg_config /path/to/18/bin/pg_config /path/to/19/bin/pg_config" \
 #     test/qualify.sh [replication|pitr|upgrade|crash|enospc]...
 # Exit status: 0 all checks passed, 1 a check failed, 2 a setup step failed.  Skipped areas are
 # counted and are not failures (same convention as test/compat.sh).
